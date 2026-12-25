@@ -11,6 +11,14 @@ public class MagnetometerReading
     /// <summary>时间戳</summary>
     public DateTime Timestamp { get; set; }
 
+    private DateTime? _timestampUtc;
+
+    /// <summary>
+    /// 时间戳对应的 UTC 时刻。存储层直接取自记录，未设置时由 <see cref="Timestamp"/> 换算。
+    /// 排序和经过时间用它；Timestamp 可能是本地钟面时间，夏令时切换时会跳变或回退，只用于显示。
+    /// </summary>
+    public DateTime TimestampUtc { get => _timestampUtc ?? Timestamp.ToUniversalTime(); set => _timestampUtc = value; }
+
     /// <summary>采集会话 ID</summary>
     public string SessionId { get; set; } = string.Empty;
 
@@ -40,6 +48,7 @@ public class MagnetometerReading
     {
         Id = Id,
         Timestamp = Timestamp,
+        _timestampUtc = _timestampUtc,
         SessionId = SessionId,
         SensorType = SensorType,
         ChannelValues = (double[])ChannelValues.Clone(),

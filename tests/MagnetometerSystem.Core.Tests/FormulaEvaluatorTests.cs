@@ -140,4 +140,59 @@ public class FormulaEvaluatorTests
         Assert.False(valid);
         Assert.NotNull(error);
     }
+
+    // ---- 一元负号：CH0 = 5，CH1 = 2 ----
+
+    [Theory]
+    [InlineData("-CH0", -5)]
+    [InlineData("- CH0", -5)]
+    [InlineData("-(CH0-CH1)", -3)]
+    [InlineData("(-CH0)", -5)]
+    [InlineData("2--CH0", 7)]
+    [InlineData("2 - -3", 5)]
+    [InlineData("2+-CH0", -3)]
+    [InlineData("2*-CH0", -10)]
+    [InlineData("2*-(CH0-CH1)", -6)]
+    [InlineData("-CH0*CH1", -10)]
+    [InlineData("-CH0+CH1", -3)]
+    [InlineData("10/-CH0*CH1", -4)]
+    [InlineData("--CH0", 5)]
+    [InlineData("-sqrt(4)", -2)]
+    [InlineData("-sqrt(4)*CH0", -10)]
+    [InlineData("abs(-CH0)", 5)]
+    [InlineData("pow(-CH0,2)", 25)]
+    [InlineData("-pow(CH0,2)", -25)]
+    [InlineData("pow(CH0,-CH1)", 0.04)]
+    [InlineData("pow(CH0,-2)", 0.04)]
+    [InlineData("-Total", -9)]
+    public void Evaluate_UnaryMinus(string formula, double expected)
+    {
+        Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2], totalField: 9), precision: 12);
+        Assert.True(FormulaEvaluator.TryValidate(formula, out var error), error);
+    }
+
+    /// <summary>原来就正确的公式，结果不能变。</summary>
+    [Theory]
+    [InlineData("-5 + CH0", 0)]
+    [InlineData("-5*CH0", -25)]
+    [InlineData("CH0*-2", -10)]
+    [InlineData("CH0--2", 7)]
+    [InlineData("(-2)*CH0", -10)]
+    [InlineData("-.5*CH1", -1)]
+    [InlineData("CH0-CH1-1", 2)]
+    [InlineData("CH0-CH1*2", 1)]
+    [InlineData("CH0/CH1/2", 1.25)]
+    [InlineData("(CH0-CH1)*-1", -3)]
+    [InlineData("sqrt(CH0*CH0+CH1*CH1)", 5.385164807134504)]
+    public void Evaluate_ExistingFormulasKeepTheirResults(string formula, double expected) =>
+        Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2]), precision: 12);
+
+    [Theory]
+    [InlineData("-")]
+    [InlineData("CH0-")]
+    [InlineData("CH0*-")]
+    [InlineData("-()")]
+    [InlineData("-CH0^2")] // 不支持 ^；平方写成 pow(CH0,2)，负号在函数外时先算乘方
+    public void TryValidate_RejectsIncompleteOrUnsupportedMinus(string formula) =>
+        Assert.False(FormulaEvaluator.TryValidate(formula, out _));
 }

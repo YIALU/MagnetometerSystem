@@ -9,7 +9,8 @@ namespace MagnetometerSystem.App.ViewModels;
 
 /// <summary>
 /// 采集页右侧“区间”页签：按起止秒数（或在曲线上拖动）选一段，计算原始读数的统计量并可导出这一段。
-/// 数据取自曲线缓冲的原始值副本，不用显示值，也不受暂停、偏移和滤波影响。
+/// 选定时从曲线缓冲（暂停时为冻结的画面）复制区间内的原始值，统计和导出都用这一份，不用显示值，也不受偏移和滤波影响；
+/// 之后换数据源、缓冲覆盖旧点或继续采集都不改变它，重新选择才换成新的一批。
 /// </summary>
 public partial class IntervalAnalysisViewModel : ObservableObject
 {
@@ -22,6 +23,13 @@ public partial class IntervalAnalysisViewModel : ObservableObject
         _snapshotRaw = snapshotRaw;
         _dialogs = dialogs;
     }
+
+    // 选定区间内的原始行及其名称、单位；统计与导出共用。
+    private ChartRawSnapshot? _selected;
+
+    /// <summary>曲线已换成另一次采集或回放，而统计和导出仍是选择时的那一批。</summary>
+    [ObservableProperty]
+    private bool _isFromPreviousSource;
 
     [ObservableProperty]
     private IntervalSelection? _currentInterval;
@@ -48,13 +56,23 @@ public partial class IntervalAnalysisViewModel : ObservableObject
         var interval = new IntervalSelection(start, end);
         if (!interval.IsValid) return;
 
+        var raw = _snapshotRaw();
+        var (first, count) = interval.GetIndices(raw.Times);
+        _selected = new ChartRawSnapshot(raw.Times.AsSpan(first, count).ToArray(),
+            raw.Channels.Select(channel => channel.AsSpan(first, count).ToArray()).ToArray(), raw.Names, raw.Units);
+        IsFromPreviousSource = false;
         CurrentInterval = interval;
-        ComputeIntervalStatistics();
+        IntervalStatistics = IntervalStatisticsResult.Compute(interval, _selected.Times, _selected.Channels, _selected.Names);
     }
+
+    /// <summary>曲线换了数据源：已选区间保留，但不再对应当前曲线。</summary>
+    internal void OnSourceChanged() => IsFromPreviousSource = CurrentInterval != null;
 
     [RelayCommand]
     internal void ClearIntervalSelection()
     {
+        _selected = null;
+        IsFromPreviousSource = false;
         CurrentInterval = null;
         IntervalStatistics = null;
         IntervalStartInput = "";
@@ -73,22 +91,11 @@ public partial class IntervalAnalysisViewModel : ObservableObject
         await ExportToFileAsync(path);
     }
 
-    private void ComputeIntervalStatistics()
-    {
-        if (CurrentInterval == null) return;
-        var raw = _snapshotRaw();
-        IntervalStatistics = IntervalStatisticsResult.Compute(CurrentInterval, raw.Times, raw.Channels, raw.Names);
-    }
-
-    /// <summary>把当前区间内的原始读数写到 <paramref name="filePath"/>；区间内没有数据时不写文件。</summary>
+    /// <summary>把统计所用的那一批原始读数写到 <paramref name="filePath"/>；区间内没有数据时不写文件。</summary>
     internal async Task ExportToFileAsync(string filePath)
     {
-        if (CurrentInterval == null) return;
+        if (_selected is not { Times.Length: > 0 } rows) return;
 
-        var raw = _snapshotRaw();
-        var (startIdx, count) = CurrentInterval.GetIndices(raw.Times);
-        if (count == 0) return;
-
-        await IntervalCsvExporter.WriteFileAsync(filePath, raw.Times, raw.Channels, raw.Names, raw.Units, startIdx, count);
+        await IntervalCsvExporter.WriteFileAsync(filePath, rows.Times, rows.Channels, rows.Names, rows.Units, 0, rows.Times.Length);
     }
 }

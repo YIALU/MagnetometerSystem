@@ -71,13 +71,13 @@ The Acquire page shows the plot in the middle, a collapsible tool panel on the r
 - **Zero / undo zero (一键归零 / 取消归零):** shifts each curve by its window mean to around 0 for comparing fluctuations; display only; saved data and the side-panel Statistics and Interval results are unaffected (the per-plot statistics in multi plot, when turned on, do change).
 - **Focus plot (专注曲线):** hides the side and bottom panels so the plot fills the window; Exit focus (退出专注) restores them.
 - **Mouse:** the wheel zooms the time axis, Ctrl + wheel zooms the Y axis (with a manual range); hovering shows each channel's raw value at the crosshair time.
-- More (更多) toggles auto-scroll to latest and the grid, sets the display point limit, and clears the plot (display only; saved data is unaffected).
+- More (更多) toggles auto-scroll to latest and the grid, sets the display point limit (0 for no limit, otherwise at least 2), and clears the plot (display only; saved data is unaffected).
 
 **Side panel**
 
 - **Channels (通道):** the checkbox controls plotting only, not saving; each channel shows its latest raw value; change color, display offset and order.
 - **Statistics (统计):** mean, standard deviation, peak-to-peak, RMS, minimum and maximum over the recent window, using raw readings. Tick "Show statistics on charts in multi plot" to also label each multi-plot chart with its displayed-window statistics (off by default).
-- **Interval (区间):** drag with the left mouse button on the plot (or type start and end seconds) to get statistics for that span, and export it with Export this span (导出这一段).
+- **Interval (区间):** drag with the left mouse button on the plot (or type start and end seconds) to get statistics for that span, and export it with Export this span (导出这一段); both always use the data captured when you selected it.
 - **Calculate (计算):** add total-field `sqrt(A²+B²+C²)`, gradient `(A−B)/baseline` or formula channels.
 - **Filter (滤波):** display only; saving, the side-panel Statistics and Interval tabs and export always use raw readings. The per-plot statistics in multi plot (when turned on) follow the displayed values, so display offset and filtering change them.
 
@@ -105,8 +105,8 @@ For a short span, you can also drag-select it in the Interval tab of the Acquire
 Use these as needed; default capture does not depend on them. See the [user guide](user-guide.en.md) for details.
 
 - **Commands:** fill in parameters from the protocol's command group, or send free ASCII/HEX. "Written" only means the local send finished; whether the device acted shows in the reply or the data.
-- **Replay:** select a session on the Data page and click Replay (回放) to replay by recorded timestamps at a chosen speed. Replay is view only and never writes to a session; it is unavailable while connected.
-- **Analysis:** select a time range of a saved session on the Analysis page to inspect noise, drift and data quality.
+- **Replay:** select a session on the Data page and click Replay (回放) to replay by recorded timestamps at a chosen speed. Replay is view only and never writes to a session; it is unavailable while connected and until the previous capture has been saved.
+- **Analysis:** select a time range of a saved session on the Analysis page (an empty end is unlimited) to inspect noise, drift and data quality.
 - **Correction:** the orthogonality wizard fits parameters for live display or for generating correction data for saved sessions; raw readings are always kept. The offset/gain page currently only stores and manages parameters and never applies them to capture, plots or export.
 - **Settings:** update platform, database and log locations.
 - **Feedback:** submit problems and requests anonymously from the status bar or the About dialog.

@@ -1210,6 +1210,9 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
                 CollectionStatus = $"会话 '{session.Name}' 中没有数据";
                 return;
             }
+            var processedOnly = readings.Count(OrthogonalityCorrector.IsMissingOriginal);
+            if (processedOnly > 0)
+                throw new ArgumentException($"会话 '{session.Name}' 有 {processedOnly:N0} 条{OrthogonalityCorrector.MissingOriginalDescription}，不能用于拟合（否则会重复扣除偏移）。未加载，原有样本保留。");
 
             var importedData = new List<double[]>();
             var importedDataSecond = new List<double[]>();

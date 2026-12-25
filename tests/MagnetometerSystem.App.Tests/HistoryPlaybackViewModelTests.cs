@@ -168,7 +168,7 @@ public class HistoryPlaybackViewModelTests
             Assert.Equal(new double[] { 10, 20, 30 }, reading.OriginalChannelValues);
 
             Assert.Empty(await SeekAsync(null));
-            Assert.Contains("缺少原始值", vm.StatusMessage);
+            Assert.Contains("1 条" + OrthogonalityCorrector.MissingOriginalDescription, vm.StatusMessage);
             Assert.False(fixture.Bus.IsPlaybackMode);
         });
 

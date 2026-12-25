@@ -761,6 +761,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             Id = (long)row.id,
             SessionId = (string)row.session_id,
             Timestamp = ParseUtcAsLocal((string)row.timestamp),
+            TimestampUtc = ParseUtc((string)row.timestamp),
             ChannelValues = values,
             SensorType = sensorType,
             OriginalChannelValues = original,

@@ -14,7 +14,11 @@ public sealed record ChartChannelLayout(int Count, string[] Names, string[] Unit
 /// 以及缓冲中的总点数。显示值（<see cref="MagnetometerReading.ChannelValues"/>，可能已校正）只用来画曲线；
 /// 原始值（校正前）用于统计、十字准线和读数。
 /// </summary>
-public sealed record ChartSampleSnapshot(double[] Times, double[][] Display, double[][] Raw, int TotalCount);
+public sealed record ChartSampleSnapshot(double[] Times, double[][] Display, double[][] Raw, int TotalCount)
+{
+    /// <summary>复制时的通道布局，与数据在同一把锁内取得。</summary>
+    public ChartChannelLayout Layout { get; init; } = ChartChannelLayout.Empty;
+}
 
 /// <summary>
 /// 实时图表的数据缓冲：一条时间轴，每个通道一组显示值和一组原始值，以及当前的通道布局。
@@ -31,7 +35,7 @@ public sealed class ChartSampleBuffer
     private readonly CircularBuffer<double> _times;
     private CircularBuffer<double>[] _display = [];
     private CircularBuffer<double>[] _raw = [];
-    private DateTime _startTime;
+    private DateTime _startUtc;
     private ChartChannelLayout _layout = ChartChannelLayout.Empty;
 
     public ChartSampleBuffer(int capacity = DefaultCapacity)
@@ -73,8 +77,10 @@ public sealed class ChartSampleBuffer
     {
         lock (_lock)
         {
-            if (_times.Count == 0) _startTime = reading.Timestamp;
-            var elapsed = (reading.Timestamp - _startTime).TotalSeconds;
+            // 按 UTC 计算经过时间：钟面时间在夏令时切换时会回退或跳过一小时。
+            var utc = reading.TimestampUtc;
+            if (_times.Count == 0) _startUtc = utc;
+            var elapsed = (utc - _startUtc).TotalSeconds;
             int needed = reading.ChannelValues.Length;
             if (needed > _display.Length)
             {
@@ -142,7 +148,7 @@ public sealed class ChartSampleBuffer
                 display[ch] = CopyRange(_display[ch]);
                 raw[ch] = CopyRange(_raw[ch]);
             }
-            return new ChartSampleSnapshot(CopyRange(_times), display, raw, totalCount);
+            return new ChartSampleSnapshot(CopyRange(_times), display, raw, totalCount) { Layout = _layout };
         }
     }
 

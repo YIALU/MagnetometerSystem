@@ -50,7 +50,10 @@ public class OrthogonalityCorrector
     public static bool IsMissingOriginal(MagnetometerReading reading) =>
         (reading.IsOrthogonalityCorrected || reading.IsCalibrated) && reading.OriginalChannelValues is null;
 
-    public const string MissingOriginalMessage = "读数只有处理后的数值，缺少原始值，不能重新改正（否则会重复扣除偏移）。";
+    /// <summary>各处提示共用的描述，前面可以加条数。</summary>
+    public const string MissingOriginalDescription = "读数只有处理后的数值，缺少原始值";
+
+    public const string MissingOriginalMessage = MissingOriginalDescription + "，不能重新改正（否则会重复扣除偏移）。";
 
     /// <summary>
     /// 按显式索引改正三通道组，保留温度等未选中通道和最初原始值。
