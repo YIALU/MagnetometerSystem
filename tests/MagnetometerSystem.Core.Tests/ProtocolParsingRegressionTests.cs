@@ -168,14 +168,15 @@ public class ProtocolParsingRegressionTests
         var parser = new ConfigurableBinaryParser(LargeFrameConfig(125_000));
         var junk = new byte[16 * 1024];
         Array.Fill(junk, (byte)0x11);
-        long before = GC.GetTotalMemory(forceFullCollection: true);
+        // 只计本线程的分配：缓冲增长必然计入，且不受并行运行的其他测试影响。
+        long before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 4096; i++)          // 64 MiB
         {
             parser.Feed(junk, 0, junk.Length);
             if (drain) Assert.False(parser.TryParse(out _));
         }
-        long growth = GC.GetTotalMemory(forceFullCollection: true) - before;
-        Assert.True(growth < 2 * 1024 * 1024, $"缓冲增长 {growth} 字节");
+        long growth = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(growth < 2 * 1024 * 1024, $"累计分配 {growth} 字节");
         Assert.True(parser.RejectedFrameCount > 0);   // 一直找不到帧头仍要有诊断
         Assert.NotNull(parser.LastError);
 
