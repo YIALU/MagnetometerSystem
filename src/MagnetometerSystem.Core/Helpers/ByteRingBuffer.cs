@@ -5,7 +5,7 @@ namespace MagnetometerSystem.Core.Helpers;
 /// </summary>
 public class ByteRingBuffer
 {
-    private readonly byte[] _buffer;
+    private byte[] _buffer;
     private int _readPos;
     private int _writePos;
     private int _count;
@@ -18,6 +18,19 @@ public class ByteRingBuffer
     public int Capacity => _buffer.Length;
     public int Count => _count;
     public int FreeSpace => _buffer.Length - _count;
+
+    /// <summary>空间不足时扩容并保留未读数据；上限由调用方控制。</summary>
+    public void EnsureFreeSpace(int count)
+    {
+        if (count <= FreeSpace) return;
+        var larger = new byte[checked(_count + count)];
+        int first = Math.Min(_count, _buffer.Length - _readPos);
+        Array.Copy(_buffer, _readPos, larger, 0, first);
+        Array.Copy(_buffer, 0, larger, first, _count - first);
+        _buffer = larger;
+        _readPos = 0;
+        _writePos = _count % larger.Length;
+    }
 
     /// <summary>写入数据</summary>
     public void Write(byte[] data, int offset, int count)
