@@ -40,17 +40,6 @@ internal sealed class ListTailFollower
         _list.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, Run);
     }
 
-    /// <summary>
-    /// 不跟随时（例如暂停滚动）开头移除了 <paramref name="removed"/> 项：按项滚动的列表把位置上移同样的项数，
-    /// 用户正在看的行留在原处，直到它们自己被移除。
-    /// </summary>
-    public void KeepPosition(int removed)
-    {
-        if (removed <= 0 || FindScrollViewer() is not { CanContentScroll: true } viewer
-            || VirtualizingPanel.GetScrollUnit(_list) != ScrollUnit.Item) return;
-        viewer.ScrollToVerticalOffset(Math.Max(0, viewer.VerticalOffset - removed));
-    }
-
     /// <summary>列表是否显示在屏幕上：可见、已加载且窗口未最小化。</summary>
     public bool IsShown => _list.IsVisible && _list.IsLoaded && _window is not { WindowState: WindowState.Minimized };
 

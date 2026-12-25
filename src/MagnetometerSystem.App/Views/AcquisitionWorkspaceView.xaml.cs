@@ -94,12 +94,8 @@ public partial class AcquisitionWorkspaceView : UserControl
         if (_vm is { WorkspaceLayout.DockOpen: false }) _vm.WorkspaceLayout.DockOpen = true;
     }
 
-    /// <summary>日志每次刷新跟到最新一条；暂停滚动时保持用户正在看的行不动。</summary>
-    private void OnTrafficFlushed(int removedFromHead)
-    {
-        if (_log?.PauseAutoScroll == true) _trafficFollower.KeepPosition(removedFromHead);
-        else _trafficFollower.Request();
-    }
+    /// <summary>日志每次刷新跟到最新一条（暂停滚动期间列表不刷新，取消暂停时刷新一次）。</summary>
+    private void OnTrafficFlushed() => _trafficFollower.Request();
 
     private void OnRawLinesChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {

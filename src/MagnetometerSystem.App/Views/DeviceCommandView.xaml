@@ -175,8 +175,11 @@
                 <Border DockPanel.Dock="Top" Style="{StaticResource PanelHeader}">
                     <DockPanel VerticalAlignment="Center">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <CheckBox Content="暂停滚动" IsChecked="{Binding PauseAutoScroll}" Margin="0,0,10,0"/>
-                            <Button Content="复制" Style="{StaticResource SmallGhostButton}" Command="{Binding CopyTrafficCommand}" ToolTip="复制全部记录（制表符分隔）"/>
+                            <TextBlock Text="{Binding PausedNewEntriesText}" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,8,0"
+                                       Visibility="{Binding PauseAutoScroll, Converter={StaticResource BoolToVis}}"/>
+                            <CheckBox Content="暂停滚动" IsChecked="{Binding PauseAutoScroll}" Margin="0,0,10,0"
+                                      ToolTip="暂停期间列表保持不变，新记录在后台保留最近 500 条；取消暂停时刷新到最新"/>
+                            <Button Content="复制" Style="{StaticResource SmallGhostButton}" Command="{Binding CopyTrafficCommand}" ToolTip="复制全部记录（制表符分隔）；暂停滚动时复制列表中正在显示的记录"/>
                             <Button Content="清空" Style="{StaticResource SmallGhostButton}" Command="{Binding ClearLogCommand}"/>
                         </StackPanel>
                         <TextBlock Text="通信日志" Style="{StaticResource PanelTitle}"/>

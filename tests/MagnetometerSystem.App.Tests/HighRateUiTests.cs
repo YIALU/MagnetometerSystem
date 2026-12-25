@@ -175,45 +175,15 @@ public class HighRateUiTests(ITestOutputHelper output)
         Assert.Empty(ws.UiErrors);
     });
 
-    [Fact]
-    public Task PausedTrafficLogKeepsTheRowsTheUserIsLookingAt() => WpfTestHost.RunAsync(async () =>
-    {
-        await using var ws = await Workspace.OpenAsync();
-        ws.Receive(500); ws.FlushLog(); await ws.SettleAsync();
-        ws.Log.PauseAutoScroll = true;
-        var viewer = ScrollViewerOf(ws.TrafficList);
-        viewer.ScrollToVerticalOffset(viewer.ExtentHeight / 2);
-        await ws.SettleAsync();
-        var before = VisibleItems(ws.TrafficList);
-        Assert.NotEmpty(before);
-        int scrolls = ws.View.TrafficScrollCount;
-
-        for (int k = 0; k < 3; k++)
-        {
-            ws.Receive(10); ws.FlushLog(); await ws.SettleAsync();
-        }
-        var after = VisibleItems(ws.TrafficList);
-        output.WriteLine($"暂停前可见 {((TrafficEntry)before[0]).Content}…，三次刷新后可见 {((TrafficEntry)after[0]).Content}…");
-        Assert.Same(before[0], after[0]);
-        Assert.Equal(scrolls, ws.View.TrafficScrollCount); // 暂停时不跟到最新
-        Assert.Equal(500, ws.Log.TrafficEntries.Count);
-        Assert.Equal("#529", ws.Log.TrafficEntries[^1].Content);
-
-        // 取消暂停：下一次刷新跟到最新。
-        ws.Log.PauseAutoScroll = false;
-        ws.Receive(3); ws.FlushLog(); await ws.SettleAsync();
-        Assert.True(LastItemIsVisible(ws.TrafficList));
-        Assert.Empty(ws.UiErrors);
-    });
-
     /// <summary>
-    /// 暂停滚动是为了细看某一行：内容列被截断，完整内容在悬停提示里，提示要悬停一段时间才出现。
-    /// 刷新时仍在列表里的可见行必须保持同一个行控件，否则来数时每 100 ms 换一次控件，提示出不来。
+    /// 暂停滚动是为了细看某几行：暂停期间显示的列表完全不变（行控件也不换，悬停提示出得来），
+    /// 100 Hz 时 500 条上限约 8 秒就会整体换一遍，以前正在看的行随之消失。新记录照常进入后台的最近 500 条，
+    /// 界面显示暂停期间新收到的条数；取消暂停后一次刷新到最新 500 条并跟到底部。
     /// </summary>
     [Theory]
-    [InlineData(300)] // 列表未满：只在末尾追加
-    [InlineData(500)] // 列表已满：开头移除、末尾追加
-    public Task PausedTrafficLogKeepsTheSameRowControls(int initial) => WpfTestHost.RunAsync(async () =>
+    [InlineData(300)] // 暂停时列表未满
+    [InlineData(500)] // 暂停时列表已满
+    public Task PausedTrafficLogStaysFrozenUntilResumed(int initial) => WpfTestHost.RunAsync(async () =>
     {
         await using var ws = await Workspace.OpenAsync();
         ws.Receive(initial); ws.FlushLog(); await ws.SettleAsync();
@@ -221,33 +191,112 @@ public class HighRateUiTests(ITestOutputHelper output)
         var viewer = ScrollViewerOf(ws.TrafficList);
         viewer.ScrollToVerticalOffset(viewer.ExtentHeight / 2);
         await ws.SettleAsync();
+        var shown = ws.Log.TrafficEntries.ToList();
         var before = VisibleItems(ws.TrafficList);
         Assert.NotEmpty(before);
         var containers = before.Select(i => ws.TrafficList.ItemContainerGenerator.ContainerFromItem(i)).ToList();
         int scrolls = ws.View.TrafficScrollCount;
+        int notifications = 0;
+        ws.Log.TrafficEntries.CollectionChanged += (_, _) => notifications++;
 
-        for (int k = 0; k < 4; k++)
-        {
-            ws.Receive(10); ws.FlushLog(); await ws.SettleAsync();
-        }
+        // 10 次刷新共 600 条：超过 500 条上限，以前会把暂停时看到的行全部换掉。
+        for (int k = 0; k < 10; k++) { ws.Receive(60); ws.FlushLog(); await ws.SettleAsync(); }
 
         var after = VisibleItems(ws.TrafficList);
         var reused = before.Select((item, i) => ReferenceEquals(ws.TrafficList.ItemContainerGenerator.ContainerFromItem(item), containers[i])).Count(same => same);
-        output.WriteLine($"初始 {initial} 条，暂停后 4 次刷新：可见 {before.Count} 行中 {reused} 行保持同一控件");
-        Assert.Equal(before, after); // 位置不动
+        output.WriteLine($"初始 {initial} 条，暂停期间收到 600 条：显示列表通知 {notifications} 次，可见 {before.Count} 行中 {reused} 行保持原控件，暂停期间新收到 {ws.Log.PausedNewEntryCount}");
+        Assert.Equal(0, notifications);
+        Assert.Equal(shown, ws.Log.TrafficEntries);
+        Assert.Equal(before, after);
         Assert.Equal(before.Count, reused);
         Assert.Equal(scrolls, ws.View.TrafficScrollCount);
-        int total = initial + 40, count = Math.Min(total, 500);
-        Assert.Equal(Enumerable.Range(total - count, count).Select(i => $"#{i}"), ws.Log.TrafficEntries.Select(e => e.Content));
-        Assert.Equal(ws.Log.TrafficEntries, ws.TrafficList.Items.Cast<TrafficEntry>());
+        Assert.Equal(600, ws.Log.PausedNewEntryCount);
 
-        // 取消暂停：下一次刷新跟到最新。
+        // 取消暂停：一次刷新到最新 500 条并跟到底部，计数归零。
         ws.Log.PauseAutoScroll = false;
-        ws.Receive(3); ws.FlushLog(); await ws.SettleAsync();
+        await ws.SettleAsync();
+        int total = initial + 600;
+        Assert.Equal(1, notifications);
+        Assert.Equal(1, ws.View.TrafficScrollCount - scrolls);
+        Assert.Equal(Enumerable.Range(total - 500, 500).Select(i => $"#{i}"), ws.Log.TrafficEntries.Select(e => e.Content));
         Assert.True(LastItemIsVisible(ws.TrafficList));
-        Assert.Equal($"#{total + 2}", ws.Log.TrafficEntries[^1].Content);
+        Assert.Equal(0, ws.Log.PausedNewEntryCount);
         Assert.Empty(ws.UiErrors);
     });
+
+    /// <summary>暂停时“复制”复制屏幕上看到的内容；“清空”把显示和后台记录都清空，取消暂停后不会再冒出旧记录。</summary>
+    [Fact]
+    public Task PausedTrafficLogCopiesWhatIsShownAndClearEmptiesBoth() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var ws = await Workspace.OpenAsync();
+        ws.Receive(20); ws.FlushLog(); await ws.SettleAsync();
+        ws.Log.PauseAutoScroll = true;
+        ws.Receive(30); ws.FlushLog(); await ws.SettleAsync();
+
+        var copied = ws.Log.TrafficCopyText().Split(Environment.NewLine);
+        Assert.Equal(20, copied.Length);
+        Assert.Equal(ws.Log.TrafficEntries.Select(e => e.ToString()), copied);
+
+        ws.Log.ClearLogCommand.Execute(null);
+        Assert.Empty(ws.Log.TrafficEntries);
+        Assert.Equal(0, ws.Log.PausedNewEntryCount);
+        ws.Receive(5); ws.FlushLog(); await ws.SettleAsync();
+        Assert.Empty(ws.Log.TrafficEntries);
+        Assert.Equal(5, ws.Log.PausedNewEntryCount);
+
+        ws.Log.PauseAutoScroll = false;
+        await ws.SettleAsync();
+        Assert.Equal(Enumerable.Range(50, 5).Select(i => $"#{i}"), ws.Log.TrafficEntries.Select(e => e.Content));
+        Assert.Equal(ws.Log.TrafficEntries.Select(e => e.ToString()), ws.Log.TrafficCopyText().Split(Environment.NewLine));
+        Assert.Empty(ws.UiErrors);
+    });
+
+    /// <summary>采集页和命令页共用同一份日志状态：暂停时两处都不变，并显示同一个计数；取消暂停后两处都到最新。</summary>
+    [Fact]
+    public Task CommandPageShowsTheSamePausedTrafficLog() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var ws = await Workspace.OpenAsync();
+        var page = new DeviceCommandView();
+        var window = new Window { Content = page, Width = 1280, Height = 860, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false, DataContext = ws.Log };
+        window.Show();
+        try
+        {
+            var list = (ListBox)page.FindName("TrafficList");
+            ws.Receive(500); ws.FlushLog(); await ws.SettleAsync(); window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            ws.Log.PauseAutoScroll = true;
+            var shown = list.Items.Cast<TrafficEntry>().ToList();
+            int scrolls = page.TrafficScrollCount;
+            for (int k = 0; k < 10; k++) { ws.Receive(60); ws.FlushLog(); await ws.SettleAsync(); }
+            window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            Assert.Equal(shown, list.Items.Cast<TrafficEntry>());
+            Assert.Equal(shown, ws.TrafficList.Items.Cast<TrafficEntry>());
+            Assert.Equal(scrolls, page.TrafficScrollCount);
+            var hint = FindText(page, "暂停期间新收到 600 条");
+            Assert.True(hint is { IsVisible: true }, "命令页显示暂停期间新收到的条数");
+            Assert.True(FindText(ws.View, "暂停期间新收到 600 条") is { IsVisible: true }, "采集页显示同样的条数");
+
+            ws.Log.PauseAutoScroll = false;
+            await ws.SettleAsync(); window.UpdateLayout(); await WpfTestHost.PumpAsync(); window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            Assert.Equal("#1099", list.Items.Cast<TrafficEntry>().Last().Content);
+            Assert.True(LastItemIsVisible(list));
+            Assert.True(LastItemIsVisible(ws.TrafficList));
+            Assert.False(FindText(page, "暂停期间新收到 600 条") is { IsVisible: true });
+            Assert.Empty(ws.UiErrors);
+        }
+        finally { window.Close(); }
+    });
+
+    private static TextBlock? FindText(DependencyObject root, string text)
+    {
+        var queue = new Queue<DependencyObject>([root]);
+        while (queue.Count > 0)
+        {
+            var d = queue.Dequeue();
+            if (d is TextBlock tb && tb.Text == text) return tb;
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++) queue.Enqueue(VisualTreeHelper.GetChild(d, i));
+        }
+        return null;
+    }
 
     public enum Hiding { 其他页签, 收起停靠区, 最小化 }
 
