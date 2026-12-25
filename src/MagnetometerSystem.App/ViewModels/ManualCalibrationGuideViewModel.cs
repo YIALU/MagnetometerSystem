@@ -27,7 +27,12 @@ public sealed partial class ManualPointSlot(int point) : ObservableObject
 }
 
 /// <summary>格子的一行：一个面的 8 个方向。</summary>
-public sealed record ManualGuideRow(ManualPoseFace Face, IReadOnlyList<ManualPointSlot> Slots);
+public sealed record ManualGuideRow(ManualPoseFace Face, IReadOnlyList<ManualPointSlot> Slots)
+{
+    /// <summary>列表行没有另设名称时，读屏软件读的就是这段文字。</summary>
+    public override string ToString() =>
+        $"第 {ManualPoses.FaceOf(Slots[0].Point) + 1} 面，已记录 {Slots.Count(s => s.IsRecorded)} / {Slots.Count}";
+}
 
 /// <summary>保存的设定；单三轴与双三轴的探头不同，轴对应分别保存。轴以名称保存，未设定为 null。</summary>
 public sealed class ManualGuideSettings
