@@ -192,35 +192,57 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         };
         _logFlushTimer.Tick += (_, _) => FlushLogBuffer();
         _logFlushTimer.Start();
-
-        _ = LoadCatalogAsync();
+        // 命令目录在数据库初始化（含迁移）完成后由 MainViewModel 触发读取，见 EnsureCatalogLoadedAsync。
     }
 
-    public bool IsCatalogLoaded => true;
-    public string? CatalogNotice => null;
-    [RelayCommand] public Task LoadCatalogAgainAsync() => Task.CompletedTask;
+    /// <summary>
+    /// 已保存的命令目录是否已读入（或确认从未保存过）。整份保存会覆盖数据库里的目录，
+    /// 因此在此之前不允许新增、导入、导出和保存。
+    /// </summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(AddGroupCommand), nameof(ImportCatalogCommand), nameof(ExportCatalogCommand))]
+    private bool _isCatalogLoaded;
+
+    /// <summary>读取失败时的说明；读取成功后为 null。</summary>
+    [ObservableProperty]
+    private string? _catalogNotice;
+
+    private Task? _catalogLoad;
+
+    /// <summary>
+    /// 读取已保存的命令目录，须在数据库初始化（含迁移）完成后调用。
+    /// 没有保存过时使用默认目录；读取失败时保留数据库原内容，可再次调用重试。只在界面线程调用。
+    /// </summary>
+    [RelayCommand]
+    public Task EnsureCatalogLoadedAsync() =>
+        IsCatalogLoaded ? Task.CompletedTask : _catalogLoad is { IsCompleted: false } running ? running : _catalogLoad = LoadCatalogAsync();
 
     private async Task LoadCatalogAsync()
     {
-        CommandCatalog? catalog = null;
+        CommandCatalog catalog;
         try
         {
-            catalog = await _configService.GetAsync<CommandCatalog>(CatalogKey);
+            var saved = await _configService.GetAsync<CommandCatalog>(CatalogKey);
+            if (saved is { Groups: null } || saved?.Groups.Any(g => g?.Commands is null || g.Commands.Any(c => c?.Parameters is null)) == true)
+                throw new InvalidDataException("已保存的命令目录内容不完整");
+            catalog = saved ?? CommandCatalog.CreateDefault();
         }
-        catch { /* fall through to default */ }
-
-        catalog ??= CommandCatalog.CreateDefault();
-
-        OnUi(() =>
+        catch (Exception ex)
         {
-            _userGroups.Clear();
-            foreach (var g in catalog.Groups)
-            {
-                g.IsBuiltIn = false; // 用户目录里的组一律可编辑，防止读入陈旧标志
-                _userGroups.Add(g);
-            }
-            RebuildGroups();
-        });
+            Serilog.Log.Warning(ex, "读取命令目录失败，暂停保存命令目录");
+            CatalogNotice = $"自定义命令读取失败，暂时不能新增或导入，以免覆盖已保存的命令。（{ex.Message}）";
+            return;
+        }
+
+        _userGroups.Clear();
+        foreach (var g in catalog.Groups)
+        {
+            g.IsBuiltIn = false; // 用户目录里的组一律可编辑，防止读入陈旧标志
+            _userGroups.Add(g);
+        }
+        RebuildGroups();
+        CatalogNotice = null;
+        IsCatalogLoaded = true;
     }
 
     /// <summary>
@@ -256,6 +278,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     private async Task SaveCatalogAsync()
     {
+        if (!IsCatalogLoaded) return;
         // 只持久化用户组：内置组由协议提供，写进去会在下次加载时重复叠加
         var catalog = new CommandCatalog { Groups = [.. _userGroups] };
         try { await _configService.SetAsync(CatalogKey, catalog); }
@@ -408,6 +431,12 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             }
 
             await SendFrameAsync(data, display, SelectedCommand, IsCtmbsRealtimeRequest(SelectedCommand, values));
+        }
+        catch (FormatException ex)
+        {
+            // 参数在构帧时被拒绝，没有任何字节写到设备。
+            WriteStatus = "未发送: " + ex.Message;
+            AddNote($"命令未发送：{ex.Message}", "err", SelectedCommand?.Name);
         }
         catch (Exception ex)
         {
@@ -609,7 +638,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     // ---- 目录管理 ----
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]
     private async Task AddGroupAsync()
     {
         var name = PromptInput("新建命令组", "组名:", "新命令组");
@@ -619,6 +648,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     internal async Task AddUserGroupAsync(string name)
     {
+        if (!IsCatalogLoaded) return;
         var group = new CommandGroup { Name = name };
         _userGroups.Add(group);
         RebuildGroups();
@@ -724,7 +754,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         await SaveCatalogAsync();
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]
     private async Task ImportCatalogAsync()
     {
         var dlg = new Microsoft.Win32.OpenFileDialog
@@ -761,7 +791,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]
     private async Task ExportCatalogAsync()
     {
         var dlg = new Microsoft.Win32.SaveFileDialog

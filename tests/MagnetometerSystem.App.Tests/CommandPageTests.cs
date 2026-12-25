@@ -80,17 +80,17 @@ public sealed class CommandPageTests
         Assert.DoesNotContain(vm.Groups, g => g.Name == "New");
 
         // 再次失败仍然禁止；恢复读取后原目录还在，才允许新增。
-        await vm.LoadCatalogAgainCommand.ExecuteAsync(null);
+        await vm.EnsureCatalogLoadedCommand.ExecuteAsync(null);
         Assert.False(vm.IsCatalogLoaded);
         app.Config.FailReads = false;
-        await vm.LoadCatalogAgainCommand.ExecuteAsync(null);
+        await vm.EnsureCatalogLoadedCommand.ExecuteAsync(null);
         Assert.True(vm.IsCatalogLoaded);
         Assert.Null(vm.CatalogNotice);
         Assert.True(vm.AddGroupCommand.CanExecute(null));
         await vm.AddUserGroupAsync("New");
         Assert.Equal(["Custom", "New"], vm.Groups.Select(g => g.Name));
         // 已读入后重复读取不会丢掉内存中的编辑。
-        await vm.LoadCatalogAgainCommand.ExecuteAsync(null);
+        await vm.EnsureCatalogLoadedCommand.ExecuteAsync(null);
         Assert.Equal(["Custom", "New"], vm.Groups.Select(g => g.Name));
     });
 

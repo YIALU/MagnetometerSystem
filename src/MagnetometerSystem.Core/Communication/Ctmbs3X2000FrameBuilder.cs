@@ -15,11 +15,16 @@ public static class Ctmbs3X2000FrameBuilder
     private const string EnvelopeSuffix = " /http/1.1";
 
     /// <summary>
-    /// 渲染请求帧文本（不含行终止符），供预览与日志。
+    /// 渲染请求帧文本（不含行终止符），供预览与日志。参数不符合定义时抛出 <see cref="FormatException"/>。
     /// </summary>
     public static string RenderRequest(DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
         var deviceId = ResolveDeviceId(cmd, paramValues);
+        foreach (var p in cmd.Parameters)
+        {
+            var value = ResolveValue(p, paramValues);
+            CommandParameterValidator.Validate(p, value, value, asText: true);
+        }
         var mnemonic = cmd.Template ?? "";
         var trailing = cmd.Parameters
             .Where(p => p.Key != "deviceId")

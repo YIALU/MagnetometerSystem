@@ -48,6 +48,11 @@
                     </WrapPanel>
                     <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0" Text="协议内置命令随协议切换，不能修改；可新建自己的命令组。"
                                Visibility="{Binding SelectedGroupIsBuiltIn, Converter={StaticResource BoolToVis}}"/>
+                    <!-- 读取失败时禁止保存，避免覆盖数据库里原有的命令 -->
+                    <StackPanel Margin="0,8,0,0" Visibility="{Binding CatalogNotice, Converter={StaticResource NullToCollapsed}}">
+                        <TextBlock Text="{Binding CatalogNotice}" TextWrapping="Wrap" Foreground="{DynamicResource WarnBrush}" FontSize="12" Margin="0,0,0,6"/>
+                        <Button Content="重新读取" Style="{StaticResource SmallButton}" Command="{Binding EnsureCatalogLoadedCommand}" HorizontalAlignment="Left"/>
+                    </StackPanel>
                 </StackPanel>
                 <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="12,8,12,12" IsEnabled="{Binding CanEditSelectedGroup}">
                     <Button Content="新建命令" Style="{StaticResource SmallButton}" Command="{Binding AddCommandCommand}" Margin="0,0,6,0"/>

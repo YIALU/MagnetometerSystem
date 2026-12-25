@@ -218,7 +218,13 @@
                                 <WrapPanel Margin="0,0,0,12">
                                     <StackPanel Margin="0,0,16,0">
                                         <TextBlock Text="分隔符" Style="{StaticResource FieldLabel}"/>
-                                        <TextBox Width="90" Style="{StaticResource MonoTextBox}" Text="{Binding ProtocolConfig.AsciiDelimiter, UpdateSourceTrigger=LostFocus}"/>
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBox x:Name="AsciiDelimiterBox" Width="90" Style="{StaticResource MonoTextBox}"
+                                                     Text="{Binding ProtocolConfig.AsciiDelimiter, UpdateSourceTrigger=LostFocus, Converter={StaticResource DelimiterText}}"
+                                                     ToolTip="直接填写分隔符；制表符点右侧“Tab”，或填写 Tab、\t。留空时按逗号、空格和制表符切分。"/>
+                                            <Button x:Name="UseTabDelimiterButton" Content="Tab" Style="{StaticResource SmallButton}" Margin="6,0,0,0" VerticalAlignment="Center"
+                                                    Click="UseTabDelimiter_Click" ToolTip="用制表符（Tab）作为分隔符"/>
+                                        </StackPanel>
                                     </StackPanel>
                                     <CheckBox Content="首行为表头（跳过）" IsChecked="{Binding ProtocolConfig.AsciiHasHeader}" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
                                 </WrapPanel>

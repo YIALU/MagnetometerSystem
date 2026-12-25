@@ -68,6 +68,12 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private bool _isInitialized = false;
 
+    /// <summary>数据库初始化（含迁移）完成后才读取已保存的命令目录；不等待，失败由命令页提示并可重试。</summary>
+    partial void OnIsInitializedChanged(bool value)
+    {
+        if (value) _ = DeviceCommandVM.EnsureCatalogLoadedAsync();
+    }
+
     /// <summary>
     /// 检查更新发现的可用新版本号（如 "0.4.0"），无更新时为 null。
     /// 驱动导航栏底部版本号旁的提示点。
