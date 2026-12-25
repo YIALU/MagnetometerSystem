@@ -488,7 +488,7 @@ public partial class SessionListViewModel : ObservableObject
         if (session == null) return;
 
         // 弹出简单的输入对话框
-        var newName = PromptInput("重命名会话", "请输入新的会话名称:", session.Name);
+        var newName = _dialogs.PromptText("重命名会话", "请输入新的会话名称:", session.Name);
         if (string.IsNullOrWhiteSpace(newName) || newName == session.Name) return;
 
         try
@@ -510,7 +510,7 @@ public partial class SessionListViewModel : ObservableObject
     {
         if (session == null) return;
 
-        var newNotes = PromptInput("编辑备注", "请输入备注内容:", session.Notes ?? "");
+        var newNotes = _dialogs.PromptText("编辑备注", "请输入备注内容:", session.Notes ?? "");
         if (newNotes == null) return;
 
         if (newNotes.Length > 60)
@@ -602,21 +602,13 @@ public partial class SessionListViewModel : ObservableObject
 
         var fileName = DefaultExportFileName(session);
 
-        var dialog = new Microsoft.Win32.SaveFileDialog
-        {
-            Title = "导出会话数据",
-            Filter = "CSV 文件 (*.csv)|*.csv",
-            FileName = fileName,
-            DefaultExt = ".csv"
-        };
-
-        if (dialog.ShowDialog() != true) return;
+        if (_dialogs.PickSaveFile("导出会话数据", "CSV 文件 (*.csv)|*.csv", ".csv", fileName) is not { } path) return;
 
         try
         {
-            await ExportToFileAsync(session, dialog.FileName);
+            await ExportToFileAsync(session, path);
 
-            MessageBox.Show($"导出完成: {dialog.FileName}", "成功", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show($"导出完成: {path}", "成功", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
@@ -696,33 +688,24 @@ public partial class SessionListViewModel : ObservableObject
             ? $"'{SelectedCorrectionProfile.Name}' + '{SelectedCorrectionProfileSecond!.Name}'"
             : $"'{SelectedCorrectionProfile.Name}'";
 
-        var result = MessageBox.Show(
+        if (!_dialogs.Confirm(
             $"将对会话 '{session.Name}' 应用正交度校正 {profileDesc}。\n" +
             "原始数据将保留不变，校正结果会：\n" +
             "  1) 单独保存到数据库\n" +
             "  2) 导出到你选择的 CSV 文件\n继续？",
-            "批量校正",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
-
-        if (result != MessageBoxResult.Yes) return;
+            "批量校正", warning: false))
+            return;
 
         // 让用户先选导出路径，避免跑完才发现用户取消
-        var csvDialog = new Microsoft.Win32.SaveFileDialog
-        {
-            Title = "选择校正结果 CSV 保存位置",
-            Filter = "CSV 文件 (*.csv)|*.csv",
-            FileName = $"{SessionFileBaseName(session)}_corrected_{DateTime.Now:yyyyMMdd_HHmmss}.csv",
-            DefaultExt = ".csv"
-        };
-        if (csvDialog.ShowDialog() != true) return;
+        if (_dialogs.PickSaveFile("选择校正结果 CSV 保存位置", "CSV 文件 (*.csv)|*.csv", ".csv",
+                $"{SessionFileBaseName(session)}_corrected_{DateTime.Now:yyyyMMdd_HHmmss}.csv") is not { } csvPath) return;
 
         IsCorrecting = true;
         CorrectionProgress = 0;
 
         try
         {
-            var count = await CorrectAndExportAsync(session, snapshot, csvDialog.FileName);
+            var count = await CorrectAndExportAsync(session, snapshot, csvPath);
             if (count == 0)
             {
                 MessageBox.Show("会话中没有数据。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -733,7 +716,7 @@ public partial class SessionListViewModel : ObservableObject
             MessageBox.Show(
                 $"校正完成！\n处理 {count} 条数据。\n" +
                 $"• 数据库：已保存到 corrected_readings 表\n" +
-                $"• 文件：{csvDialog.FileName}",
+                $"• 文件：{csvPath}",
                 "成功",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
@@ -832,60 +815,6 @@ public partial class SessionListViewModel : ObservableObject
     partial void OnFilterSensorTypeChanged(SensorType? value) => SessionsView.Refresh();
 
     // ---- 辅助方法 ----
-
-    /// <summary>
-    /// 简易输入对话框（使用 MessageBox 风格的输入提示）
-    /// </summary>
-    private static string? PromptInput(string title, string prompt, string defaultValue)
-    {
-        // 使用简单的 WPF Window 作为输入对话框
-        var dialog = new Window
-        {
-            Title = title,
-            Width = 400,
-            Height = 180,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Owner = Application.Current?.MainWindow,
-            ResizeMode = ResizeMode.NoResize
-        };
-
-        var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(15) };
-        var label = new System.Windows.Controls.TextBlock { Text = prompt, Margin = new Thickness(0, 0, 0, 8) };
-        var textBox = new System.Windows.Controls.TextBox { Text = defaultValue, Margin = new Thickness(0, 0, 0, 12) };
-        var buttonPanel = new System.Windows.Controls.StackPanel
-        {
-            Orientation = System.Windows.Controls.Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right
-        };
-
-        var okButton = new System.Windows.Controls.Button
-        {
-            Content = "确定",
-            Width = 75,
-            Margin = new Thickness(0, 0, 8, 0),
-            IsDefault = true
-        };
-        var cancelButton = new System.Windows.Controls.Button
-        {
-            Content = "取消",
-            Width = 75,
-            IsCancel = true
-        };
-
-        string? result = null;
-        okButton.Click += (s, e) => { result = textBox.Text; dialog.DialogResult = true; };
-        cancelButton.Click += (s, e) => { dialog.DialogResult = false; };
-
-        buttonPanel.Children.Add(okButton);
-        buttonPanel.Children.Add(cancelButton);
-        panel.Children.Add(label);
-        panel.Children.Add(textBox);
-        panel.Children.Add(buttonPanel);
-        dialog.Content = panel;
-
-        dialog.ShowDialog();
-        return result;
-    }
 
     /// <summary>新会话的默认名称：协议名 + 开始时间，例如“三轴 ASCII (逗号分隔) 2026-10-08 09:30:15”。</summary>
     internal static string DefaultSessionName(string? protocolName, DateTime localTime)

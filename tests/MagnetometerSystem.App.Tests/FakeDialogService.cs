@@ -7,24 +7,36 @@ namespace MagnetometerSystem.App.Tests;
 internal sealed class FakeDialogService : IDialogService
 {
     public bool ConfirmAnswer { get; set; }
+    public string? TextAnswer { get; set; }
+    /// <summary>确认框或输入框打开期间发生的事，例如另一个窗口开始删除。</summary>
+    public Action? BeforeAnswer { get; set; }
     public string? OpenFilePath { get; set; }
     public string? SaveFilePath { get; set; }
     public SessionInfo? Session { get; set; }
 
     public List<(string Message, string Title)> Confirmations { get; } = [];
     public List<(string Message, string Title)> Notifications { get; } = [];
+    public List<(string Title, string DefaultValue)> TextRequests { get; } = [];
     public List<(string Title, string Filter, string DefaultExt)> OpenFileRequests { get; } = [];
     public List<(string Title, string Filter, string DefaultExt, string FileName)> SaveFileRequests { get; } = [];
     public List<IDataStorageService> SessionRequests { get; } = [];
     public List<HelpTopic> HelpTopics { get; } = [];
 
-    public bool Confirm(string message, string title)
+    public bool Confirm(string message, string title, bool warning = true)
     {
         Confirmations.Add((message, title));
+        BeforeAnswer?.Invoke();
         return ConfirmAnswer;
     }
 
     public void Notify(string message, string title) => Notifications.Add((message, title));
+
+    public string? PromptText(string title, string prompt, string defaultValue)
+    {
+        TextRequests.Add((title, defaultValue));
+        BeforeAnswer?.Invoke();
+        return TextAnswer;
+    }
 
     public string? PickOpenFile(string title, string filter, string defaultExt)
     {

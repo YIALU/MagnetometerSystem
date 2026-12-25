@@ -173,6 +173,21 @@ public sealed class LargeSessionDeletionTests : IAsyncLifetime
         Assert.Equal(0, await CountAsync("session_deletions", id));
     }
 
+    /// <summary>名称里的说明是旧版本软件唯一能看到的标记，改名和改备注都不能把它盖掉。</summary>
+    [Fact]
+    public async Task SessionBeingDeleted_CannotBeRenamed()
+    {
+        var id = await CreateEndedSessionAsync(3_000);
+        await FailWhenDeletingReadingAsync(id, 2_500);
+        await Assert.ThrowsAnyAsync<Exception>(() => _other.DeleteSessionAsync(id));
+
+        await AssertPendingAsync(() => _live.UpdateSessionAsync(id, "新名称", "新备注"));
+
+        var stored = Assert.Single(await _live.GetSessionsAsync());
+        Assert.Equal($"历史（{PendingMark}）", stored.Name);
+        Assert.Null(stored.Notes);
+    }
+
     [Fact]
     public async Task ChangedCount_LeavesSessionUnmarkedAndComplete()
     {
