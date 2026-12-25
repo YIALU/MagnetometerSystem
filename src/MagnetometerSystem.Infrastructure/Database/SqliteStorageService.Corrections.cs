@@ -252,23 +252,25 @@ public partial class SqliteStorageService
     /// <summary>
     /// 在一个短事务里执行批量任务的一小批，然后让出与本批耗时相当的时间：本进程的实时保存靠写入轮次插队，
     /// 其他实例的实时保存只能轮询数据库写锁，需要真实的空档。失败时整批回滚，重试不会重复。
+    /// 返回本批占用数据库写锁的时间。
     /// </summary>
-    private async Task WriteInTurnAsync(Func<SqliteConnection, SqliteTransaction, Task> write)
+    private async Task<TimeSpan> WriteInTurnAsync(Func<SqliteConnection, SqliteTransaction, Task> write)
     {
         var total = Stopwatch.StartNew();
         while (true)
         {
             await _writeTurn.WaitAsync().ConfigureAwait(false);
             var batch = Stopwatch.StartNew();
-            var done = false;
+            TimeSpan? held = null;
             try
             {
                 using var conn = new SqliteConnection(_dbInit.ConnectionString);
                 await conn.OpenAsync().ConfigureAwait(false);
                 using var tx = conn.BeginTransaction();
+                var locked = Stopwatch.StartNew();
                 await write(conn, tx).ConfigureAwait(false);
                 tx.Commit();
-                done = true;
+                held = locked.Elapsed;
             }
             catch (SqliteException ex)
                 when (ex.SqliteErrorCode is SqliteBusy or SqliteLocked && total.Elapsed < CorrectionBusyTimeout)
@@ -277,7 +279,7 @@ public partial class SqliteStorageService
             }
             finally { _writeTurn.Release(); }
             await Task.Delay((int)Math.Clamp(batch.ElapsedMilliseconds, 5, 1000)).ConfigureAwait(false);
-            if (done) return;
+            if (held is { } elapsed) return elapsed;
         }
     }
 }

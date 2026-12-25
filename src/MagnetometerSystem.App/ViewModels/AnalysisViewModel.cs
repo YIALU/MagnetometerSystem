@@ -101,7 +101,7 @@ public partial class AnalysisViewModel : ObservableObject
             var keep = SelectedSession?.Id;
             var sessions = await _storage.GetSessionsAsync();
             Sessions.Clear();
-            foreach (var s in sessions.Where(s => s.EndedAt != null && s.LegacyDataTable == null).OrderByDescending(s => s.StartedAt))
+            foreach (var s in sessions.Where(s => s.EndedAt != null && s.LegacyDataTable == null && !s.IsDeletionPending).OrderByDescending(s => s.StartedAt))
                 Sessions.Add(s);
             SelectedSession = Sessions.FirstOrDefault(s => s.Id == keep) ?? Sessions.FirstOrDefault();
         }

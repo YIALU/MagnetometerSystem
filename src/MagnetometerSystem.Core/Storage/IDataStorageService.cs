@@ -52,6 +52,8 @@ public interface IDataStorageService
     /// <summary>
     /// 删除会话及其数据。任何实例正在采集、无法确认或会话未结束时抛出且不删除；
     /// <paramref name="expectedReadings"/> 为用户确认时看到的条数，与删除时的实际条数不同则不删除。
+    /// 大会话分批删除，期间其他会话照常保存。中途失败或退出时会话标为 <see cref="SessionInfo.IsDeletionPending"/>，
+    /// 剩余数据不能再读取；再次调用从中断处继续。
     /// </summary>
     Task DeleteSessionAsync(string sessionId, long? expectedReadings = null);
 
@@ -111,7 +113,10 @@ public class SessionInfo
     public long TotalReadings { get; set; }
 
     /// <summary>列表中显示的条数。</summary>
-    public string ReadingsText => $"{TotalReadings:N0} 条";
+    public string ReadingsText => IsDeletionPending ? "删除未完成" : $"{TotalReadings:N0} 条";
+
+    /// <summary>上次删除中途停止：剩余数据不完整，只能继续删除。</summary>
+    public bool IsDeletionPending { get; set; }
 }
 
 /// <summary>会话是否可能正在被采集，用于删除前判断。</summary>

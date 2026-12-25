@@ -541,7 +541,7 @@ public partial class SessionListViewModel : ObservableObject
             var info = await _storageService.GetSessionDeletionInfoAsync(session.Id);
             if (info.Activity == SessionActivity.InUse)
             {
-                _dialogs.Notify($"会话 '{session.Name}' 正在被另一个程序窗口采集，或无法确认是否在采集，不能删除。\n" +
+                _dialogs.Notify($"会话 '{session.Name}' 正在被另一个程序窗口采集或删除，或无法确认是否在采集，不能删除。\n" +
                     $"数据库中已有 {info.ActualReadings} 条读数。请先在采集它的窗口中断开连接。", "无法删除");
                 return;
             }
@@ -569,6 +569,7 @@ public partial class SessionListViewModel : ObservableObject
         catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "删除会话 {SessionId} 未完成", session.Id);
+            await RefreshSessionsAsync(); // 可能已删掉一部分并标为“删除未完成”
             _dialogs.Notify($"删除会话失败: {ex.Message}", "错误");
         }
     }
