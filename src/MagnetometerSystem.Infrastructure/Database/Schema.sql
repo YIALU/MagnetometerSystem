@@ -41,6 +41,18 @@ CREATE TABLE IF NOT EXISTS corrected_readings (
 CREATE INDEX IF NOT EXISTS idx_corrected_session_v2 ON corrected_readings(session_id);
 CREATE INDEX IF NOT EXISTS idx_corrected_profile_v2 ON corrected_readings(session_id, correction_profile_id);
 
+-- (session_id, correction_profile_id, original_reading_id) 索引由 DatabaseInitializer 建立：
+-- 旧库补建可能较慢，需要避开采集并离开界面线程。
+
+-- 改正结果各“代”的特殊状态，没有登记的结果即为可见版本。见 SqliteStorageService.Corrections.cs。
+CREATE TABLE IF NOT EXISTS correction_generations (
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    storage_id  TEXT NOT NULL,  -- corrected_readings.correction_profile_id 中的值
+    version_id  TEXT NOT NULL,  -- 对外的版本标识
+    state       TEXT NOT NULL,  -- building / ready / retired
+    PRIMARY KEY (session_id, storage_id)
+);
+
 CREATE TABLE IF NOT EXISTS orthogonality_profiles (
     unit            TEXT NOT NULL DEFAULT '',
     id              TEXT PRIMARY KEY,

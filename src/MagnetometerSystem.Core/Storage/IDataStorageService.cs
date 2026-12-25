@@ -43,8 +43,17 @@ public interface IDataStorageService
     Task<ReadingPage> GetReadingsPageAsync(
         string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit);
 
-    /// <summary>删除会话及其数据</summary>
-    Task DeleteSessionAsync(string sessionId);
+    /// <summary>删除前的核对：是否有实例正在采集，以及数据库中的实际读数条数（不用只在结束时更新的总数）。</summary>
+    Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string sessionId);
+
+    /// <summary>恢复没有正常结束的会话：核对实存条数并补上结束信息，不改动读数。正在采集或无法确认时抛出。</summary>
+    Task<SessionDeletionInfo> RecoverSessionAsync(string sessionId);
+
+    /// <summary>
+    /// 删除会话及其数据。任何实例正在采集、无法确认或会话未结束时抛出且不删除；
+    /// <paramref name="expectedReadings"/> 为用户确认时看到的条数，与删除时的实际条数不同则不删除。
+    /// </summary>
+    Task DeleteSessionAsync(string sessionId, long? expectedReadings = null);
 
     /// <summary>更新会话名称和备注</summary>
     Task UpdateSessionAsync(string sessionId, string name, string? notes);
@@ -101,6 +110,21 @@ public class SessionInfo
     public string? Notes { get; set; }
     public long TotalReadings { get; set; }
 }
+
+/// <summary>会话是否可能正在被采集，用于删除前判断。</summary>
+public enum SessionActivity
+{
+    /// <summary>已正常结束或已恢复。</summary>
+    Ended,
+    /// <summary>有实例正在采集，或无法确认；不能删除。</summary>
+    InUse,
+    /// <summary>没有结束信息，采集它的程序已经退出。</summary>
+    Interrupted,
+    /// <summary>没有结束信息，也没有占用记录（由旧版本创建，或数据库是复制来的）；软件无法排除旧版本程序正在采集。</summary>
+    Unverified
+}
+
+public sealed record SessionDeletionInfo(SessionActivity Activity, long ActualReadings);
 
 public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError);
 

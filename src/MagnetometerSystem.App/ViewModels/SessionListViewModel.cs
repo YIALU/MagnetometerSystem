@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Data;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
@@ -23,6 +24,7 @@ public partial class SessionListViewModel : ObservableObject
     private readonly DataBus _dataBus;
     private readonly OrthogonalityCorrector _orthogonalityCorrector;
     private readonly ICalibrationRepository _calibrationRepository;
+    private readonly IDialogService _dialogs;
 
     // ---- 读数缓冲 ----
     private readonly List<MagnetometerReading> _readingBuffer = new(500);
@@ -176,13 +178,15 @@ public partial class SessionListViewModel : ObservableObject
 
     public SessionListViewModel(
         IDataStorageService storageService, IDataExporter dataExporter, DataBus dataBus,
-        OrthogonalityCorrector orthogonalityCorrector, ICalibrationRepository calibrationRepository)
+        OrthogonalityCorrector orthogonalityCorrector, ICalibrationRepository calibrationRepository,
+        IDialogService? dialogs = null)
     {
         _storageService = storageService;
         _dataExporter = dataExporter;
         _dataBus = dataBus;
         _orthogonalityCorrector = orthogonalityCorrector;
         _calibrationRepository = calibrationRepository;
+        _dialogs = dialogs ?? new WpfDialogService();
 
         Sessions = new ObservableCollection<SessionInfo>();
         SessionsView = CollectionViewSource.GetDefaultView(Sessions);
@@ -527,26 +531,45 @@ public partial class SessionListViewModel : ObservableObject
         if (session == null) return;
         if (session.Id == ActiveSessionId)
         {
-            MessageBox.Show("该会话仍在采集或等待保存，请先断开连接并完成保存。", "无法删除", MessageBoxButton.OK, MessageBoxImage.Information);
+            _dialogs.Notify("该会话仍在采集或等待保存，请先断开连接并完成保存。", "无法删除");
             return;
         }
 
-        var result = MessageBox.Show(
-            $"确定要删除会话 '{session.Name}' 及其 {session.TotalReadings} 条数据吗？此操作不可恢复。",
-            "确认删除",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
-
-        if (result != MessageBoxResult.Yes) return;
-
         try
         {
-            await _storageService.DeleteSessionAsync(session.Id);
+            // 条数和占用状态以数据库和会话锁为准：列表中的总数只在结束时更新，本界面也不知道其他实例在采集什么。
+            var info = await _storageService.GetSessionDeletionInfoAsync(session.Id);
+            if (info.Activity == SessionActivity.InUse)
+            {
+                _dialogs.Notify($"会话 '{session.Name}' 正在被另一个程序窗口采集，或无法确认是否在采集，不能删除。\n" +
+                    $"数据库中已有 {info.ActualReadings} 条读数。请先在采集它的窗口中断开连接。", "无法删除");
+                return;
+            }
+            if (info.Activity != SessionActivity.Ended)
+            {
+                var reason = info.Activity == SessionActivity.Interrupted
+                    ? "采集它的程序已经退出，可能是上次异常退出留下的。"
+                    : "软件无法确认它是否仍在采集：它可能由旧版本创建。请先确认没有旧版本程序正在采集。";
+                if (!_dialogs.Confirm($"会话 '{session.Name}' 没有正常结束。{reason}\n" +
+                        $"数据库中实际有 {info.ActualReadings} 条读数。\n\n" +
+                        "删除前需要先恢复：核对条数并补上结束时间，不改动读数。是否恢复？", "会话没有正常结束"))
+                    return;
+                info = await _storageService.RecoverSessionAsync(session.Id);
+                Serilog.Log.Information("已恢复未正常结束的会话 {SessionId}，实存 {Count} 条", session.Id, info.ActualReadings);
+                await RefreshSessionsAsync();
+            }
+
+            if (!_dialogs.Confirm(
+                    $"确定要删除会话 '{session.Name}' 及其 {info.ActualReadings} 条数据吗？此操作不可恢复。", "确认删除"))
+                return;
+
+            await _storageService.DeleteSessionAsync(session.Id, info.ActualReadings);
             await RefreshSessionsAsync();
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"删除会话失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            Serilog.Log.Warning(ex, "删除会话 {SessionId} 未完成", session.Id);
+            _dialogs.Notify($"删除会话失败: {ex.Message}", "错误");
         }
     }
 
@@ -686,7 +709,8 @@ public partial class SessionListViewModel : ObservableObject
             });
 
             var correctedReadings = await snapshot.ApplyBatchAsync(_orthogonalityCorrector, readings, progress);
-            await _storageService.SaveCorrectedReadingsAsync(correctedReadings);
+            // 保存前的整批复制也离开界面线程；写库由存储服务分批进行。
+            await Task.Run(() => _storageService.SaveCorrectedReadingsAsync(correctedReadings));
             if (SelectedSession?.Id == session.Id)
             {
                 await RefreshCorrectionVersionsAsync();
