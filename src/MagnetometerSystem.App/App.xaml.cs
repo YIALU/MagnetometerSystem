@@ -110,7 +110,11 @@ public partial class App : Application
         try
         {
             var dbInit = Services.GetRequiredService<DatabaseInitializer>();
+            // 旧库补建索引可能较慢：在界面线程上触发，随后的建立过程在后台进行。
+            dbInit.UpgradeStarting = text => mainVm.InitializationStatus = text;
             await dbInit.InitializeAsync();
+            if (dbInit.UpgradeNotice is { } upgradeNotice)
+                Serilog.Log.Information("数据库升级: {Notice}", upgradeNotice);
             if (dbInit.LocationNotice is { } notice)
                 Serilog.Log.Warning("数据库位置: {Notice}", notice);
             Serilog.Log.Information("数据库就绪: {DatabasePath}", dbInit.DatabasePath);

@@ -50,11 +50,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             var line = Encoding.ASCII.GetString(bytes).Trim('\r', '\n', ' ');
             if (_remainingHeaderLines > 0) { _remainingHeaderLines--; Records.Skipped(bytes.Length, "跳过表头行"); continue; }
             if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("//")) { Records.Skipped(bytes.Length, "跳过空行 / 注释行"); continue; }
-            var parts = string.IsNullOrEmpty(_config.AsciiDelimiter)
-                ? line.Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries)
-                : _config.AsciiDelimiter.All(char.IsWhiteSpace)
-                    ? line.Split(_config.AsciiDelimiter.ToCharArray(), StringSplitOptions.RemoveEmptyEntries)
-                    : line.Split(_config.AsciiDelimiter, StringSplitOptions.None);
+            var parts = SplitColumns(line);
             var values = new double[_config.FieldMappings.Count > 0 ? _config.FieldMappings.Count : parts.Length];
             string? problem = values.Length > 0 ? null : "没有可解析的字段";
             if (_config.FieldMappings.Count > 0)
@@ -62,6 +58,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
                 foreach (var field in _config.FieldMappings)
                 {
                     if (field.ByteOffset >= parts.Length) { problem = $"缺少列号 {field.ByteOffset}（本行只有 {parts.Length} 列，列号从 0 开始）"; break; }
+                    if (string.IsNullOrWhiteSpace(parts[field.ByteOffset])) { problem = $"列号 {field.ByteOffset} 为空（列号从 0 开始）"; break; }
                     if (!TryValue(parts[field.ByteOffset], out var raw)) { problem = $"列号 {field.ByteOffset} 的“{Clip(parts[field.ByteOffset])}”不是有限数值"; break; }
                     var value = raw * field.Scale + field.Offset;
                     if (!double.IsFinite(value)) { problem = $"通道 {field.ChannelIndex} 缩放后不是有限数值"; break; }
@@ -83,6 +80,35 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             reading = new MagnetometerReading { Timestamp = DateTime.Now, ChannelValues = values };
             return true;
         }
+    }
+
+    /// <summary>
+    /// 按列号映射（固定列）时，Tab 和逗号之间的空字段必须占位，否则后面的列会左移到错误的通道。
+    /// 空格对齐的输出没有空字段可言，连续空白仍算一个分隔；分隔符留空时只有逗号能表示空列。
+    /// </summary>
+    private string[] SplitColumns(string line)
+    {
+        var delimiter = _config.AsciiDelimiter;
+        bool fixedColumns = _config.FieldMappings.Count > 0;
+        if (string.IsNullOrEmpty(delimiter))
+            return fixedColumns && line.Contains(',')
+                ? SplitCommaAndWhitespace(line)
+                : line.Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (delimiter.All(char.IsWhiteSpace) && !(fixedColumns && delimiter == "\t"))
+            return line.Split(delimiter.ToCharArray(), StringSplitOptions.RemoveEmptyEntries);
+        return line.Split(delimiter, StringSplitOptions.None);
+    }
+
+    private static string[] SplitCommaAndWhitespace(string line)
+    {
+        var columns = new List<string>();
+        foreach (var cell in line.Split(','))
+        {
+            var tokens = cell.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0) columns.Add("");
+            else columns.AddRange(tokens);
+        }
+        return columns.ToArray();
     }
 
     private static bool TryValue(string text, out double value) =>
