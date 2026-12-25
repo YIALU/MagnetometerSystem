@@ -91,8 +91,6 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private long _pendingSentTicks;
     private string? _pendingCommandName;
     private const int MaxTrafficEntries = 500;
-    /// <summary>一次刷新的新条目不超过该数量时逐条追加，超过时整体替换。</summary>
-    private const int IncrementalTrafficBatch = 32;
     private const int MaxRxContentChars = 240;
     private const string CatalogKey = "device.commandCatalog";
 
@@ -827,6 +825,9 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private void ClearLog()
     {
         lock (_logBufferLock) _logBuffer.Clear();
+        _trafficLog.Clear();
+        _trimmedSinceShown = 0;
+        _trafficDisplayStale = false;
         TrafficEntries.Clear();
     }
 
@@ -943,7 +944,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private void AddNote(string result, string level, string? command = null) =>
         EnqueueEntry(new TrafficEntry(DateTime.Now, TrafficKind.Note, 0, "—", result, level, command));
 
-    /// <summary>UI 线程：把缓冲并入 TrafficEntries 并按上限裁剪。100ms/次。</summary>
+    /// <summary>UI 线程：把缓冲并入最近 500 条记录并按上限裁剪；有日志视图可见时同步到 TrafficEntries。100ms/次。</summary>
     private void FlushLogBuffer()
     {
         TrafficEntry[] pending;
@@ -956,29 +957,63 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             _logBuffer.Clear();
             dropped = _droppedPending;
         }
-        // 少量新条目逐条追加；高速设备一次刷新有大量接收块时，先裁剪再整体替换（一个 Reset 通知），
-        // 不在界面线程上产生数百次逐项增删通知。
-        if (pending.Length <= IncrementalTrafficBatch)
-        {
-            foreach (var entry in pending) TrafficEntries.Add(entry);
-            while (TrafficEntries.Count > MaxTrafficEntries) TrafficEntries.RemoveAt(0);
-        }
-        else
-        {
-            var keep = Math.Max(0, MaxTrafficEntries - pending.Length);
-            TrafficEntries.ReplaceAll(TrafficEntries.Skip(Math.Max(0, TrafficEntries.Count - keep))
-                .Concat(pending.Skip(Math.Max(0, pending.Length - MaxTrafficEntries))).ToArray());
-        }
+        var removedFromHead = Math.Clamp(_trafficLog.Count + pending.Length - MaxTrafficEntries, 0, _trafficLog.Count);
+        _trafficLog.RemoveRange(0, removedFromHead);
+        _trafficLog.AddRange(pending.Skip(Math.Max(0, pending.Length - MaxTrafficEntries)));
+        _trimmedSinceShown += removedFromHead;
+        _trafficDisplayStale = true;
         DroppedTrafficEntries = dropped;
+        if (!_hasTrafficViews || _visibleTrafficViews.Count > 0) ShowTrafficLog();
     }
+
+    // 最近 500 条收发记录（权威内容）；TrafficEntries 是它在界面上的副本。
+    private readonly List<TrafficEntry> _trafficLog = new();
+    // 上次同步到界面之后从开头裁掉的条数。
+    private int _trimmedSinceShown;
+    private bool _trafficDisplayStale;
+    // 日志视图登记过可见性之后，只在至少一个视图可见时同步到界面；从未登记时（没有界面）每次刷新都同步。
+    private bool _hasTrafficViews;
+    private readonly HashSet<object> _visibleTrafficViews = new();
+
+    /// <summary>
+    /// 把最近的记录整体替换到 <see cref="TrafficEntries"/>：每次只有一个 Reset 通知，列表只重排一次。
+    /// 逐条增删时 100 Hz 设备每次刷新有十来次通知，每次都让列表重新布局（有自动化客户端时还逐次发结构变化事件）。
+    /// </summary>
+    private void ShowTrafficLog()
+    {
+        if (!_trafficDisplayStale) return;
+        // 裁掉的先是界面上已有的最旧条目，其次才是还没显示过的新条目。
+        var removedFromDisplay = Math.Min(_trimmedSinceShown, TrafficEntries.Count);
+        TrafficEntries.ReplaceAll(_trafficLog.ToArray());
+        _trimmedSinceShown = 0;
+        _trafficDisplayStale = false;
+        TrafficLogFlushed?.Invoke(removedFromDisplay);
+    }
+
+    /// <summary>
+    /// 日志视图登记自己是否可见（列表显示在屏幕上且窗口未最小化）。没有可见的视图时只更新内部记录，
+    /// 不改动绑定的集合，被隐藏的列表不必每次刷新都重建；有视图重新可见时立即补到最新。
+    /// </summary>
+    public void SetTrafficViewVisible(object view, bool visible)
+    {
+        _hasTrafficViews = true;
+        if (!visible) { _visibleTrafficViews.Remove(view); return; }
+        if (_visibleTrafficViews.Add(view)) ShowTrafficLog();
+    }
+
+    /// <summary>
+    /// 新的记录已同步到 <see cref="TrafficEntries"/>（在集合通知之后触发）。参数是为保持 500 条上限从界面列表开头移除的条目数，
+    /// 视图据此跟到最新一条，或在暂停滚动时保持用户正在看的行不动。
+    /// </summary>
+    public event Action<int>? TrafficLogFlushed;
 
     /// <summary>把当前收发记录复制为制表符分隔的文本。</summary>
     [RelayCommand]
     private void CopyTraffic()
     {
         FlushLogBuffer();
-        if (TrafficEntries.Count == 0) return;
-        try { Clipboard.SetText(string.Join(Environment.NewLine, TrafficEntries)); }
+        if (_trafficLog.Count == 0) return;
+        try { Clipboard.SetText(string.Join(Environment.NewLine, _trafficLog)); }
         catch (Exception ex) { AddNote($"复制失败：{ex.Message}", "err"); }
     }
 

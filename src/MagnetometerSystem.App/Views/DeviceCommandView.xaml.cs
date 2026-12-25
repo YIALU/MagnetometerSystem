@@ -1,5 +1,5 @@
-using System.Collections.Specialized;
 using System.Windows.Controls;
+using MagnetometerSystem.App.Helpers;
 using MagnetometerSystem.App.ViewModels;
 
 namespace MagnetometerSystem.App.Views;
@@ -7,27 +7,33 @@ namespace MagnetometerSystem.App.Views;
 public partial class DeviceCommandView : UserControl
 {
     private DeviceCommandViewModel? _vm;
+    private readonly ListTailFollower _trafficFollower;
 
     public DeviceCommandView()
     {
         InitializeComponent();
+        _trafficFollower = new ListTailFollower(TrafficList);
+        _trafficFollower.ShownChanged += shown => _vm?.SetTrafficViewVisible(this, shown);
         DataContextChanged += (_, _) => Attach(DataContext as DeviceCommandViewModel);
         Unloaded += (_, _) => Attach(null);
         Loaded += (_, _) => Attach(DataContext as DeviceCommandViewModel);
     }
 
+    /// <summary>为跟到最新一条而滚动的次数（诊断与测试用）。</summary>
+    internal int TrafficScrollCount => _trafficFollower.ScrollCount;
+
     private void Attach(DeviceCommandViewModel? vm)
     {
         if (ReferenceEquals(vm, _vm)) return;
-        if (_vm != null) _vm.TrafficEntries.CollectionChanged -= OnTrafficChanged;
+        if (_vm != null) { _vm.TrafficLogFlushed -= OnTrafficFlushed; _vm.SetTrafficViewVisible(this, false); }
         _vm = vm;
-        if (_vm != null) _vm.TrafficEntries.CollectionChanged += OnTrafficChanged;
+        if (_vm != null) { _vm.TrafficLogFlushed += OnTrafficFlushed; _vm.SetTrafficViewVisible(this, _trafficFollower.IsShown); }
     }
 
-    private void OnTrafficChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    /// <summary>每次刷新跟到最新一条；暂停滚动时保持用户正在看的行不动。</summary>
+    private void OnTrafficFlushed(int removedFromHead)
     {
-        // 大批量刷新以 Reset 整体替换，同样跟到最新一条。
-        if (e.Action is not (NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Reset) || _vm is null or { PauseAutoScroll: true }) return;
-        if (TrafficList.Items.Count > 0 && TrafficList.IsVisible) TrafficList.ScrollIntoView(TrafficList.Items[^1]);
+        if (_vm?.PauseAutoScroll == true) _trafficFollower.KeepPosition(removedFromHead);
+        else _trafficFollower.Request();
     }
 }

@@ -474,7 +474,7 @@ public class ProtocolFlowTests
         actions.Clear();
         flush.Invoke(vm, null);
         Assert.Empty(actions);
-        Assert.Equal(0, vm.DroppedTrafficEntries);
+        Assert.Equal(200, vm.DroppedTrafficEntries); // 一次入队 700 条时缓冲只留最新 500 条，其余计入丢弃
         return Task.CompletedTask;
     });
 

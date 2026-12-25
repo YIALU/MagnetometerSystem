@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.IO.Ports;
@@ -469,12 +470,33 @@ public partial class ConnectionViewModel : ObservableObject
                 _parser.Reset();
                 ReportError("接收解析失败，已重置解析器: " + ex.Message);
             }
-            if (Interlocked.Exchange(ref _receiveUiPending, 1) == 0) OnUi(FlushReceiveStatus);
+            if (Interlocked.Exchange(ref _receiveUiPending, 1) == 0) ScheduleReceiveStatus();
         }
     }
 
+    /// <summary>接收状态（计数、原始报文、解析记录）刷新到界面的最小间隔，与收发日志的节拍相同。</summary>
+    private static readonly TimeSpan ReceiveStatusInterval = TimeSpan.FromMilliseconds(100);
+    private long _lastReceiveStatusFlush;
+
+    /// <summary>
+    /// 任意线程：安排一次接收状态刷新。距上次刷新不足 <see cref="ReceiveStatusInterval"/> 时推迟到满间隔再刷新，
+    /// 期间到达的数据块并入同一次。高速设备每块都立即刷新时界面线程每秒要重排上百次（窗口最小化时没有显示节拍合并，代价更高）。
+    /// 只影响界面上的计数和列表何时更新，不影响解析、保存和计数本身；断开时另行立即刷新最后一批。
+    /// </summary>
+    private void ScheduleReceiveStatus()
+    {
+        var wait = ReceiveStatusInterval - Stopwatch.GetElapsedTime(Volatile.Read(ref _lastReceiveStatusFlush));
+        if (wait <= TimeSpan.Zero) OnUi(FlushReceiveStatus);
+        else _ = Task.Delay(wait).ContinueWith(_ => OnUi(FlushReceiveStatus), TaskScheduler.Default);
+    }
+
+    /// <summary>接收状态刷新到界面的次数（诊断与测试用）。</summary>
+    internal int ReceiveStatusFlushCount { get; private set; }
+
     private void FlushReceiveStatus()
     {
+        ReceiveStatusFlushCount++;
+        Volatile.Write(ref _lastReceiveStatusFlush, Stopwatch.GetTimestamp());
         lock (_receiveGate)
         {
             while (_rawDisplayQueue.Count > 0) RawDataLines.Add(_rawDisplayQueue.Dequeue());

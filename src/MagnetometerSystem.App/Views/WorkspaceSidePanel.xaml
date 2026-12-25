@@ -246,22 +246,22 @@
                                             <TextBlock FontWeight="SemiBold"><Run Text="{Binding Name, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding Unit, Mode=OneWay}" FontWeight="Normal" Foreground="{DynamicResource MutedBrush}"/></TextBlock>
                                         </DockPanel>
                                         <UniformGrid Columns="2">
-                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding DataContext.StatisticsConfig.ShowMean, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource BoolToVis}}">
+                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding Config.ShowMean, Converter={StaticResource BoolToVis}}">
                                                 <TextBlock Text="均值" Style="{StaticResource Hint}"/><TextBlock Style="{StaticResource StatCell}" Text="{Binding Stats.Mean, StringFormat={}{0:F3}}"/>
                                             </DockPanel>
-                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding DataContext.StatisticsConfig.ShowStdDev, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource BoolToVis}}">
+                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding Config.ShowStdDev, Converter={StaticResource BoolToVis}}">
                                                 <TextBlock Text="标准差" Style="{StaticResource Hint}"/><TextBlock Style="{StaticResource StatCell}" Text="{Binding Stats.StdDev, StringFormat={}{0:F3}}"/>
                                             </DockPanel>
-                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding DataContext.StatisticsConfig.ShowPeakToPeak, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource BoolToVis}}">
+                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding Config.ShowPeakToPeak, Converter={StaticResource BoolToVis}}">
                                                 <TextBlock Text="峰峰值" Style="{StaticResource Hint}"/><TextBlock Style="{StaticResource StatCell}" Text="{Binding Stats.PeakToPeak, StringFormat={}{0:F3}}"/>
                                             </DockPanel>
-                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding DataContext.StatisticsConfig.ShowRms, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource BoolToVis}}">
+                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding Config.ShowRms, Converter={StaticResource BoolToVis}}">
                                                 <TextBlock Text="RMS" Style="{StaticResource Hint}"/><TextBlock Style="{StaticResource StatCell}" Text="{Binding Stats.Rms, StringFormat={}{0:F3}}"/>
                                             </DockPanel>
-                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding DataContext.StatisticsConfig.ShowMin, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource BoolToVis}}">
+                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding Config.ShowMin, Converter={StaticResource BoolToVis}}">
                                                 <TextBlock Text="最小" Style="{StaticResource Hint}"/><TextBlock Style="{StaticResource StatCell}" Text="{Binding Stats.Min, StringFormat={}{0:F3}}"/>
                                             </DockPanel>
-                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding DataContext.StatisticsConfig.ShowMax, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource BoolToVis}}">
+                                            <DockPanel Margin="0,0,12,2" Visibility="{Binding Config.ShowMax, Converter={StaticResource BoolToVis}}">
                                                 <TextBlock Text="最大" Style="{StaticResource Hint}"/><TextBlock Style="{StaticResource StatCell}" Text="{Binding Stats.Max, StringFormat={}{0:F3}}"/>
                                             </DockPanel>
                                         </UniformGrid>

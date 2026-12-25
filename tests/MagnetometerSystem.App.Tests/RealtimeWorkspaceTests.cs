@@ -451,13 +451,13 @@ public class RealtimeWorkspaceTests
             Assert.StartsWith("AA 55", rows[2].Record.Preview);
             Assert.True(connection.ParseErrorCount >= 1);
             window.UpdateLayout(); await WpfTestHost.PumpAsync();
-            // 同一批数据也出现在“收发”中（接收行，未发送命令时没有结论）。
+            // 同一批数据也出现在“收发”中（接收行，未发送命令时没有结论）。收发列表只在可见时同步，先切到“收发”。
+            main.WorkspaceLayout.DockTab = WorkspaceLayoutViewModel.DockTraffic;
+            window.UpdateLayout(); await WpfTestHost.PumpAsync();
             for (var deadline = DateTime.UtcNow.AddSeconds(3); main.DeviceCommandVM.TrafficEntries.Count < 2 && DateTime.UtcNow < deadline;)
                 await Task.Delay(20);
             Assert.All(main.DeviceCommandVM.TrafficEntries, e => Assert.Equal(TrafficKind.Rx, e.Kind));
             Assert.Equal(stream.Length, main.DeviceCommandVM.TrafficEntries.Sum(e => e.ByteCount));
-            main.WorkspaceLayout.DockTab = WorkspaceLayoutViewModel.DockTraffic;
-            window.UpdateLayout(); await WpfTestHost.PumpAsync();
             Assert.DoesNotContain("System.Windows.Data Error", errors.ToString());
 
             // 链路条“异常 N”：即使之前切到“数据块”，也打开原始报文的解析记录。

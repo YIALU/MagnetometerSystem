@@ -62,6 +62,29 @@ public class ChartIdleRefreshTests(ITestOutputHelper output)
     });
 
     [Fact]
+    public Task HiddenChartRefreshesValuesAtMostFiveTimesPerSecondAndEndsOnTheLastReading() => WpfTestHost.RunAsync(async () =>
+    {
+        using var chart = await ChartWindow.OpenAsync();
+        chart.Publish(0);
+        await WaitUntilAsync(() => chart.LastX == 0, "首批画出");
+        chart.View.Visibility = Visibility.Collapsed;
+        await Task.Delay(100);
+
+        // 曲线不画时持续来数：最新值和统计仍跟上，但定时刷新最多每 0.2 秒一次。
+        int refreshes = chart.Vm.RefreshCount;
+        const int count = 150;
+        var clock = Stopwatch.StartNew();
+        for (int i = 1; i <= count; i++) { chart.Publish(i * .01); await Task.Delay(5); }
+        double seconds = clock.Elapsed.TotalSeconds;
+        refreshes = chart.Vm.RefreshCount - refreshes;
+        output.WriteLine($"隐藏期间 {seconds:F2} 秒收到 {count} 条：取数 {refreshes} 次（绘图刷新率 {chart.Vm.RefreshRate} Hz）");
+        Assert.True(refreshes <= seconds / RealtimeChartViewModel.HiddenRefreshInterval.TotalSeconds + 2, $"{seconds:F2} 秒内取数 {refreshes} 次");
+        await WaitUntilAsync(() => chart.Vm.ChannelConfigs[0].LatestValue == $"{ChartWindow.Ch0(count * .01):G8} nT", "最新值停在最后一条");
+        await WaitUntilAsync(() => chart.Vm.StatisticsRows[0].Count == count + 1, "统计包含最后一条");
+        Assert.Equal(count + 1, chart.Vm.DataPointCount);
+    });
+
+    [Fact]
     public Task StatisticsTableCatchesUpWithTheLastReadingAfterDataStops() => WpfTestHost.RunAsync(async () =>
     {
         using var chart = await ChartWindow.OpenAsync();

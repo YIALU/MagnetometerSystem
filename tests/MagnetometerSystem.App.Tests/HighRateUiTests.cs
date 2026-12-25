@@ -171,7 +171,7 @@ public class HighRateUiTests(ITestOutputHelper output)
         Assert.Equal(500, ws.Log.TrafficEntries.Count);
         Assert.Equal("#641", ws.Log.TrafficEntries[^1].Content);
         Assert.Equal("#142", ws.Log.TrafficEntries[0].Content);
-        Assert.Equal(0, ws.Log.DroppedTrafficEntries);
+        Assert.Equal(100, ws.Log.DroppedTrafficEntries); // 一次入队 600 条时缓冲只留最新 500 条
         Assert.Empty(ws.UiErrors);
     });
 
@@ -222,17 +222,24 @@ public class HighRateUiTests(ITestOutputHelper output)
         else ws.Window.WindowState = WindowState.Minimized;
         await ws.SettleAsync();
         int scrolls = ws.View.TrafficScrollCount;
+        int notifications = 0;
+        ws.Log.TrafficEntries.CollectionChanged += (_, _) => notifications++;
 
+        // 看不见日志时，被隐藏的列表既不重建也不滚动；记录照常并入，计数照常更新。
         for (int k = 0; k < 5; k++) { ws.Receive(10); ws.FlushLog(); await ws.SettleAsync(); }
-        output.WriteLine($"{hiding}期间 5 次刷新：滚动 {ws.View.TrafficScrollCount - scrolls} 次");
+        output.WriteLine($"{hiding}期间 5 次刷新：集合通知 {notifications} 次，滚动 {ws.View.TrafficScrollCount - scrolls} 次");
+        Assert.Equal(0, notifications);
         Assert.Equal(scrolls, ws.View.TrafficScrollCount);
-        Assert.Equal(70, ws.Log.TrafficEntries.Count);
+        Assert.Equal(0, ws.Log.DroppedTrafficEntries);
 
         if (hiding == Hiding.其他页签) ws.Main.WorkspaceLayout.DockTab = WorkspaceLayoutViewModel.DockTraffic;
         else if (hiding == Hiding.收起停靠区) ws.Main.WorkspaceLayout.DockOpen = true;
         else ws.Window.WindowState = WindowState.Normal;
         await ws.SettleAsync();
+        Assert.Equal(1, notifications);
         Assert.Equal(1, ws.View.TrafficScrollCount - scrolls);
+        Assert.Equal(70, ws.Log.TrafficEntries.Count);
+        Assert.Equal(Enumerable.Range(0, 70).Select(i => $"#{i}"), ws.Log.TrafficEntries.Select(e => e.Content));
         Assert.True(LastItemIsVisible(ws.TrafficList), "重新可见后补到最新一条");
         Assert.Empty(ws.UiErrors);
     });
@@ -267,6 +274,51 @@ public class HighRateUiTests(ITestOutputHelper output)
         Assert.Equal(1, ws.View.RecordScrollCount - scrolls);
         Assert.True(LastItemIsVisible(ws.RecordList));
         Assert.Empty(ws.UiErrors);
+    });
+
+    [Fact]
+    public Task ReceiveStatusIsRefreshedAtMostTenTimesPerSecondAndEndsOnTheLastFrame() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var ws = await Workspace.OpenAsync();
+        var connection = ws.Main.ConnectionVM;
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0); listener.Start();
+        try
+        {
+            connection.SelectedConnectionType = ConnectionType.Tcp;
+            connection.IpAddress = "127.0.0.1";
+            connection.Port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            var accept = listener.AcceptTcpClientAsync();
+            await connection.ConnectCommand.ExecuteAsync(null);
+            Assert.True(connection.IsConnected, connection.LastError);
+            using var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3));
+            int flushes = connection.ReceiveStatusFlushCount;
+
+            // 100 Hz 三通道 ASCII，每帧单独写出：每块到达都会请求一次界面刷新。
+            const int frames = 120;
+            var clock = Stopwatch.StartNew();
+            await Task.Run(async () =>
+            {
+                for (int i = 0; i < frames; i++)
+                {
+                    var line = System.Text.Encoding.ASCII.GetBytes($"{28000 + i}.5,-2500.25,{42000 + i}\r\n");
+                    await peer.GetStream().WriteAsync(line);
+                    await Task.Delay(10);
+                }
+            });
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (connection.ParsedReadingCount < frames && DateTime.UtcNow < deadline) await Task.Delay(20);
+            double seconds = clock.Elapsed.TotalSeconds;
+            flushes = connection.ReceiveStatusFlushCount - flushes;
+            output.WriteLine($"{seconds:F2} 秒收到 {frames} 帧：接收状态刷新 {flushes} 次");
+            Assert.Equal(frames, connection.ParsedReadingCount);
+            Assert.True(flushes <= seconds * 10 + 2, $"{seconds:F2} 秒内刷新 {flushes} 次");
+            Assert.EndsWith($"{28000 + frames - 1}.5,-2500.25,{42000 + frames - 1}\r\n", string.Concat(connection.RawDataLines));
+            await connection.StopAcquisitionAsync();
+            await ws.SettleAsync();
+            Assert.Equal(frames, connection.ParsedReadingCount);
+            Assert.Equal(0, connection.ParseErrorCount);
+        }
+        finally { listener.Stop(); }
     });
 
     private static SensorConfig ThreeAxis() => new()

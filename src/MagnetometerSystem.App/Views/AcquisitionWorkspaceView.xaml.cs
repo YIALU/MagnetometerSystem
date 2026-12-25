@@ -2,6 +2,7 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using MagnetometerSystem.App.Helpers;
 using MagnetometerSystem.App.ViewModels;
 
 namespace MagnetometerSystem.App.Views;
@@ -9,17 +10,23 @@ namespace MagnetometerSystem.App.Views;
 public partial class AcquisitionWorkspaceView : UserControl
 {
     private MainViewModel? _vm;
-    private INotifyCollectionChanged? _rawLines;
+    private DeviceCommandViewModel? _log;
+    private INotifyCollectionChanged? _rawLines, _records;
     private double _dockHeight = 230;
+    private readonly ListTailFollower _trafficFollower, _rawFollower, _recordFollower;
 
     // 诊断与测试用：各列表为跟到最新一条而滚动的次数。
-    internal int TrafficScrollCount { get; private set; }
-    internal int RawScrollCount { get; private set; }
-    internal int RecordScrollCount { get; private set; }
+    internal int TrafficScrollCount => _trafficFollower.ScrollCount;
+    internal int RawScrollCount => _rawFollower.ScrollCount;
+    internal int RecordScrollCount => _recordFollower.ScrollCount;
 
     public AcquisitionWorkspaceView()
     {
         InitializeComponent();
+        _trafficFollower = new ListTailFollower(TrafficLog);
+        _rawFollower = new ListTailFollower(RawList);
+        _recordFollower = new ListTailFollower(RecordList);
+        _trafficFollower.ShownChanged += shown => _log?.SetTrafficViewVisible(this, shown);
         DataContextChanged += (_, _) => Attach(DataContext as MainViewModel);
         Unloaded += (_, _) => Attach(null);
         Loaded += (_, _) => Attach(DataContext as MainViewModel);
@@ -31,29 +38,23 @@ public partial class AcquisitionWorkspaceView : UserControl
         if (_vm != null) _vm.WorkspaceLayout.PropertyChanged -= OnLayoutChanged;
         if (_rawLines != null) _rawLines.CollectionChanged -= OnRawLinesChanged;
         if (_records != null) _records.CollectionChanged -= OnRecordsChanged;
-        if (_traffic != null) _traffic.CollectionChanged -= OnTrafficChanged;
+        if (_log != null) { _log.TrafficLogFlushed -= OnTrafficFlushed; _log.SetTrafficViewVisible(this, false); }
         _vm = vm;
         _rawLines = vm?.ConnectionVM.RawDataLines;
         _records = vm?.ConnectionVM.ParseRecords;
-        _traffic = vm?.DeviceCommandVM.TrafficEntries;
+        _log = vm?.DeviceCommandVM;
         if (vm == null) return;
         vm.WorkspaceLayout.PropertyChanged += OnLayoutChanged;
         if (_rawLines != null) _rawLines.CollectionChanged += OnRawLinesChanged;
         if (_records != null) _records.CollectionChanged += OnRecordsChanged;
-        if (_traffic != null) _traffic.CollectionChanged += OnTrafficChanged;
+        if (_log != null) { _log.TrafficLogFlushed += OnTrafficFlushed; _log.SetTrafficViewVisible(this, _trafficFollower.IsShown); }
         ApplyLayout();
     }
 
-    private INotifyCollectionChanged? _records, _traffic;
-
-    /// <summary>新增或合并到最后一行时滚到底部。</summary>
+    /// <summary>新增或合并到最后一行时滚到底部（每批一次）。</summary>
     private void OnRecordsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Replace && RecordList.Items.Count > 0 && RecordList.IsVisible)
-        {
-            RecordList.ScrollIntoView(RecordList.Items[^1]);
-            RecordScrollCount++;
-        }
+        if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Replace) _recordFollower.Request();
     }
 
     private void OnLayoutChanged(object? sender, PropertyChangedEventArgs e)
@@ -93,23 +94,15 @@ public partial class AcquisitionWorkspaceView : UserControl
         if (_vm is { WorkspaceLayout.DockOpen: false }) _vm.WorkspaceLayout.DockOpen = true;
     }
 
-    private void OnTrafficChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    /// <summary>日志每次刷新跟到最新一条；暂停滚动时保持用户正在看的行不动。</summary>
+    private void OnTrafficFlushed(int removedFromHead)
     {
-        // 大批量刷新以 Reset 整体替换，同样跟到最新一条。
-        if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Reset && _vm?.DeviceCommandVM.PauseAutoScroll != true
-            && TrafficLog.Items.Count > 0 && TrafficLog.IsVisible)
-        {
-            TrafficLog.ScrollIntoView(TrafficLog.Items[^1]);
-            TrafficScrollCount++;
-        }
+        if (_log?.PauseAutoScroll == true) _trafficFollower.KeepPosition(removedFromHead);
+        else _trafficFollower.Request();
     }
 
     private void OnRawLinesChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action == NotifyCollectionChangedAction.Add && RawList.Items.Count > 0 && RawList.IsVisible)
-        {
-            RawList.ScrollIntoView(RawList.Items[^1]);
-            RawScrollCount++;
-        }
+        if (e.Action == NotifyCollectionChangedAction.Add) _rawFollower.Request();
     }
 }
