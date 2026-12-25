@@ -259,7 +259,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         const string sql = """
             SELECT id, name, started_at, ended_at, sensor_type, sample_rate,
                    channel_count, channel_names, channel_units, device_info, connection_type,
-                   notes, total_readings, legacy_data_table
+                   notes, total_readings, legacy_data_table,
+                   EXISTS(SELECT 1 FROM session_deletions d WHERE d.session_id = sessions.id) AS deletion_pending
             FROM sessions
             ORDER BY started_at DESC
             """;
@@ -269,7 +270,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         foreach (var row in rows)
         {
-            sessions.Add(MapRowToSession(row));
+            SessionInfo session = MapRowToSession(row);
+            // 不在这里统计条数：大库中每个未结束的会话都要扫描整段索引，开始采集前的列表刷新也会变慢。
+            session.IsCollecting = session.EndedAt == null && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
+            session.IsDeleting = session.IsDeletionPending && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
+            sessions.Add(session);
         }
 
         return sessions;
@@ -281,15 +286,17 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     {
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
+        using var tx = conn.BeginTransaction(deferred: true); // 删除标记与数据取自同一快照
 
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
-            "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId });
+            "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
         if (sensorTypeName == null) return [];
+        await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         var legacyTable = await conn.ExecuteScalarAsync<string?>(
-            "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId });
+            "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
         if (legacyTable != null)
             throw new NotSupportedException($"旧版原始数据保留在 {legacyTable}，需迁移后读取。");
-        var channelNames = await GetChannelNamesAsync(conn, sessionId);
+        var channelNames = await GetChannelNamesAsync(conn, sessionId, tx);
         Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
 
         var sql = "SELECT id, session_id, timestamp, data FROM readings WHERE session_id = @SessionId";
@@ -302,7 +309,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         sql += " ORDER BY julianday(timestamp), id";
 
-        var rows = await conn.QueryAsync(sql, parameters);
+        var rows = await conn.QueryAsync(sql, parameters, tx);
         var readings = new List<MagnetometerReading>();
 
         foreach (var row in rows)
@@ -320,15 +327,17 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
+        using var tx = conn.BeginTransaction(deferred: true); // 删除标记与数据取自同一快照
 
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
-            "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId });
+            "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
         if (sensorTypeName == null) return new ReadingPage([], [], null);
+        await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         var legacyTable = await conn.ExecuteScalarAsync<string?>(
-            "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId });
+            "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
         if (legacyTable != null)
             throw new NotSupportedException($"旧版原始数据保留在 {legacyTable}，需迁移后读取。");
-        var channelNames = await GetChannelNamesAsync(conn, sessionId);
+        var channelNames = await GetChannelNamesAsync(conn, sessionId, tx);
         Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
 
         // 键集分页：沿 (session_id, timestamp) 索引及隐含的 id 前进，每页只取 limit 行，不重复、不遗漏。
@@ -348,7 +357,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         var readings = new List<MagnetometerReading>();
         var utcTimestamps = new List<DateTime>();
         ReadingPageCursor? last = null;
-        foreach (var row in await conn.QueryAsync(sql, parameters))
+        foreach (var row in await conn.QueryAsync(sql, parameters, tx))
         {
             readings.Add(MapRowToReading(row, channelNames, sensorType));
             utcTimestamps.Add(ParseUtc((string)row.timestamp));
@@ -409,7 +418,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     });
 
     /// <inheritdoc />
-    public async Task DeleteSessionAsync(string sessionId, long? expectedReadings = null)
+    public async Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null)
     {
         await Task.Run(async () =>
         {
@@ -418,29 +427,19 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 await check.OpenAsync();
                 await ReadDeletableSessionAsync(check, null, sessionId); // 旧格式数据不论是否在采集都不能删除
             }
-            // 锁从检查一直持有到删除提交；会话锁只在创建会话时取得，此后不会再有实例开始采集它。
+            // 会话锁从检查一直持有到全部删完；它只在创建会话时取得，此后不会再有实例开始采集这个会话。
             using var hold = HoldIdleSession(sessionId);
-            await _writeTurn.WaitAsync();
-            try
+            if (!await MarkDeletionPendingAsync(sessionId, expectedReadings))
             {
-                using var conn = new SqliteConnection(_dbInit.ConnectionString);
-                await conn.OpenAsync();
-                using var tx = conn.BeginTransaction();
-                var (exists, endedAt) = await ReadDeletableSessionAsync(conn, tx, sessionId);
-                if (exists)
-                {
-                    if (endedAt == null)
-                        throw new InvalidOperationException("该会话没有正常结束，请先恢复并核对条数，再删除。");
-                    // 旧版本程序不持有会话锁：确认期间条数变化说明仍有实例在写入。
-                    if (expectedReadings is { } expected && await CountReadingsAsync(conn, sessionId, tx) is var actual && actual != expected)
-                        throw new InvalidOperationException(
-                            $"会话数据已从 {expected} 条变为 {actual} 条，可能正在被另一个程序窗口采集，未删除。请核对后重试。");
-                    await conn.ExecuteAsync("DELETE FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
-                    tx.Commit();
-                }
-                hold.DeleteFileOnRelease = true;
+                hold.DeleteFileOnRelease = true; // 会话已不存在
+                return;
             }
-            finally { _writeTurn.Release(); }
+            try { await DeleteMarkedSessionAsync(sessionId, progress); }
+            catch (Exception ex)
+            {
+                throw new IOException($"会话没有删完，已标为“{DeletionPendingText}”，剩余数据不完整、不能使用。请再次删除，会从中断处继续。原因：{ex.Message}", ex);
+            }
+            hold.DeleteFileOnRelease = true;
         });
 
         lock (_channelNamesLock)
@@ -449,10 +448,104 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         }
     }
 
+    private const string DeletionPendingText = "删除未完成";
+
+    /// <summary>
+    /// 在一个小事务里核对会话并登记“正在删除”，之后的每一批都可以中断：会话不会再被当成完整数据。
+    /// 会话名称同时加上说明，让不认识标记的旧版本软件也能看出来。会话不存在时返回 false。
+    /// </summary>
+    private async Task<bool> MarkDeletionPendingAsync(string sessionId, long? expectedReadings)
+    {
+        // 大会话计数较慢，不在写锁内进行；事务内再确认计数之后没有新增读数（自增 id 只增不减）。
+        long counted, lastId;
+        using (var conn = new SqliteConnection(_dbInit.ConnectionString))
+        {
+            await conn.OpenAsync();
+            lastId = await conn.ExecuteScalarAsync<long>("SELECT COALESCE(MAX(id), 0) FROM readings");
+            counted = expectedReadings == null ? 0 : await conn.ExecuteScalarAsync<long>(
+                "SELECT COUNT(*) FROM readings WHERE session_id = @sessionId AND +id <= @lastId", new { sessionId, lastId });
+        }
+        var found = false;
+        await WriteInTurnAsync(async (conn, tx) =>
+        {
+            var (exists, endedAt) = await ReadDeletableSessionAsync(conn, tx, sessionId);
+            found = exists;
+            if (!exists) return;
+            if (endedAt == null)
+                throw new InvalidOperationException("该会话没有正常结束，请先恢复并核对条数，再删除。");
+            if (expectedReadings is { } expected)
+            {
+                // 旧版本程序不持有会话锁：确认期间条数变化说明仍有实例在写入。
+                var actual = counted + await conn.ExecuteScalarAsync<long>(
+                    "SELECT COUNT(*) FROM readings WHERE id > @lastId AND +session_id = @sessionId", new { sessionId, lastId }, tx);
+                if (actual != expected)
+                    throw new InvalidOperationException(
+                        $"会话数据已从 {expected} 条变为 {actual} 条，可能正在被另一个程序窗口采集，未删除。请核对后重试。");
+            }
+            if (await conn.ExecuteAsync("INSERT OR IGNORE INTO session_deletions (session_id, started_at) VALUES (@sessionId, @now)",
+                    new { sessionId, now = DateTime.UtcNow.ToString("O") }, tx) == 1)
+                await conn.ExecuteAsync("UPDATE sessions SET name = name || @suffix WHERE id = @sessionId",
+                    new { sessionId, suffix = $"（{DeletionPendingText}）" }, tx);
+        });
+        return found;
+    }
+
+    /// <summary>
+    /// 分批删除，批次之间让出写锁。每批行数按上一批的实际占锁时间调整：实时保存单次最多等 2 秒，每批控制在 1 秒以内；
+    /// 占锁较短时加大，避免慢速磁盘上每次提交的固定开销拖长总时间。
+    /// 数据删完后才删除会话行，删除标记随之级联清除。
+    /// </summary>
+    private async Task DeleteMarkedSessionAsync(string sessionId, IProgress<SessionDeletionProgress>? progress)
+    {
+        const int minBatch = 100, maxBatch = 20_000;
+        var reportInterval = TimeSpan.FromMilliseconds(200);
+        foreach (var table in new[] { "corrected_readings", "readings" })
+        {
+            var corrected = table == "corrected_readings";
+            long done = 0, total = progress == null ? 0 : await CountRowsAsync(table, sessionId);
+            if (total > 0) progress!.Report(new(corrected, 0, total));
+            var sinceReport = System.Diagnostics.Stopwatch.StartNew();
+            var batch = 1_000; // 两张表的行大小不同，各自从小批开始
+            int deleted, limit;
+            do
+            {
+                deleted = 0;
+                limit = batch;
+                var held = await WriteInTurnAsync(async (conn, tx) => deleted = await conn.ExecuteAsync(
+                    $"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE session_id = @sessionId LIMIT @limit)",
+                    new { sessionId, limit }, tx));
+                done += deleted;
+                if (total > 0 && deleted > 0 && (done >= total || sinceReport.Elapsed >= reportInterval))
+                {
+                    progress!.Report(new(corrected, done, total));
+                    sinceReport.Restart();
+                }
+                if (held.TotalMilliseconds < 250) batch = Math.Min(limit * 2, maxBatch);
+                else if (held.TotalMilliseconds > 750) batch = Math.Max((int)(limit * 500 / held.TotalMilliseconds), minBatch);
+            } while (deleted == limit);
+        }
+        await WriteInTurnAsync((conn, tx) => conn.ExecuteAsync("DELETE FROM sessions WHERE id = @sessionId", new { sessionId }, tx));
+    }
+
+    private async Task<long> CountRowsAsync(string table, string sessionId)
+    {
+        using var conn = new SqliteConnection(_dbInit.ConnectionString);
+        await conn.OpenAsync();
+        return await conn.ExecuteScalarAsync<long>($"SELECT COUNT(*) FROM {table} WHERE session_id = @sessionId", new { sessionId });
+    }
+
+    private async Task ThrowIfDeletionPendingAsync(SqliteConnection conn, SqliteTransaction tx, string sessionId)
+    {
+        if (await conn.ExecuteScalarAsync<long>("SELECT EXISTS(SELECT 1 FROM session_deletions WHERE session_id = @sessionId)", new { sessionId }, tx) != 0)
+            throw new InvalidOperationException(DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, sessionId)
+                ? "该会话正在删除，剩余数据不完整，不能使用。"
+                : $"该会话{DeletionPendingText}，剩余数据不完整，不能使用。请在数据页再次删除。");
+    }
+
     private DatabaseLocks.Hold HoldIdleSession(string sessionId)
     {
         var hold = DatabaseLocks.TryHoldSession(_dbInit.DatabasePath, sessionId)
-            ?? throw new InvalidOperationException("该会话正在被采集，或无法确认是否在采集，不能删除。请先在采集它的程序窗口中断开连接。");
+            ?? throw new InvalidOperationException("该会话正在被采集或删除，或无法确认是否在采集，不能删除。请先在采集它的程序窗口中断开连接。");
         if (!hold.ExistedBefore) hold.DeleteFileOnRelease = true;
         return hold;
     }
@@ -500,6 +593,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         // 同一快照内先解析可见版本再读取，避免读取途中版本切换。
         using var tx = conn.BeginTransaction(deferred: true);
+        await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         var generations = (await GetVisibleGenerationsAsync(conn, tx, sessionId, correctionProfileId))
             .ToDictionary(g => g.StorageId, g => g.VersionId);
         if (generations.Count == 0) return [];
@@ -526,6 +620,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
         using var tx = conn.BeginTransaction(deferred: true);
+        await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         return (await GetVisibleGenerationsAsync(conn, tx, sessionId))
             .Select(g => g.VersionId).Order(StringComparer.Ordinal).ToArray();
     }
@@ -809,6 +904,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             ConnectionType = connectionType,
             Notes = row.notes as string,
             TotalReadings = (long)row.total_readings,
+            IsDeletionPending = (long)row.deletion_pending != 0,
         };
     }
 

@@ -57,6 +57,8 @@ public partial class DataPageViewModel : ObservableObject
     public bool IsSelectedLegacy => Sessions.SelectedSession?.LegacyDataTable != null;
     public bool IsSelectedActive => Sessions.SelectedSession is { } s && s.Id == Sessions.ActiveSessionId;
 
+    public bool IsSelectedDeleting => Sessions.SelectedSession is { } s && s.Id == Sessions.DeletingSessionId;
+
     // 时长按 UTC 时刻计算，跨夏令时切换不会多或少一小时。
     public string SelectedDurationText => Sessions.SelectedSession is { } s
         ? s.Duration is { } duration ? FormatDuration(duration) : "进行中"
@@ -64,7 +66,8 @@ public partial class DataPageViewModel : ObservableObject
 
     /// <summary>不能回放时说明原因；能回放时为空。</summary>
     public string PlaybackBlockedReason =>
-        IsLiveConnected ? "连接期间不能回放。断开后可回放；回放只用于查看，不写入任何会话。"
+        IsSelectedDeleting ? "该会话正在删除，不能回放、导出或修改。"
+        : IsLiveConnected ? "连接期间不能回放。断开后可回放；回放只用于查看，不写入任何会话。"
         : IsSelectedActive ? "该会话正在采集，结束后才能回放。"
         : IsSelectedLegacy ? "旧格式数据需要迁移后才能回放和导出，原始表保留未删除。"
         : "";
@@ -76,7 +79,7 @@ public partial class DataPageViewModel : ObservableObject
             RebuildExportChannels();
             OnSelectionChanged();
         }
-        else if (e.PropertyName is nameof(SessionListViewModel.ActiveSessionId))
+        else if (e.PropertyName is nameof(SessionListViewModel.ActiveSessionId) or nameof(SessionListViewModel.DeletingSessionId))
             OnSelectionChanged();
     }
 
@@ -86,9 +89,11 @@ public partial class DataPageViewModel : ObservableObject
         OnPropertyChanged(nameof(HasSelection));
         OnPropertyChanged(nameof(IsSelectedLegacy));
         OnPropertyChanged(nameof(IsSelectedActive));
+        OnPropertyChanged(nameof(IsSelectedDeleting));
         OnPropertyChanged(nameof(SelectedDurationText));
         OnPropertyChanged(nameof(PlaybackBlockedReason));
         OpenSelectedPlaybackCommand.NotifyCanExecuteChanged();
+        ExportSessionCommand.NotifyCanExecuteChanged();
     }
 
     partial void OnIsLiveConnectedChanged(bool value) => OnPropertyChanged(nameof(PlaybackBlockedReason));
@@ -135,7 +140,7 @@ public partial class DataPageViewModel : ObservableObject
         foreach (var c in ExportChannels) c.IsSelected = target;
     }
 
-    private bool CanExport() => HasSelection && !IsSelectedLegacy && ExportChannels.Any(c => c.IsSelected);
+    private bool CanExport() => HasSelection && !IsSelectedLegacy && !IsSelectedDeleting && ExportChannels.Any(c => c.IsSelected);
 
     [RelayCommand(CanExecute = nameof(CanExport))]
     private Task ExportSessionAsync() => Sessions.ExportSessionCommand.ExecuteAsync(Sessions.SelectedSession);
@@ -161,7 +166,7 @@ public partial class DataPageViewModel : ObservableObject
     }
 
     private bool CanOpenSelectedPlayback() =>
-        !IsLiveConnected && Sessions.SelectedSession is { } s && s.LegacyDataTable == null && s.Id != Sessions.ActiveSessionId;
+        !IsLiveConnected && Sessions.SelectedSession is { } s && s.LegacyDataTable == null && s.Id != Sessions.ActiveSessionId && !IsSelectedDeleting;
 
     [RelayCommand(CanExecute = nameof(CanOpenSelectedPlayback))]
     private Task OpenSelectedPlaybackAsync() =>

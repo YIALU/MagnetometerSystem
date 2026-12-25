@@ -36,6 +36,10 @@
                             <TextBlock Style="{StaticResource PanelTitle}"><Run Text="会话 "/><Run Text="{Binding Sessions.SessionsView.Count, Mode=OneWay}" FontWeight="Normal" Foreground="{DynamicResource MutedBrush}"/></TextBlock>
                         </DockPanel>
                     </Border>
+                    <Border DockPanel.Dock="Top" Style="{StaticResource Callout}" Margin="12,10,12,0"
+                            Visibility="{Binding Sessions.DeletionStatus, Converter={StaticResource NullToCollapsed}}">
+                        <TextBlock Text="{Binding Sessions.DeletionStatus}" TextWrapping="Wrap"/>
+                    </Border>
                     <StackPanel DockPanel.Dock="Top" Margin="12,10,12,8">
                         <TextBox Text="{Binding Sessions.SearchText, UpdateSourceTrigger=PropertyChanged}" ToolTip="按名称或备注搜索" Margin="0,0,0,8"/>
                         <Grid>
@@ -71,7 +75,7 @@
                                             <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                         </DockPanel>
                                         <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,3,0,0">
-                                            <Run Text="{Binding StartedAt, Mode=OneWay, StringFormat=yyyy-MM-dd HH:mm:ss}" FontFamily="{DynamicResource MonoFont}"/><Run Text="　"/><Run Text="{Binding TotalReadings, Mode=OneWay, StringFormat={}{0:N0} 条}"/><Run Text="　"/><Run Text="{Binding ChannelCount, Mode=OneWay, StringFormat={}{0} 通道}"/>
+                                            <Run Text="{Binding StartedAt, Mode=OneWay, StringFormat=yyyy-MM-dd HH:mm:ss}" FontFamily="{DynamicResource MonoFont}"/><Run Text="　"/><Run Text="{Binding ReadingsText, Mode=OneWay}"/><Run Text="　"/><Run Text="{Binding ChannelCount, Mode=OneWay, StringFormat={}{0} 通道}"/>
                                         </TextBlock>
                                         <TextBlock Text="{Binding Notes}" Foreground="{DynamicResource Ink2Brush}" FontSize="12" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"
                                                    Visibility="{Binding Notes, Converter={StaticResource NullToCollapsed}}"/>
@@ -93,10 +97,11 @@
                     <DockPanel Visibility="{Binding HasSelection, Converter={StaticResource BoolToVis}}">
                         <Border DockPanel.Dock="Top" Style="{StaticResource PanelHeader}" Padding="18,0,12,0">
                             <DockPanel VerticalAlignment="Center">
-                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" IsEnabled="{Binding IsSelectedDeleting, Converter={StaticResource InverseBool}}">
                                     <Button Content="重命名" Style="{StaticResource SmallGhostButton}" Command="{Binding Sessions.RenameSessionCommand}" CommandParameter="{Binding Selected}"/>
                                     <Button Content="编辑备注" Style="{StaticResource SmallGhostButton}" Command="{Binding Sessions.EditNotesCommand}" CommandParameter="{Binding Selected}"/>
                                     <Button Content="删除" Style="{StaticResource SmallGhostButton}" Foreground="{DynamicResource ErrBrush}" Margin="8,0,0,0"
+                                            ToolTip="{Binding Sessions.DeletionStatus}" ToolTipService.ShowOnDisabled="True"
                                             Command="{Binding Sessions.DeleteSessionCommand}" CommandParameter="{Binding Selected}"/>
                                 </StackPanel>
                                 <TextBlock Text="{Binding Selected.Name}" Style="{StaticResource PanelTitle}" FontSize="16" TextTrimming="CharacterEllipsis"/>
@@ -122,7 +127,7 @@
                                     <TextBlock Grid.Row="1" Text="时长" Style="{StaticResource InfoLabel}"/>
                                     <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource InfoValue}" FontFamily="{DynamicResource MonoFont}" Text="{Binding SelectedDurationText}"/>
                                     <TextBlock Grid.Row="1" Grid.Column="2" Text="读数" Style="{StaticResource InfoLabel}"/>
-                                    <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource InfoValue}" FontFamily="{DynamicResource MonoFont}" Text="{Binding Selected.TotalReadings, StringFormat={}{0:N0} 条}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource InfoValue}" FontFamily="{DynamicResource MonoFont}" Text="{Binding Selected.ReadingsText}" ToolTip="没有正常结束的会话未统计条数，其中可能有数据；删除前会显示数据库中的实际条数"/>
                                     <TextBlock Grid.Row="2" Text="标称采样率" Style="{StaticResource InfoLabel}"/>
                                     <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource InfoValue}" ToolTip="采集时记录的标称值，不代表设备实际输出频率">
                                         <Run Text="{Binding Selected.SampleRate, Mode=OneWay, StringFormat={}{0:0.###} Hz}" FontFamily="{DynamicResource MonoFont}"/><Run Text="（记录值）" Foreground="{DynamicResource MutedBrush}"/>
@@ -246,7 +251,7 @@
                                     </StackPanel>
                                 </WrapPanel>
                                 <StackPanel Orientation="Horizontal">
-                                    <Button Content="生成校正数据" Command="{Binding Sessions.ApplyBatchCorrectionCommand}" CommandParameter="{Binding Selected}" Margin="0,0,6,0"/>
+                                    <Button Content="生成校正数据" IsEnabled="{Binding IsSelectedDeleting, Converter={StaticResource InverseBool}}" Command="{Binding Sessions.ApplyBatchCorrectionCommand}" CommandParameter="{Binding Selected}" Margin="0,0,6,0"/>
                                     <Button Content="刷新参数列表" Style="{StaticResource GhostButton}" Command="{Binding Sessions.LoadCorrectionProfilesCommand}"/>
                                 </StackPanel>
                                 <ProgressBar Value="{Binding Sessions.CorrectionProgress}" Maximum="100" Height="4" Margin="0,8,0,0" Width="420" HorizontalAlignment="Left"

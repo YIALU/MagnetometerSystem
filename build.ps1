@@ -71,8 +71,14 @@ function Resolve-BuildVersion {
         return $v
     }
 
-    $tag = (& git describe --tags --exact-match HEAD 2>$null | Select-Object -First 1)
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tag)) {
+    # 先等 git 正常结束并取得退出码，再取第一行。直接接 Select-Object -First 1 时，取到一行就中止管道，
+    # git 若还没退出，$LASTEXITCODE 会变成 -1，误报没有标签（两种 PowerShell 都可能，取决于时机）。
+    # Windows PowerShell 5.1 在 Stop 下会把 git 的错误输出当成异常，看不到下面的说明；只在本函数内放宽，仍按退出码判断。
+    $ErrorActionPreference = 'Continue'
+    $describe = & git describe --tags --exact-match HEAD 2>$null
+    $describeExit = $LASTEXITCODE
+    $tag = $describe | Select-Object -First 1
+    if ($describeExit -ne 0 -or [string]::IsNullOrWhiteSpace($tag)) {
         Fail @"
 当前 HEAD 上没有 git tag，无法确定发布版本号。
 

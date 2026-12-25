@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using MagnetometerSystem.Core.Models;
 
 namespace MagnetometerSystem.Core.Calibration;
@@ -28,7 +29,7 @@ public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> S
 
 /// <summary>
 /// 解析外部 CSV / 文本文件中的三轴校正样本；只处理文本行，不读文件、不弹窗。
-/// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）。空字段保留位置：缺少任一必需轴的行跳过，不用后面的列补位。
+/// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）；没有表头、分号分隔的文件可用逗号作小数点，无法确定时不导入。空字段保留位置：缺少任一必需轴的行跳过，不用后面的列补位。
 /// 第一行列数足够且全部不是数值时视为表头，按列名定位各轴（列名后的“[单位]”不影响匹配）；
 /// 否则按位置取值，首列不是数值时视为时间戳并跳过。
 /// </summary>
@@ -64,7 +65,7 @@ public static class CalibrationCsvImporter
             var map = BuildColumnMap(columns, dual);
             // 列名里有纯数字的通道名时，只要三个轴都能按名称找到，仍然是表头。
             if (header.Count(f => f.Length > 0) >= requiredCols
-                && (!header.Any(p => TryParseDouble(p, out _)) || map.Take(3).All(c => c >= 0)))
+                && (!header.Any(p => TryParseDouble(p, out _) || DecimalCommaNumber.IsMatch(p)) || map.Take(3).All(c => c >= 0)))
             {
                 columnMap = map;
                 startIdx = 1;
@@ -76,13 +77,24 @@ public static class CalibrationCsvImporter
             }
         }
 
-        var layouts = columnMap == null ? FindFirstColumnLayouts(lines, separators) : [];
+        bool decimalComma = false;
+        if (columnMap == null)
+        {
+            var use = FindSemicolonFileComma(lines, requiredCols);
+            if (use == CommaUse.Undetermined)
+                return Failed("文件没有表头，又同时用了分号和逗号，不能确定逗号是小数点、千位分隔符还是列分隔符。"
+                    + "请把小数点改为“.”，并加上表头（如 X;Y;Z）后再导入。");
+            decimalComma = use == CommaUse.Decimal;
+            if (decimalComma) separators = ";";
+        }
+
+        var layouts = columnMap == null ? FindFirstColumnLayouts(lines, SplitRow) : [];
         for (int i = startIdx; i < lines.Count; i++)
         {
             var line = lines[i];
             if (string.IsNullOrWhiteSpace(line)) continue;
 
-            var parts = Split(line, separators, out _);
+            var parts = SplitRow(line);
             var map = columnMap;
             if (map == null)
             {
@@ -118,6 +130,12 @@ public static class CalibrationCsvImporter
             SkippedDetails = skippedDetails, SecondGroupDetails = secondDetails,
         };
 
+        string[] SplitRow(string line)
+        {
+            var parts = Split(line, separators, out _);
+            return decimalComma ? parts.Select(p => p.Replace(',', '.')).ToArray() : parts;
+        }
+
         void Skip(int index, string reason)
         {
             skippedLines++;
@@ -146,19 +164,58 @@ public static class CalibrationCsvImporter
         return false;
     }
 
+    private enum CommaUse { Separator, Decimal, Undetermined }
+
+    private static readonly Regex DecimalCommaNumber = new(@"^[+-]?\d+,\d+([eE][+-]?\d+)?$", RegexOptions.CultureInvariant);
+    private static readonly Regex ThousandsNumber = new(@"^[+-]?[1-9]\d{0,2},\d{3}$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// 没有表头时，判断分号分隔的文件里逗号的用途。只有全部依据一致才认定是小数点：按分号拆开后带逗号的列都是“数字,数字”，
+    /// 至少一个不可能是千位分隔，至少一行列数足够，并且没有用“.”作小数点的数值，也没有只用逗号分隔的数据行。
+    /// 没有这种写法的列时，逗号按原来的规则当分隔符；依据互相矛盾或不足时不猜。
+    /// </summary>
+    private static CommaUse FindSemicolonFileComma(IReadOnlyList<string> lines, int requiredCols)
+    {
+        bool decimals = false, certain = false, enoughColumns = false, conflict = false;
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var cells = Split(line, ";", out _);
+            if (cells.Length == 1)
+            {
+                conflict |= Split(line, ",", out _).Count(c => TryParseDouble(c, out _)) >= requiredCols;
+                continue;
+            }
+            enoughColumns |= cells.Length >= requiredCols;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                var cell = cells[i];
+                if (i == 0 && cell.Contains(':')) continue; // 时间里的逗号是毫秒，不作依据
+                if (DecimalCommaNumber.IsMatch(cell))
+                {
+                    decimals = true;
+                    certain |= !ThousandsNumber.IsMatch(cell);
+                }
+                else conflict |= cell.Contains(',') || cell.Contains('.') && TryParseDouble(cell, out _);
+            }
+        }
+        return !decimals ? CommaUse.Separator
+            : certain && enoughColumns && !conflict ? CommaUse.Decimal : CommaUse.Undetermined;
+    }
+
     private enum FirstColumn { X, Timestamp, Ambiguous }
 
     /// <summary>
     /// 没有表头时，按列数判断首列是 X 还是时间戳。首列全部不是数值，或日期多于数值，才是时间戳；数值占多数时是 X。
     /// 其余情况没有依据，不能靠写坏的行把正常行移一列。首列为空的行不参与判断：它是缺了首列，不能再用后面的列补位。
     /// </summary>
-    private static Dictionary<int, FirstColumn> FindFirstColumnLayouts(IReadOnlyList<string> lines, string separators)
+    private static Dictionary<int, FirstColumn> FindFirstColumnLayouts(IReadOnlyList<string> lines, Func<string, string[]> split)
     {
         var votes = new Dictionary<int, (int Text, int Number, int Date)>();
         foreach (var line in lines)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
-            var parts = Split(line, separators, out _);
+            var parts = split(line);
             if (parts[0].Length == 0) continue;
             var (text, number, date) = votes.GetValueOrDefault(parts.Length);
             if (TryParseDouble(parts[0], out _)) number++;

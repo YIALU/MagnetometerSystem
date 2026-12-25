@@ -151,6 +151,13 @@ public partial class SessionListViewModel : ObservableObject
     [ObservableProperty]
     private long _activeSessionReadingCount;
 
+    // ---- 删除 ----
+    /// <summary>本窗口正在删除的会话；一次只删除一个。</summary>
+    [ObservableProperty] private string? _deletingSessionId;
+
+    /// <summary>删除进度说明；没有在删除时为 null。</summary>
+    [ObservableProperty] private string? _deletionStatus;
+
     // ---- 批量校正 ----
     [ObservableProperty]
     private ObservableCollection<OrthogonalityParams> _availableProfiles = new();
@@ -541,7 +548,7 @@ public partial class SessionListViewModel : ObservableObject
             var info = await _storageService.GetSessionDeletionInfoAsync(session.Id);
             if (info.Activity == SessionActivity.InUse)
             {
-                _dialogs.Notify($"会话 '{session.Name}' 正在被另一个程序窗口采集，或无法确认是否在采集，不能删除。\n" +
+                _dialogs.Notify($"会话 '{session.Name}' 正在被另一个程序窗口采集或删除，或无法确认是否在采集，不能删除。\n" +
                     $"数据库中已有 {info.ActualReadings} 条读数。请先在采集它的窗口中断开连接。", "无法删除");
                 return;
             }
@@ -563,8 +570,23 @@ public partial class SessionListViewModel : ObservableObject
                     $"确定要删除会话 '{session.Name}' 及其 {info.ActualReadings} 条数据吗？此操作不可恢复。", "确认删除"))
                 return;
 
-            await _storageService.DeleteSessionAsync(session.Id, info.ActualReadings);
-            await RefreshSessionsAsync();
+            DeletionStatus = $"正在删除 {session.Name}…可以继续采集和其他操作";
+            DeletingSessionId = session.Id;
+            try
+            {
+                var progress = new Progress<SessionDeletionProgress>(p =>
+                {
+                    if (DeletingSessionId == session.Id) // 迟到的进度不再显示
+                        DeletionStatus = $"正在删除 {session.Name}：{(p.CorrectedResults ? "改正结果" : "")}已删 {p.Deleted:N0} / 共 {p.Total:N0} 条，可以继续采集和其他操作";
+                });
+                await _storageService.DeleteSessionAsync(session.Id, info.ActualReadings, progress);
+            }
+            finally
+            {
+                await RefreshSessionsAsync(); // 失败时可能已删掉一部分并标为“删除未完成”
+                DeletingSessionId = null;
+                DeletionStatus = null;
+            }
         }
         catch (Exception ex)
         {

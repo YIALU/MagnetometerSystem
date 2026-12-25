@@ -168,8 +168,8 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
                 AvailableSessions.Clear();
                 foreach (var session in sessions)
                 {
-                    // 仅显示已结束的会话
-                    if (session.EndedAt != null)
+                    // 仅显示已结束且数据完整的会话
+                    if (session.EndedAt != null && !session.IsDeletionPending)
                     {
                         AvailableSessions.Add(session);
                     }

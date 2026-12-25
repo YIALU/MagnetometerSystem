@@ -53,6 +53,21 @@ CREATE TABLE IF NOT EXISTS correction_generations (
     PRIMARY KEY (session_id, storage_id)
 );
 
+-- 正在分批删除、尚未删完的会话。标记与会话行一起级联清除；存在期间数据不完整，不能读取，只能继续删除。
+CREATE TABLE IF NOT EXISTS session_deletions (
+    session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    started_at  TEXT NOT NULL
+);
+
+-- 触发器对任何版本的程序都生效：旧版本若仍在写这个会话，写入失败并留在它的待写队列，而不是写进去再被删掉。
+CREATE TRIGGER IF NOT EXISTS readings_reject_deleting BEFORE INSERT ON readings
+WHEN EXISTS (SELECT 1 FROM session_deletions WHERE session_id = NEW.session_id)
+BEGIN SELECT RAISE(ABORT, '会话正在删除，不能再写入数据'); END;
+
+CREATE TRIGGER IF NOT EXISTS corrected_readings_reject_deleting BEFORE INSERT ON corrected_readings
+WHEN EXISTS (SELECT 1 FROM session_deletions WHERE session_id = NEW.session_id)
+BEGIN SELECT RAISE(ABORT, '会话正在删除，不能再写入数据'); END;
+
 CREATE TABLE IF NOT EXISTS orthogonality_profiles (
     unit            TEXT NOT NULL DEFAULT '',
     id              TEXT PRIMARY KEY,

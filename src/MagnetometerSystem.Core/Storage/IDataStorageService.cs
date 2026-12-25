@@ -52,8 +52,10 @@ public interface IDataStorageService
     /// <summary>
     /// 删除会话及其数据。任何实例正在采集、无法确认或会话未结束时抛出且不删除；
     /// <paramref name="expectedReadings"/> 为用户确认时看到的条数，与删除时的实际条数不同则不删除。
+    /// 大会话分批删除，期间其他会话照常保存。中途失败或退出时会话标为 <see cref="SessionInfo.IsDeletionPending"/>，
+    /// 剩余数据不能再读取；再次调用从中断处继续。<paramref name="progress"/> 在每个阶段开始、结束和其间定时报告，可能来自后台线程。
     /// </summary>
-    Task DeleteSessionAsync(string sessionId, long? expectedReadings = null);
+    Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null);
 
     /// <summary>更新会话名称和备注</summary>
     Task UpdateSessionAsync(string sessionId, string name, string? notes);
@@ -109,6 +111,23 @@ public class SessionInfo
     public ConnectionType ConnectionType { get; set; }
     public string? Notes { get; set; }
     public long TotalReadings { get; set; }
+
+    /// <summary>
+    /// 列表中显示的条数。<see cref="TotalReadings"/> 只在结束时更新，没有结束信息时不能显示成“0 条”。
+    /// </summary>
+    public string ReadingsText => IsDeleting ? "正在删除"
+        : IsDeletionPending ? "删除未完成"
+        : EndedAt != null ? $"{TotalReadings:N0} 条"
+        : IsCollecting ? "采集中" : "未正常结束";
+
+    /// <summary>读取列表时有程序实例正在采集这个会话（旧版本程序不登记，识别不到）。</summary>
+    public bool IsCollecting { get; set; }
+
+    /// <summary>上次删除中途停止：剩余数据不完整，只能继续删除。</summary>
+    public bool IsDeletionPending { get; set; }
+
+    /// <summary>读取列表时正在被本窗口或另一个窗口删除；此时 <see cref="IsDeletionPending"/> 也为 true。</summary>
+    public bool IsDeleting { get; set; }
 }
 
 /// <summary>会话是否可能正在被采集，用于删除前判断。</summary>
@@ -125,6 +144,9 @@ public enum SessionActivity
 }
 
 public sealed record SessionDeletionInfo(SessionActivity Activity, long ActualReadings);
+
+/// <summary>删除进度。先删改正结果，再删读数，两个阶段分别计数；继续删除时总数是剩余的条数。</summary>
+public sealed record SessionDeletionProgress(bool CorrectedResults, long Deleted, long Total);
 
 public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError);
 

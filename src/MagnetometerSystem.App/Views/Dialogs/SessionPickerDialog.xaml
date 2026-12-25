@@ -27,7 +27,7 @@
                 <DataGridTextColumn Header="开始时间" Binding="{Binding StartedAt, StringFormat='yyyy-MM-dd HH:mm:ss'}" Width="150"/>
                 <DataGridTextColumn Header="传感器" Binding="{Binding SensorType}" Width="130"/>
                 <DataGridTextColumn Header="通道" Binding="{Binding ChannelCount}" Width="60"/>
-                <DataGridTextColumn Header="样本数" Binding="{Binding TotalReadings}" Width="80"/>
+                <DataGridTextColumn Header="样本数" Binding="{Binding ReadingsText}" SortMemberPath="TotalReadings" Width="90"/>
                 <DataGridTextColumn Header="备注" Binding="{Binding Notes}" Width="160"/>
             </DataGrid.Columns>
         </DataGrid>

@@ -51,6 +51,18 @@ internal static class DatabaseLocks
     /// <summary>取得会话的独占权；正在采集、或因任何原因无法确认时返回 null。</summary>
     public static Hold? TryHoldSession(string dbPath, string sessionId) => TryAcquire(SessionPath(dbPath, sessionId));
 
+    /// <summary>只查看会话是否正被占用（包括本实例），不创建锁文件，也不影响占用者。</summary>
+    public static bool IsSessionHeld(string dbPath, string sessionId)
+    {
+        try
+        {
+            using var probe = new FileStream(SessionPath(dbPath, sessionId), FileMode.Open, FileAccess.Read, FileShare.Read);
+            return false;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+    }
+
     /// <summary>同一数据库同时只允许一个实例写改正结果；被占用时返回 null。</summary>
     public static Hold? TryHoldCorrection(string dbPath) => TryAcquire(CorrectionPath(dbPath));
 

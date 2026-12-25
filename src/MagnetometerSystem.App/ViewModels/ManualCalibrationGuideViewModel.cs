@@ -24,10 +24,18 @@ public sealed partial class ManualPointSlot(int point) : ObservableObject
 
     public string Description => $"第 {Number} 点 · {ManualPoses.Faces[ManualPoses.FaceOf(Point)].Name} · {ManualPoses.HeadingOf(Point):0}° · "
         + (IsRecorded ? IsCurrent ? "正在重录" : "已记录，点击可重录" : IsCurrent ? "当前点" : "未记录，点击可先做这一点");
+
+    /// <summary>格子外层的列表项没有另设名称，读屏软件读的就是这段文字。</summary>
+    public override string ToString() => Description;
 }
 
 /// <summary>格子的一行：一个面的 8 个方向。</summary>
-public sealed record ManualGuideRow(ManualPoseFace Face, IReadOnlyList<ManualPointSlot> Slots);
+public sealed record ManualGuideRow(ManualPoseFace Face, IReadOnlyList<ManualPointSlot> Slots)
+{
+    /// <summary>列表行没有另设名称时，读屏软件读的就是这段文字。</summary>
+    public override string ToString() =>
+        $"第 {ManualPoses.FaceOf(Slots[0].Point) + 1} 面，已记录 {Slots.Count(s => s.IsRecorded)} / {Slots.Count}";
+}
 
 /// <summary>保存的设定；单三轴与双三轴的探头不同，轴对应分别保存。轴以名称保存，未设定为 null。</summary>
 public sealed class ManualGuideSettings
