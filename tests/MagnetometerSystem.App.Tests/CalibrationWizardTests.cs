@@ -495,7 +495,7 @@ public class CalibrationWizardTests
         using var f = await Fixture.CreateAsync();
         var vm = f.Ortho;
         // 剔除规则遇到非有限值会整批失效：48 点都已记录也不能提示可以结束。
-        // 采满后重录第 48 点：每 6 点一次的覆盖度估算不支持非有限值，这里只验证结束提示。
+        // 采满后重录第 48 点，验证结束提示。
         await CollectManualAsync(f, Enumerable.Range(0, 48).Select(i => DistortedSample(i, 48)));
         vm.Guide.SelectPointCommand.Execute(vm.Guide.Slots[47]);
         for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading([double.NaN, 1, 1]));
@@ -621,14 +621,14 @@ public class CalibrationWizardTests
         // 表头按列名（不分大小写的别名）而不是列位置取 X、Y、Z；解析失败的行计入跳过，空行不计。
         vm.FittingUnit = "uT";
         vm.ImportCsvFile(aliases);
-        Assert.Equal("已从文件导入 3 个样本（跳过 1 行）", vm.CollectionStatus);
+        Assert.Equal("已从文件导入 3 个样本（跳过 1 行）。第 4 行 Z（第 2 列）不是有效数值。", vm.CollectionStatus);
         Assert.Equal("uT", vm.CollectedUnit);
         AssertSamples(vm.CollectedData, [1, 2, 3], [4, 5, 6], [7, 8, 9]);
 
         // 双三轴、分号分隔。两组各自拟合：第二组缺列的行只计入第一组。
         vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
         vm.ImportCsvFile(Write("dual.csv", "X1;Y1;Z1;X2;Y2;Z2", "1;2;3;4;5;6", "7;8;9;;;", "10;11;12;13;14;15"));
-        Assert.Equal("已从文件导入 3 个样本", vm.CollectionStatus);
+        Assert.Equal("已从文件导入 3 个样本。第二组只有 2 个样本：第 3 行缺少 X2（第 4 列），缺少 Y2（第 5 列），缺少 Z2（第 6 列）。", vm.CollectionStatus);
         AssertSamples(vm.CollectedData, [1, 2, 3], [7, 8, 9], [10, 11, 12]);
         AssertSamples(vm.SnapshotSecondGroupSamples(), [4, 5, 6], [13, 14, 15]);
 
@@ -771,8 +771,6 @@ public class CalibrationWizardTests
     {
         using var f = await Fixture.CreateAsync();
         var vm = f.Ortho;
-        List<double[]> samples = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
-
         // 第一次确定单位（选择文件单位）：旧数值不套用，并说明原来填的是什么。
         vm.ReferenceFieldStrength = 50000;
         vm.FittingUnit = "nT";
@@ -795,6 +793,11 @@ public class CalibrationWizardTests
         vm.ImportCsvFile(path);
         Assert.Null(vm.ReferenceFieldStrength);
         Assert.Contains("48000 nT", vm.CollectionStatus);
+        Assert.Contains("48000 nT", vm.ReferenceFieldNotice);
+
+        // 重新填写后提示消失；计算使用新填写的数值。
+        vm.ReferenceFieldStrength = 48;
+        Assert.Null(vm.ReferenceFieldNotice);
     });
 
     [Fact]

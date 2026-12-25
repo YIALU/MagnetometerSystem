@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using MagnetometerSystem.Core.Models;
 
 namespace MagnetometerSystem.Core.Calibration;
 
@@ -6,113 +8,258 @@ namespace MagnetometerSystem.Core.Calibration;
 /// CSV 导入结果：第一组、第二组（仅双三轴）三轴样本，以及无法解析而跳过的行数（空行不计）。
 /// 双三轴时第二组缺列或无法解析的行只计入第一组，所以第二组可能比第一组少。
 /// </summary>
-public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> Second, int SkippedLines);
+public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> Second, int SkippedLines)
+{
+    /// <summary>整个文件不能导入的原因（表头缺列、单位不明确或是校正采集的原始记录）；为 null 时按样本数判断。</summary>
+    public string? Error { get; init; }
+
+    /// <summary>表头为所用各轴写明的磁场单位（nT / uT / mT / T）；没有写明时为空。</summary>
+    public string Unit { get; init; } = "";
+
+    /// <summary>表头带有改正版本列：文件里是改正后的数值，不是原始读数。</summary>
+    public bool IsCorrectedExport { get; init; }
+
+    /// <summary>前几个跳过的行：行号，以及缺少或无法解析的轴和列号。</summary>
+    public IReadOnlyList<string> SkippedDetails { get; init; } = [];
+
+    /// <summary>双三轴：前几个只缺第二组的行。</summary>
+    public IReadOnlyList<string> SecondGroupDetails { get; init; } = [];
+}
 
 /// <summary>
 /// 解析外部 CSV / 文本文件中的三轴校正样本；只处理文本行，不读文件、不弹窗。
-/// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）。
-/// 第一行列数足够且全部不是数值时视为表头，按列名定位各轴；否则按位置取值，首列不是数值时视为时间戳并跳过。
+/// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）。空字段保留位置：缺少任一必需轴的行跳过，不用后面的列补位。
+/// 第一行列数足够且全部不是数值时视为表头，按列名定位各轴（列名后的“[单位]”不影响匹配）；
+/// 否则按位置取值，首列不是数值时视为时间戳并跳过。
 /// </summary>
 public static class CalibrationCsvImporter
 {
+    private const int MaxDetails = 3;
+    private const string AllSeparators = ",;\t";
+
     public static CalibrationCsvImport Parse(IReadOnlyList<string> lines, bool dual)
     {
-        var importedData = new List<double[]>();
-        var importedDataSecond = new List<double[]>();
+        if (IsCollectionSidecar(lines))
+            return Failed("这是校正采集的原始记录文件，不能导入：跳过、重录、撤销和清空只写成 # 注释，已作废的点仍留在数据行里，"
+                + "直接导入会把它们算进拟合。请改用“已保存会话”加载同一次采集，或从数据页导出该会话的 CSV 再导入。");
+
+        var first = new List<double[]>();
+        var second = new List<double[]>();
+        var skippedDetails = new List<string>();
+        var secondDetails = new List<string>();
         int skippedLines = 0;
         int requiredCols = dual ? 6 : 3;
 
-        // 第一行特判 header：所有列都无法 parse 成 double ⇒ 是 header
         int startIdx = 0;
+        var separators = AllSeparators;
         int[]? columnMap = null; // 长度 = requiredCols，映射到具体列索引
+        string? error = null;
+        var unit = "";
+        bool corrected = false;
         if (lines.Count > 0)
         {
-            var firstParts = SplitCsvLine(lines[0]);
-            if (firstParts.Length >= requiredCols && !firstParts.Any(p => TryParseDouble(p, out _)))
+            var header = Split(lines[0], AllSeparators, out var unclosedQuote);
+            if (unclosedQuote) return Failed("表头的引号没有闭合（列名中可能有换行），不能确定各列的位置。");
+            var columns = header.Select(HeaderColumn.Parse).ToArray();
+            var map = BuildColumnMap(columns, dual);
+            // 列名里有纯数字的通道名时，只要三个轴都能按名称找到，仍然是表头。
+            if (header.Count(f => f.Length > 0) >= requiredCols
+                && (!header.Any(p => TryParseDouble(p, out _)) || map.Take(3).All(c => c >= 0)))
             {
-                // 是 header，尝试按列名定位
-                columnMap = BuildColumnMap(firstParts, dual);
+                columnMap = map;
                 startIdx = 1;
+                // 表头只用一种分隔符时，数据行也只按它拆分：小数逗号或时间里的逗号不会多拆出一列。
+                var used = AllSeparators.Where(lines[0].Contains).ToArray();
+                if (used.Length == 1) separators = new string(used);
+                corrected = columns.Any(c => c.Name.Equals("CorrectionVersion", StringComparison.OrdinalIgnoreCase));
+                error = CheckHeader(columns, map, dual, out unit);
             }
         }
 
+        var timestampedCounts = columnMap == null ? FindTimestampedColumnCounts(lines, separators) : [];
         for (int i = startIdx; i < lines.Count; i++)
         {
             var line = lines[i];
             if (string.IsNullOrWhiteSpace(line)) continue;
 
-            var parts = SplitCsvLine(line);
-
-            // 有 header 列名映射时直接按 map 取
-            if (columnMap != null)
+            var parts = Split(line, separators, out _);
+            var map = columnMap;
+            if (map == null)
             {
-                if (!TryExtractByMap(parts, columnMap, 0, 3, out var triple)) { skippedLines++; continue; }
-                importedData.Add(triple);
-                if (dual)
+                int offset = parts.Length > requiredCols && timestampedCounts.Contains(parts.Length) ? 1 : 0;
+                if (parts.Length < requiredCols)
                 {
-                    if (TryExtractByMap(parts, columnMap, 3, 3, out var triple2))
-                        importedDataSecond.Add(triple2);
+                    Skip(i, $"只有 {parts.Length} 列，至少需要 {requiredCols} 列");
+                    continue;
                 }
+                map = Enumerable.Range(offset, requiredCols).ToArray();
+            }
+
+            if (!TryExtract(parts, map, 0, dual, out var triple, out var problem))
+            {
+                Skip(i, problem);
                 continue;
             }
-
-            // 无 header：先尝试前 3 列；若前 3 列含非 double（可能第一列是时间戳）则跳过第一列试 1..3
-            if (parts.Length < requiredCols) { skippedLines++; continue; }
-
-            int offset = 0;
-            if (!TryParseDouble(parts[0], out _) && parts.Length >= requiredCols + 1) offset = 1;
-
-            if (parts.Length < offset + requiredCols) { skippedLines++; continue; }
-
-            if (TryParseDouble(parts[offset], out var bx) &&
-                TryParseDouble(parts[offset + 1], out var by) &&
-                TryParseDouble(parts[offset + 2], out var bz))
-            {
-                importedData.Add(new[] { bx, by, bz });
-
-                if (dual && parts.Length >= offset + 6 &&
-                    TryParseDouble(parts[offset + 3], out var bx2) &&
-                    TryParseDouble(parts[offset + 4], out var by2) &&
-                    TryParseDouble(parts[offset + 5], out var bz2))
-                {
-                    importedDataSecond.Add(new[] { bx2, by2, bz2 });
-                }
-            }
-            else
-            {
-                skippedLines++;
-            }
+            first.Add(triple);
+            if (!dual) continue;
+            if (TryExtract(parts, map, 3, dual, out var triple2, out problem)) second.Add(triple2);
+            else if (secondDetails.Count < MaxDetails) secondDetails.Add(Describe(i, problem));
         }
 
-        return new CalibrationCsvImport(importedData, importedDataSecond, skippedLines);
+        return new CalibrationCsvImport(first, second, skippedLines)
+        {
+            Error = error, Unit = unit, IsCorrectedExport = corrected,
+            SkippedDetails = skippedDetails, SecondGroupDetails = secondDetails,
+        };
+
+        void Skip(int index, string reason)
+        {
+            skippedLines++;
+            if (skippedDetails.Count < MaxDetails) skippedDetails.Add(Describe(index, reason));
+        }
+
+        static string Describe(int index, string reason) => $"第 {index + 1} 行{(char.IsAscii(reason[0]) ? " " : "")}{reason}";
     }
 
-    private static string[] SplitCsvLine(string line) =>
-        line.Split(new[] { ',', '\t', ';' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(p => p.Trim()).ToArray();
+    private static CalibrationCsvImport Failed(string error) => new([], [], 0) { Error = error };
+
+    /// <summary>
+    /// 校正采集时写的旁路记录（*_raw.csv）：以“# Calibration Profile”开头，或第一行非注释是 point_index,timestamp,…。
+    /// </summary>
+    private static bool IsCollectionSidecar(IReadOnlyList<string> lines)
+    {
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (line.StartsWith("# Calibration Profile", StringComparison.Ordinal)) return true;
+            if (line.StartsWith('#')) continue;
+            var fields = Split(line, AllSeparators, out _);
+            return fields.Length >= 2 && fields[0].Equals("point_index", StringComparison.OrdinalIgnoreCase)
+                && fields[1].Equals("timestamp", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 没有表头时，按列数判断首列是不是时间戳：同样列数的行里，首列非数值的占多数才是。
+    /// 个别行的首列为空或写坏时，它是缺了 X，不能当成时间戳跳过、再用后面的列补位。
+    /// </summary>
+    private static HashSet<int> FindTimestampedColumnCounts(IReadOnlyList<string> lines, string separators)
+    {
+        var votes = new Dictionary<int, (int Text, int Number, bool Date)>();
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var parts = Split(line, separators, out _);
+            if (parts[0].Length == 0) continue;
+            var (text, number, date) = votes.GetValueOrDefault(parts.Length);
+            votes[parts.Length] = TryParseDouble(parts[0], out _)
+                ? (text, number + 1, date)
+                : (text + 1, number, date || DateTime.TryParse(parts[0], CultureInfo.InvariantCulture, out _));
+        }
+        return votes.Where(v => v.Value.Text > v.Value.Number || (v.Value.Text == v.Value.Number && v.Value.Date))
+            .Select(v => v.Key).ToHashSet();
+    }
+
+    /// <summary>
+    /// 按分隔符拆分并保留空字段；支持双引号字段（与本软件导出的转义一致）。
+    /// 与逗号或分号相邻的制表符只当空白，不另算一列。
+    /// </summary>
+    private static string[] Split(string line, string separators, out bool unclosedQuote)
+    {
+        var fields = new List<string>();
+        var field = new StringBuilder();
+        bool quoted = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (quoted)
+            {
+                if (c != '"') field.Append(c);
+                else if (i + 1 < line.Length && line[i + 1] == '"') { field.Append('"'); i++; }
+                else quoted = false;
+            }
+            else if (c == '"' && string.IsNullOrWhiteSpace(field.ToString())) { field.Clear(); quoted = true; }
+            else if (separators.Contains(c) && !(c == '\t' && IsPadding(line, i, separators)))
+            {
+                fields.Add(field.ToString().Trim());
+                field.Clear();
+            }
+            else field.Append(c);
+        }
+        fields.Add(field.ToString().Trim());
+        unclosedQuote = quoted;
+        return fields.ToArray();
+    }
+
+    private static bool IsPadding(string line, int tab, string separators)
+    {
+        bool IsMark(int i) => i >= 0 && i < line.Length && line[i] is ',' or ';' && separators.Contains(line[i]);
+        int before = tab - 1, after = tab + 1;
+        while (before >= 0 && line[before] == ' ') before--;
+        while (after < line.Length && line[after] == ' ') after++;
+        return IsMark(before) || IsMark(after);
+    }
 
     private static bool TryParseDouble(string s, out double v) =>
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v);
 
-    private static bool TryExtractByMap(string[] parts, int[] map, int start, int count, out double[] result)
+    /// <summary>按映射取一组三轴；任一轴缺少、无法解析或不是有限数值时返回 false，并说明是哪个轴、哪一列。</summary>
+    private static bool TryExtract(string[] parts, int[] map, int start, bool dual, out double[] result, out string problem)
     {
-        result = new double[count];
-        for (int i = 0; i < count; i++)
+        result = new double[3];
+        var problems = new List<string>();
+        for (int i = 0; i < 3; i++)
         {
-            int colIdx = map[start + i];
-            if (colIdx < 0 || colIdx >= parts.Length || !TryParseDouble(parts[colIdx], out result[i]))
-                return false;
+            int col = map[start + i];
+            var axis = AxisName(start + i, dual);
+            if (col < 0) problems.Add($"缺少 {axis}（表头没有这一列）");
+            else if (col >= parts.Length || parts[col].Length == 0) problems.Add($"缺少 {axis}（第 {col + 1} 列）");
+            else if (!TryParseDouble(parts[col], out result[i]) || !double.IsFinite(result[i]))
+                problems.Add($"{axis}（第 {col + 1} 列）不是有效数值");
         }
-        return true;
+        problem = string.Join("，", problems);
+        return problems.Count == 0;
+    }
+
+    private static string AxisName(int index, bool dual) => "XYZ"[index % 3] + (dual ? (index / 3 + 1).ToString() : "");
+
+    /// <summary>表头的一列：名称，以及名称后“[单位]”中的单位文字（导出时的“未知单位”视为没有写明）。</summary>
+    private sealed record HeaderColumn(string Name, string Unit)
+    {
+        public static HeaderColumn Parse(string text)
+        {
+            int open = text.LastIndexOf('[');
+            if (open <= 0 || !text.EndsWith(']')) return new(text, "");
+            var unit = text[(open + 1)..^1].Trim();
+            return new(text[..open].Trim(), unit == "未知单位" ? "" : unit);
+        }
+    }
+
+    /// <summary>检查表头：第一组的三个轴都在，写明的单位都是同一个磁场单位。返回不能导入的原因，没有问题时为 null。</summary>
+    private static string? CheckHeader(HeaderColumn[] columns, int[] map, bool dual, out string unit)
+    {
+        unit = "";
+        var missing = Enumerable.Range(0, 3).Where(i => map[i] < 0).Select(i => AxisName(i, dual)).ToArray();
+        if (missing.Length > 0)
+            return $"表头中没有 {string.Join("、", missing)} 列（列名为 {string.Join("、", columns.Select(c => c.Name))}）。";
+        var declared = map.Where(c => c >= 0).Select(c => columns[c].Unit).Where(u => u.Length > 0).Distinct().ToArray();
+        var units = declared.Select(OrthogonalityParams.CanonicalUnit).Distinct().ToArray();
+        if (units.Contains(""))
+            return $"表头中三轴的单位是 {string.Join("、", declared)}，不是 nT / uT / mT / T 磁场单位。";
+        if (units.Length > 1)
+            return $"表头中各轴的单位不同（{string.Join("、", declared)}），不会自动换算。";
+        unit = units.FirstOrDefault() ?? "";
+        return null;
     }
 
     /// <summary>
     /// 按 header 列名定位 X/Y/Z (双三轴: X1/Y1/Z1/X2/Y2/Z2)。
-    /// 找不到的列返回 -1，TryExtractByMap 会因此返回 false 并跳行。
+    /// 找不到的列返回 -1，取值时会因此跳行。
     /// </summary>
-    private static int[] BuildColumnMap(string[] headers, bool dual)
+    private static int[] BuildColumnMap(HeaderColumn[] headers, bool dual)
     {
-        var lower = headers.Select(h => h.ToLowerInvariant().Trim()).ToArray();
+        var lower = headers.Select(h => h.Name.ToLowerInvariant()).ToArray();
 
         int find(params string[] names)
         {
