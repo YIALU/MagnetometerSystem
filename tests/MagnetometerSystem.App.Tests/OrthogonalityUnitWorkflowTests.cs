@@ -216,7 +216,8 @@ public class OrthogonalityUnitWorkflowTests
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ManualResetEventSlim Release { get; } = new(false);
         public string? InputUnit { get; private set; }
-        public OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null)
+        public OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null,
+            int minSampleCount = OrthogonalityCalculator.DefaultMinSampleCount)
         {
             InputUnit = unit;
             Entered.TrySetResult();

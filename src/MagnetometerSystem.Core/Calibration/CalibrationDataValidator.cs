@@ -38,12 +38,19 @@ public static class CalibrationDataValidator
     // 建议最小球面覆盖度
     private const double RecommendedMinCoverage = 0.3;  // 30%
 
+    // 手动批次：任意方向到最近样本方向的最大夹角超过此值时提醒方位集中。
+    // 模拟参考：6 面 × 8 方向（磁倾角 20°–75°、手摆偏差 10°、少 5 点）为 27°–49°，只转上半球约 87°。
+    private const double MaxManualDirectionGap = 60;  // 度
+
     /// <summary>   
     /// 验证采集数据的合理性。
     /// 所有检查项均为警告，不阻止用户继续操作。
     /// 用户可能只需要部分旋转时段的数据，或从外部导入已筛选的数据。
     /// </summary>
-    public static CalibrationDataValidation Validate(List<double[]> data, string unit = "nT")
+    public static CalibrationDataValidation Validate(List<double[]> data, string unit = "nT") =>
+        Validate(data, unit, suggestMoreSamples: true);
+
+    private static CalibrationDataValidation Validate(List<double[]> data, string unit, bool suggestMoreSamples)
     {
         var result = new CalibrationDataValidation();
         result.SampleCount = data.Count;
@@ -56,7 +63,7 @@ public static class CalibrationDataValidator
         }
 
         // 1. 样本数量检查（仅警告）
-        if (data.Count < RecommendedMinSampleCount)
+        if (suggestMoreSamples && data.Count < RecommendedMinSampleCount)
         {
             result.Warnings.Add($"样本数量较少：当前 {data.Count} 个，建议至少 {RecommendedMinSampleCount} 个以获得更好的校正效果");
         }
@@ -135,6 +142,38 @@ public static class CalibrationDataValidator
 
         return result;
     }
+
+    /// <summary>
+    /// 校验一批拟合样本。手动逐点记录的批次点数本来就少，不建议 200 个样本，改为检查方位是否集中；双三轴逐组检查。
+    /// 其他来源与按第一组样本校验相同。
+    /// </summary>
+    public static CalibrationDataValidation Validate(CalibrationSamples samples)
+    {
+        var result = Validate(samples.First, samples.Unit, suggestMoreSamples: !samples.ManualPoints);
+        if (!samples.ManualPoints || !result.IsValid) return result;
+
+        bool dual = samples.ChannelCount == 6;
+        AddDirectionWarning(result, samples.First, dual ? "第一组" : "");
+        if (dual) AddDirectionWarning(result, samples.Second, "第二组");
+        return result;
+    }
+
+    /// <summary>参与拟合的样本方位集中时增加一条警告，说明缺哪一侧。</summary>
+    private static void AddDirectionWarning(CalibrationDataValidation result, List<double[]> data, string group)
+    {
+        if (DirectionGapEstimator.Estimate(RemoveOutliers(data)) is not { } gap)
+        {
+            result.Warnings.Add($"{group}没有可用于检查方位的样本");
+            return;
+        }
+        if (gap.Degrees <= MaxManualDirectionGap) return;
+        result.Warnings.Add($"{group}方位覆盖不足：有方向与最近样本相差约 {gap.Degrees:F0}°（建议不超过 {MaxManualDirectionGap:F0}°），"
+            + $"缺少磁场朝向传感器 {DescribeSide(gap.Direction)} 一侧的样本，建议补采这一侧或继续换面采集");
+    }
+
+    /// <summary>方向所在的一侧，例如“-Z”；偏向棱或角时列出多个轴，例如“+X-Z”。</summary>
+    private static string DescribeSide(double[] direction) => string.Concat(
+        direction.Select((v, i) => Math.Abs(v) >= 0.5 ? (v > 0 ? "+" : "-") + "XYZ"[i] : ""));
 
     /// <summary>
     /// 剔除总场偏离均值超过 3 倍标准差的异常点

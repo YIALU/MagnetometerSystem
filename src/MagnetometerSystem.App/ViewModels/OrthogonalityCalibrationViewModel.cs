@@ -79,12 +79,13 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// <summary>
     /// 换一批拟合数据：样本、单位、通道数与来源一起替换，清掉上一批的结果，返回这一批的代号；旧批次的回调与计算不再生效。
     /// <paramref name="map"/> 是取样用的通道（导入文件时为 null），<paramref name="sourceKey"/> 为空表示不记来源。
+    /// <paramref name="manualPoints"/> 表示手动逐点记录：拟合门槛与校验提示随这一批冻结，不看界面当前选中的采集方式。
     /// </summary>
     private long ReplaceBatch(IEnumerable<double[]> first, IEnumerable<double[]> second, string unit, int channelCount,
-        int[]? map, string sourceKey)
+        int[]? map, string sourceKey, bool manualPoints = false)
     {
         if (OrthogonalityParams.CanonicalUnit(ReferenceUnit) != unit) ReferenceFieldStrength = null;
-        var generation = _samples.Replace(first, second, unit, channelCount, sourceKey, map);
+        var generation = _samples.Replace(first, second, unit, channelCount, sourceKey, map, manualPoints);
         FittingUnit = unit;
         CalculationResult = null;
         SecondCalculationResult = null;
@@ -181,7 +182,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             _ = LoadSessionDataAsync(session);
     }
 
-    public const int ManualPointTarget = 48;
+    public const int ManualPointTarget = OrthogonalityCalculator.ManualPointTarget;
 
     public OrthogonalityCalibrationViewModel(
         IOrthogonalityService orthogonalityService,
@@ -273,7 +274,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         // Step 2 → Step 3：执行校验（仅展示警告，不阻止）
         if (CurrentStep == 2)
         {
-            var validation = CalibrationDataValidator.Validate(SnapshotSamples(), CollectedUnit);
+            var validation = CalibrationDataValidator.Validate(_samples.Snapshot());
             DataValidation = validation;
             HasValidationWarnings = validation.Warnings.Count > 0;
 
@@ -322,7 +323,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         2 when IsCollecting => "先结束采集，再进入下一步",
         2 when SamplesFromOtherSource => "已有样本来自另一个数据来源：切回该来源，或在当前来源重新采集 / 加载",
         2 when FittingMapMismatch => "拟合通道已更改，与已有样本不一致：改回原来的通道，或重新采集 / 加载",
-        2 => CollectedSampleCount >= 3 ? $"至少需要 3 个样本，已有 {CollectedSampleCount:N0} 个" : $"至少需要 3 个样本，当前 {CollectedSampleCount:N0} 个",
+        2 when CollectedSampleCount == 0 => "还没有样本，先采集或加载数据",
+        2 => $"计算{(_samples.ChannelCount == 6 ? "时每组" : "")}至少需要 {OrthogonalityCalculator.MinSampleCountFor(_samples.ManualPoints)} 个有效样本，已有 {CollectedSampleCount:N0} 个样本",
         3 when CanGoNext => "计算完成，可以保存",
         3 when IsDualSensor => "两组都计算成功后可继续",
         3 => "计算成功后可继续",
@@ -443,10 +445,11 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             var unit = FittingChannelMap.Validate(map, units, FittingGroups);
             if (names.Count != units.Count)
                 throw new ArgumentException("当前连接的通道名称与单位数量不一致，不能采集拟合数据。");
+            bool manual = SelectedMode == CalibrationCollectionMode.Manual48;
             // 换成空的一批并记下来源与所选通道；所选通道、显示名称和当时的协议通道布局随采集冻结。
-            var generation = ReplaceBatch([], [], unit, map.Length, map, CurrentFittingSourceKey());
+            var generation = ReplaceBatch([], [], unit, map.Length, map, CurrentFittingSourceKey(), manual);
             plan = new LiveCalibrationPlan(map, map.Select(i => names[i]).ToArray(), names, units,
-                SelectedMode == CalibrationCollectionMode.Manual48, generation);
+                manual, generation);
         }
         catch (Exception ex) { CollectionStatus = ex.Message; return; }
         CollectedData.Clear();
@@ -454,7 +457,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         SphericityCoverage = 0;
         LiveValuesText = "—";
         CollectionStatus = SelectedMode == CalibrationCollectionMode.Manual48
-            ? "手动模式：把传感器转到一个稳定方位，点「记录当前点」（这里或顶部链路条都可以）。建议 48 个方位在球面上均匀分布。"
+            ? "手动模式：把传感器转到一个稳定方位，点「记录当前点」（这里或顶部链路条都可以）。建议采满 48 个方位并在球面上均匀分布，计算至少需要 "
+              + $"{OrthogonalityCalculator.ManualMinSampleCount} 个有效样本。"
             : "采集中（连续模式）：缓慢旋转传感器，尽量覆盖所有方位。";
         IsCollecting = true;
 
@@ -513,7 +517,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         // 采集中途重连了别的协议时选项没有刷新；停止后若实时布局已变，按新布局重建，免得下拉框仍显示旧通道名。
         if (DataSource == CalibrationDataSource.Live && CurrentFittingSourceKey() != Fitting.OptionsSourceKey)
             RefreshFittingChannels();
-        CollectionStatus = $"采集完成，共 {CollectedSampleCount} 个样本";
+        CollectionStatus = $"采集完成，共 {CollectedSampleCount} 个样本"
+            + (_samples.ManualPoints && DescribeShortage() is { } shortage ? $"。{shortage}" : "");
 
         _rawRecorder.Close();
         UpdateRawFileStatus();
@@ -521,6 +526,17 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         UpdateCoverageEstimate();
         RunDataValidation();
         UpdateStepNavigation();
+    }
+
+    /// <summary>当前这一批按拟合门槛还差多少有效样本；双三轴逐组检查并注明是哪一组。够用时返回 null。</summary>
+    private string? DescribeShortage()
+    {
+        var samples = _samples.Snapshot();
+        var first = OrthogonalityCalculator.DescribeShortage(samples.First, samples.MinValidSamples);
+        if (samples.ChannelCount != 6) return first;
+        var second = OrthogonalityCalculator.DescribeShortage(samples.Second, samples.MinValidSamples);
+        var parts = new[] { first == null ? null : "第一组" + first, second == null ? null : "第二组" + second }.Where(p => p != null).ToArray();
+        return parts.Length == 0 ? null : string.Join("；", parts);
     }
 
     /// <summary>
@@ -539,7 +555,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
         CollectedData.Add(point.Sample);
         CollectedSampleCount = point.Count;
-        CollectionStatus = $"已记录第 {point.Count} 点（最近 {point.Averaged} 条读数的均值）";
+        CollectionStatus = $"已记录第 {point.Count} 点（最近 {point.Averaged} 条读数的均值）"
+            + (point.Count >= ManualPointTarget ? $"。{ManualTargetStatus()}" : "");
         UpdateRawFileStatus();
         UpdateManualState(point.Buffered);
         if (point.Count % 6 == 0)
@@ -586,9 +603,13 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     {
         int bufferCount = buffered ?? _collector.BufferedCount;
         _collector.PublishManualState(CollectedSampleCount,
-            CollectedSampleCount >= ManualPointTarget ? $"已达 {ManualPointTarget} 点，可以结束采集" : $"已记录 {CollectedSampleCount} 点",
+            CollectedSampleCount >= ManualPointTarget ? ManualTargetStatus() : $"已记录 {CollectedSampleCount} 点",
             bufferCount >= LiveCalibrationCollector.RecentBufferSize);
     }
+
+    /// <summary>采满目标点数后的提示：有效样本达到拟合门槛才说可以结束，否则说明差多少。</summary>
+    private string ManualTargetStatus() =>
+        DescribeShortage() ?? $"已达 {ManualPointTarget} 点，可以结束采集";
 
     partial void OnCollectedSampleCountChanged(int value)
     {
@@ -735,10 +756,10 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     private void RunDataValidation()
     {
-        var samples = SnapshotSamples();
-        if (samples.Count < 3) return;
+        var samples = _samples.Snapshot();
+        if (samples.First.Count < 3) return;
 
-        var validation = CalibrationDataValidator.Validate(samples, CollectedUnit);
+        var validation = CalibrationDataValidator.Validate(samples);
         DataValidation = validation;
         HasValidationWarnings = validation.Warnings.Count > 0;
 
@@ -790,11 +811,13 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             var unit = samples.Unit;
             if (unit.Length == 0) throw new ArgumentException("拟合数据单位未知，请重新采集或明确单位后导入。");
             var referenceField = ReferenceFieldStrength;
+            var minimum = samples.MinValidSamples; // 随这一批样本的采集方式，不看界面当前选项
+            bool dual = samples.ChannelCount == 6;
             List<double[]> first = samples.First, second = samples.Second;
 
             var rawData = OrthoMatrixHelpers.ToMatrix(first);
             var result = await Task.Run(() =>
-                _orthogonalityService.Calculate(rawData, referenceField, unit));
+                _orthogonalityService.Calculate(rawData, referenceField, unit, minimum));
             if (generation != _samples.Generation)
             {
                 CalculationStatus = "拟合数据已更换，请重新计算。";
@@ -809,35 +832,29 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             }
             else
             {
-                CalculationStatus = $"计算失败: {result.ErrorMessage}";
+                CalculationStatus = $"{(dual ? "第一组" : "")}计算失败: {result.ErrorMessage}";
             }
 
-            // 双三轴：第二组独立计算
-            if (samples.ChannelCount == 6)
+            // 双三轴：第二组独立计算，门槛相同；样本不足时由计算器说明差多少
+            if (dual)
             {
-                if (second.Count < 3)
+                var rawData2 = OrthoMatrixHelpers.ToMatrix(second);
+                var result2 = await Task.Run(() =>
+                    _orthogonalityService.Calculate(rawData2, referenceField, unit, minimum));
+                if (generation != _samples.Generation)
                 {
-                    CalculationStatus += "；第二组样本不足 3 个，未计算";
+                    CalculationStatus = "拟合数据已更换，请重新计算。";
+                    return;
+                }
+                if (result2.Success)
+                {
+                    SecondCalculationResult = result2;
+                    SecondGroupResult = new OrthoGroupResult(result2, rawData2, OrthoMatrixHelpers.ApplyAll(result2, rawData2));
                 }
                 else
                 {
-                    var rawData2 = OrthoMatrixHelpers.ToMatrix(second);
-                    var result2 = await Task.Run(() =>
-                        _orthogonalityService.Calculate(rawData2, referenceField, unit));
-                    if (generation != _samples.Generation)
-                    {
-                        CalculationStatus = "拟合数据已更换，请重新计算。";
-                        return;
-                    }
-                    if (result2.Success)
-                    {
-                        SecondCalculationResult = result2;
-                        SecondGroupResult = new OrthoGroupResult(result2, rawData2, OrthoMatrixHelpers.ApplyAll(result2, rawData2));
-                    }
-                    else
-                    {
-                        CalculationStatus += $"；第二组计算失败: {result2.ErrorMessage}";
-                    }
+                    if (result.Success) CalculationStatus = "第一组计算完成";
+                    CalculationStatus += $"；第二组计算失败: {result2.ErrorMessage}";
                 }
             }
         }

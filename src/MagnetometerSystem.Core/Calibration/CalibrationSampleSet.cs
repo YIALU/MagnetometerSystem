@@ -6,7 +6,13 @@ namespace MagnetometerSystem.Core.Calibration;
 /// <param name="Unit">样本的磁场单位。</param>
 /// <param name="ChannelCount">每个读数取的通道数：单三轴 3，双三轴 6。</param>
 /// <param name="Generation">这一批的代号。</param>
-public sealed record CalibrationSamples(List<double[]> First, List<double[]> Second, string Unit, int ChannelCount, long Generation);
+/// <param name="ManualPoints">这一批是手动逐点记录的（每个样本是一个稳定方位的均值）；连续采集、文件和会话为 false。</param>
+public sealed record CalibrationSamples(List<double[]> First, List<double[]> Second, string Unit, int ChannelCount, long Generation,
+    bool ManualPoints = false)
+{
+    /// <summary>拟合这一批时，每组剔除异常点后至少需要的有效样本数。</summary>
+    public int MinValidSamples => OrthogonalityCalculator.MinSampleCountFor(ManualPoints);
+}
 
 /// <summary>
 /// 正交度拟合的一批样本：第一组三轴、双三轴时的第二组，以及这一批的单位、通道数、来源和所用通道。
@@ -23,6 +29,7 @@ public sealed class CalibrationSampleSet
     private int _channelCount;
     private string _sourceKey = "";
     private int[]? _map;
+    private bool _manualPoints;
 
     /// <summary>当前这一批的代号。</summary>
     public long Generation { get { lock (_lock) return _generation; } }
@@ -39,12 +46,15 @@ public sealed class CalibrationSampleSet
     /// <summary>取样时用的通道索引（X、Y、Z[、X2、Y2、Z2]）；导入文件有自己的列映射，为 null。</summary>
     public IReadOnlyList<int>? Map { get { lock (_lock) return _map; } }
 
+    /// <summary>这一批是否为手动逐点记录。随批次冻结，与界面当前选中的采集方式无关。</summary>
+    public bool ManualPoints { get { lock (_lock) return _manualPoints; } }
+
     /// <summary>第一组的样本数。</summary>
     public int Count { get { lock (_lock) return _first.Count; } }
 
-    /// <summary>换一批样本：两组样本、单位、通道数、来源和所用通道一起替换，返回新的代号。</summary>
+    /// <summary>换一批样本：两组样本、单位、通道数、来源、所用通道和是否手动逐点记录一起替换，返回新的代号。</summary>
     public long Replace(IEnumerable<double[]> first, IEnumerable<double[]> second, string unit, int channelCount,
-        string sourceKey = "", IReadOnlyList<int>? map = null)
+        string sourceKey = "", IReadOnlyList<int>? map = null, bool manualPoints = false)
     {
         lock (_lock)
         {
@@ -56,6 +66,7 @@ public sealed class CalibrationSampleSet
             _channelCount = channelCount;
             _sourceKey = sourceKey;
             _map = map?.ToArray();
+            _manualPoints = manualPoints;
             return ++_generation;
         }
     }
@@ -117,6 +128,6 @@ public sealed class CalibrationSampleSet
     /// <summary>两组样本的副本连同单位、通道数和代号，在同一把锁内取得。</summary>
     public CalibrationSamples Snapshot()
     {
-        lock (_lock) return new CalibrationSamples(_first.ToList(), _second.ToList(), _unit, _channelCount, _generation);
+        lock (_lock) return new CalibrationSamples(_first.ToList(), _second.ToList(), _unit, _channelCount, _generation, _manualPoints);
     }
 }

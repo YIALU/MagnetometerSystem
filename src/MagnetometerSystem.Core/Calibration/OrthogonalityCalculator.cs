@@ -10,42 +10,54 @@ namespace MagnetometerSystem.Core.Calibration;
 /// </summary>
 public class OrthogonalityCalculator : IOrthogonalityService
 {
-    private const int MinSampleCount = 100;
+    /// <summary>连续采集、导入文件和已保存会话：剔除异常点后至少需要的有效样本数。</summary>
+    public const int DefaultMinSampleCount = 100;
+
+    /// <summary>手动采集的目标点数。</summary>
+    public const int ManualPointTarget = 48;
+
+    /// <summary>
+    /// 手动 48 点批次：剔除异常点后至少需要的有效样本数。
+    /// 依据：单次 3σ 剔除时，n 个有限值样本中被剔除的 k 个满足 k·(3σ)² &lt; n·σ²，即 k &lt; n/9；
+    /// n = 48 时最多剔除 5 个，所以采满 48 个有限值样本后至少剩 43 个。
+    /// </summary>
+    public const int ManualMinSampleCount = 43;
+
+    /// <summary>按这一批样本的采集方式取拟合门槛。</summary>
+    public static int MinSampleCountFor(bool manualPoints) => manualPoints ? ManualMinSampleCount : DefaultMinSampleCount;
+
+    /// <summary>按拟合的规则剔除异常点后，有效样本不够时返回说明；够用时返回 null。</summary>
+    public static string? DescribeShortage(IReadOnlyList<double[]> samples, int minSampleCount) =>
+        DescribeShortage(samples.Count, KeepValidSamples(samples.ToList()).GetLength(0), minSampleCount);
+
+    private static string? DescribeShortage(int total, int valid, int minSampleCount)
+    {
+        if (total > 0 && valid == 0) return "所有数据无效（包含 NaN 或 Inf）";
+        if (valid >= minSampleCount) return null;
+        var rejected = total > valid ? $"（已剔除 {total - valid} 个异常或无效点）" : "";
+        return $"有效样本不足：当前 {valid} 个，需要 {minSampleCount} 个，还差 {minSampleCount - valid} 个{rejected}";
+    }
+
+    /// <summary>剔除突变异常点（总场偏离均值 &gt; 3σ），再过滤 NaN/Inf。</summary>
+    private static double[,] KeepValidSamples(List<double[]> samples) =>
+        SanitizeData(ListToMatrix(CalibrationDataValidator.RemoveOutliers(samples)), out _);
+
     private const double ConditionNumberThreshold = 1e12;
 
     /// <inheritdoc />
-    public OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null)
+    public OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null,
+        int minSampleCount = DefaultMinSampleCount)
     {
         try
         {
             if (!string.IsNullOrWhiteSpace(unit) && OrthogonalityParams.CanonicalUnit(unit).Length == 0)
                 throw new ArgumentException("拟合单位必须为 nT、uT、mT 或 T。");
-            // Step 0: 数据预处理 — 自动剔除突变异常点（总场偏离均值 > 3σ）
-            var dataList = MatrixToList(rawData);
-            var filteredList = CalibrationDataValidator.RemoveOutliers(dataList);
-            var filteredData = ListToMatrix(filteredList);
-
-            // Step 1: 数据预检 — 过滤 NaN/Inf
-            var cleanData = SanitizeData(filteredData, out int removedCount);
+            // Step 0–1: 数据预处理 — 剔除突变异常点，过滤 NaN/Inf
+            var cleanData = KeepValidSamples(MatrixToList(rawData));
             int n = cleanData.GetLength(0);
 
-            if (n == 0)
-            {
-                return new OrthogonalityResult
-                {
-                    Success = false,
-                    ErrorMessage = "所有数据无效（包含 NaN 或 Inf）"
-                };
-            }
-
-            if (n < MinSampleCount)
-            {
-                return new OrthogonalityResult
-                {
-                    Success = false,
-                    ErrorMessage = $"样本数量不足，至少需要 {MinSampleCount} 个数据点，当前: {n}"
-                };
-            }
+            if (DescribeShortage(rawData.GetLength(0), n, minSampleCount) is { } shortage)
+                return new OrthogonalityResult { Success = false, ErrorMessage = shortage };
 
             // Step 2: 数据预处理 — 去均值以提高数值稳定性
             double meanX = 0, meanY = 0, meanZ = 0;
@@ -394,7 +406,7 @@ public class OrthogonalityCalculator : IOrthogonalityService
     /// <summary>
     /// 数据预检：过滤包含 NaN 或 Inf 的行。
     /// </summary>
-    private double[,] SanitizeData(double[,] rawData, out int removedCount)
+    private static double[,] SanitizeData(double[,] rawData, out int removedCount)
     {
         int n = rawData.GetLength(0);
         int cols = rawData.GetLength(1);

@@ -566,7 +566,7 @@
 
                         <TextBlock Style="{StaticResource Hint}" Margin="0,14,0,0"
                                    Visibility="{Binding DisplayedResult, Converter={StaticResource EmptyToVisible}}"
-                                   Text="这一组还没有结果。点「执行计算」；双三轴的第二组需要至少 3 个样本。"/>
+                                   Text="这一组还没有结果。点「执行计算」；双三轴的两组分别计算，有效样本数都要达到要求。"/>
                     </StackPanel>
 
                     <views:CalibrationVisualizationControl Grid.Column="2" Height="480" VerticalAlignment="Top"
