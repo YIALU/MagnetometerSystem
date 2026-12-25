@@ -223,9 +223,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         try
         {
             var saved = await _configService.GetAsync<CommandCatalog>(CatalogKey);
-            if (saved is { Groups: null } || saved?.Groups.Any(g => g?.Commands is null || g.Commands.Any(c => c?.Parameters is null)) == true)
-                throw new InvalidDataException("已保存的命令目录内容不完整");
-            catalog = saved ?? CommandCatalog.CreateDefault();
+            catalog = saved is null ? CommandCatalog.CreateDefault() : RequireComplete(saved);
         }
         catch (Exception ex)
         {
@@ -234,6 +232,21 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             return;
         }
 
+        ReplaceUserGroups(catalog);
+        CatalogNotice = null;
+        IsCatalogLoaded = true;
+    }
+
+    /// <summary>读取和导入共用：组、命令或参数缺失（null）的目录不能使用，须在替换现有命令之前核对。</summary>
+    private static CommandCatalog RequireComplete(CommandCatalog? catalog)
+    {
+        var complete = catalog?.Groups?.All(g => g?.Commands?.All(c =>
+            c?.Parameters?.All(p => p is { EnumMap: not null, EnumOptions: not null }) == true) == true) == true;
+        return complete ? catalog! : throw new InvalidDataException("命令目录内容不完整");
+    }
+
+    private void ReplaceUserGroups(CommandCatalog catalog)
+    {
         _userGroups.Clear();
         foreach (var g in catalog.Groups)
         {
@@ -241,8 +254,6 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             _userGroups.Add(g);
         }
         RebuildGroups();
-        CatalogNotice = null;
-        IsCatalogLoaded = true;
     }
 
     /// <summary>
@@ -777,17 +788,12 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     internal async Task ImportCatalogFileAsync(string fileName)
     {
-        var catalog = System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>(await File.ReadAllTextAsync(fileName))
-            ?? throw new InvalidDataException("文件格式错误");
+        if (!IsCatalogLoaded) return;
+        // 先核对完再替换：文件不完整时内存和数据库里的命令都不变。
+        var catalog = RequireComplete(System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>(await File.ReadAllTextAsync(fileName)));
 
         // 导入只替换用户组；协议自带的内置组不受影响
-        _userGroups.Clear();
-        foreach (var g in catalog.Groups)
-        {
-            g.IsBuiltIn = false;
-            _userGroups.Add(g);
-        }
-        RebuildGroups();
+        ReplaceUserGroups(catalog);
         await SaveCatalogAsync();
     }
 

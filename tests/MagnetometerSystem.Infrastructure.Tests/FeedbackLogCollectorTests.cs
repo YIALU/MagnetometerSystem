@@ -107,6 +107,19 @@ public sealed class FeedbackLogCollectorTests : IDisposable
     }
 
     [Fact]
+    public async Task DraftKeepsLogReadTimeAndOldDraftsHaveNone()
+    {
+        var path = Path.Combine(_directory, "draft-time.json");
+        var store = new FeedbackDraftStore(path);
+        var draft = new FeedbackSubmission(Guid.NewGuid(), "场景", "描述", Logs: "");
+        var readAt = new DateTimeOffset(2026, 12, 24, 9, 30, 15, 123, TimeSpan.FromHours(8));
+        await store.SaveAsync(draft, true, readAt);
+        Assert.Equal((draft, (bool?)true, (DateTimeOffset?)readAt), await store.LoadWithLogTimeAsync());
+        await store.SaveAsync(draft, true);
+        Assert.Null((await store.LoadWithLogTimeAsync()).LogsReadAt);
+    }
+
+    [Fact]
     public async Task OversizedLogsKeepNewestLinesWithinLimit()
     {
         var old = string.Concat(Enumerable.Range(0, 2000).Select(i => $"[INF] 较早的第 {i} 行\n"));

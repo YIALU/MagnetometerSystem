@@ -44,18 +44,19 @@ public partial class FeedbackDialog : Window
             BorderThickness = new Thickness(0), Padding = new Thickness(8)
         };
         var refresh = new Button { Content = "刷新日志", Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Right };
-        async Task ShowAsync(Func<Task<string?>> read)
+        // 主界面和这里都能刷新：两处共用同一份快照，读取期间都不能再刷新，显示的始终是将要发送的内容。
+        void Show()
         {
-            // 读取期间不能再刷新：先开始的读取若后完成，会用旧内容盖住将要发送的新快照。
-            refresh.IsEnabled = false;
-            string? text;
-            try { text = await read(); }
-            catch { text = null; }
-            box.Text = string.IsNullOrEmpty(text) ? "没有找到可附带的日志。" : text;
+            refresh.IsEnabled = _vm.CanRefreshLogs;
+            if (_vm.IsReadingLogs) return;
+            box.Text = _vm.CurrentLogText is { Length: > 0 } text ? text : "没有找到可附带的日志。";
             box.ScrollToEnd();
-            refresh.IsEnabled = true;
         }
-        refresh.Click += async (_, _) => await ShowAsync(_vm.RefreshLogsAsync);
+        void OnLogsChanged(object? _, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(FeedbackViewModel.LogSnapshotText)) Show();
+        }
+        refresh.Click += async (_, _) => await _vm.RefreshLogsAsync();
         var hint = new TextBlock
         {
             Text = "提交时发送的就是下面这份内容，之后新增的日志不会加入；需要最新日志时点“刷新日志”。",
@@ -70,9 +71,11 @@ public partial class FeedbackDialog : Window
             Title = "将随反馈发送的日志", Owner = this, Width = 760, Height = 520,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false, Content = layout
         };
-        preview.Closed += (_, _) => _preview = null;
+        _vm.PropertyChanged += OnLogsChanged;
+        preview.Closed += (_, _) => { _vm.PropertyChanged -= OnLogsChanged; _preview = null; };
         preview.Show();
-        await ShowAsync(_vm.PreviewLogsAsync);
+        await _vm.PreviewLogsAsync();
+        Show();
     }
 
     private void IssueLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
