@@ -93,10 +93,11 @@ public class SessionDeletionWorkflowTests
         var other = await f.StartOtherAsync(5);
         await f.Other.EndSessionAsync(other);
         var storage = new GatedDeletion(f.Storage);
+        var bus = new DataBus(); // 一条总线只能有一个会话页
         var repository = new SqliteCalibrationRepository(new DatabaseInitializer(f.DatabasePath));
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), f.Bus, new OrthogonalityCorrector(), repository, f.Dialogs);
-        using var playback = new HistoryPlaybackViewModel(storage, f.Bus, new OrthogonalityCorrector(), repository);
-        var page = new DataPageViewModel(sessions, playback, f.Bus);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(), repository, f.Dialogs);
+        using var playback = new HistoryPlaybackViewModel(storage, bus, new OrthogonalityCorrector(), repository);
+        var page = new DataPageViewModel(sessions, playback, bus);
         var view = new DataPageView { DataContext = page };
         var window = new Window { Content = view, Width = 1280, Height = 900, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
         try
