@@ -4,7 +4,7 @@
         Title="反馈与建议" Width="580" Height="660" MinWidth="500" MinHeight="560"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
     <Grid Margin="24">
-        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel>
                 <TextBlock Text="反馈与建议" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,18"/>
@@ -42,7 +42,18 @@
                     <Hyperlink x:Name="IssueLink" NavigateUri="{Binding IssueUrl}" RequestNavigate="IssueLink_RequestNavigate">查看反馈</Hyperlink></TextBlock>
             </StackPanel>
         </ScrollViewer>
-        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+        <!-- 放在滚动区外、提交按钮上方：窗口再小也能看到将发送哪一份日志 -->
+        <DockPanel Grid.Row="1" Margin="0,12,0,0" Visibility="{Binding IncludeLogs, Converter={StaticResource BoolToVis}}">
+            <Button x:Name="RefreshLogsButton" DockPanel.Dock="Right" Content="刷新日志" Style="{StaticResource SmallButton}" Command="{Binding RefreshLogSnapshotCommand}"
+                    Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="重新读取最近 3 天的程序日志，替换将要发送的内容"/>
+            <TextBlock x:Name="LogSnapshotStatus" Text="{Binding LogSnapshotText}" TextWrapping="Wrap" FontSize="12" VerticalAlignment="Center">
+                <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                    <Style.Triggers><DataTrigger Binding="{Binding IsLogSnapshotFromEarlierWindow}" Value="True">
+                        <Setter Property="Foreground" Value="{DynamicResource WarnBrush}"/><Setter Property="FontWeight" Value="SemiBold"/></DataTrigger></Style.Triggers>
+                </Style></TextBlock.Style>
+            </TextBlock>
+        </DockPanel>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="CloseButton" Content="关闭" Padding="18,7" Margin="0,0,10,0" Click="Close_Click"/>
             <Button x:Name="SubmitButton" Content="提交反馈" Style="{StaticResource PrimaryButton}" Command="{Binding SubmitCommand}" Padding="18,7"/>
         </StackPanel>
