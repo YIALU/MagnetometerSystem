@@ -1,0 +1,401 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Documents;
+using Dapper;
+using MagnetometerSystem.App.Services;
+using MagnetometerSystem.App.ViewModels;
+using MagnetometerSystem.App.Views;
+using MagnetometerSystem.Core.Calibration;
+using MagnetometerSystem.Core.Communication;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Configuration;
+using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Export;
+using MagnetometerSystem.Infrastructure.Update;
+using Microsoft.Data.Sqlite;
+using AppSettings = MagnetometerSystem.Infrastructure.Configuration.AppSettings;
+
+namespace MagnetometerSystem.App.Tests;
+
+/// <summary>命令目录的读取时机与失败保护、命令参数在写出前的核对，以及连接页分隔符。</summary>
+public sealed class CommandPageTests
+{
+    private const string CatalogKey = "device.commandCatalog";
+
+    // ---- 03 命令目录 ----
+
+    [Fact]
+    public Task MigratedCustomGroupSurvivesFirstAddSaveAndRestart() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+
+        // 与正式启动相同：先建界面，再初始化（迁移）数据库，最后标记就绪。
+        await using (var app = await files.StartAsync())
+        {
+            Assert.Contains(app.Commands.Groups, g => g.Name == "Custom");
+            await app.Commands.AddUserGroupAsync("New");
+        }
+        await using (var app = await files.StartAsync())
+        {
+            Assert.Equal(["Custom", "New"], app.Commands.Groups.Select(g => g.Name));
+            Assert.Equal("PING", Assert.Single(app.Commands.Groups[0].Commands).Template);
+        }
+    });
+
+    [Fact]
+    public Task NoSavedCatalogUsesDefaultsAndAllowsEditing() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using (var app = await files.StartAsync())
+        {
+            Assert.True(app.Commands.IsCatalogLoaded);
+            Assert.Null(app.Commands.CatalogNotice);
+            await app.Commands.AddUserGroupAsync("New");
+        }
+        await using (var app = await files.StartAsync())
+            Assert.Equal(["基本命令", "采集控制", "New"], app.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task ReadFailureBlocksSavingUntilReloadSucceeds() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync(failReads: true);
+        var vm = app.Commands;
+        var saved = await files.ReadRawCatalogAsync();
+
+        Assert.False(vm.IsCatalogLoaded);
+        Assert.Contains("读取", vm.CatalogNotice);
+        Assert.False(vm.AddGroupCommand.CanExecute(null));
+        Assert.False(vm.ImportCatalogCommand.CanExecute(null));
+        Assert.False(vm.ExportCatalogCommand.CanExecute(null));
+        Assert.DoesNotContain(vm.Groups, g => g.Name == "基本命令");
+        await vm.AddUserGroupAsync("New"); // 绕过按钮也不能写
+        Assert.Equal(saved, await files.ReadRawCatalogAsync());
+        Assert.DoesNotContain(vm.Groups, g => g.Name == "New");
+
+        // 再次失败仍然禁止；恢复读取后原目录还在，才允许新增。
+        await vm.EnsureCatalogLoadedCommand.ExecuteAsync(null);
+        Assert.False(vm.IsCatalogLoaded);
+        app.Config.FailReads = false;
+        await vm.EnsureCatalogLoadedCommand.ExecuteAsync(null);
+        Assert.True(vm.IsCatalogLoaded);
+        Assert.Null(vm.CatalogNotice);
+        Assert.True(vm.AddGroupCommand.CanExecute(null));
+        await vm.AddUserGroupAsync("New");
+        Assert.Equal(["Custom", "New"], vm.Groups.Select(g => g.Name));
+        // 已读入后重复读取不会丢掉内存中的编辑。
+        await vm.EnsureCatalogLoadedCommand.ExecuteAsync(null);
+        Assert.Equal(["Custom", "New"], vm.Groups.Select(g => g.Name));
+    });
+
+    [Theory]
+    [InlineData("{broken")]
+    [InlineData("{\"Groups\":null}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":null}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    public Task UnreadableCatalogTextIsKeptAsIs(string raw) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog(), raw);
+        await using var app = await files.StartAsync();
+        await app.Commands.AddUserGroupAsync("New");
+        Assert.Equal(raw, await files.ReadRawCatalogAsync());
+        Assert.False(app.Commands.IsCatalogLoaded);
+    });
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{broken")]
+    [InlineData("{\"Groups\":null}")]
+    [InlineData("{\"Groups\":[null]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":null}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[null]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":null}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    public Task IncompleteImportLeavesMemoryAndDatabaseUntouched(string json) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var saved = await files.ReadRawCatalogAsync();
+        var import = files.WriteFile("import.json", json);
+
+        Assert.NotNull(await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(import)));
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+        Assert.Equal(saved, await files.ReadRawCatalogAsync());
+
+        // 失败后继续新增，保存的仍是原目录加新组。
+        await app.Commands.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task CompleteImportReplacesUserGroupsAndSurvivesRestart() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json",
+            "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}"));
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Imported"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    private static CommandCatalog CustomCatalog() => new()
+    { Groups = [new() { Name = "Custom", Commands = [new() { Name = "Ping", Template = "PING" }] }] };
+
+    // ---- 13 参数核对 ----
+
+    [Theory]
+    [InlineData("n/a")]
+    [InlineData("0.09")]
+    [InlineData("500.1")]
+    [InlineData("1e999")]
+    [InlineData("NaN")]
+    [InlineData("")]
+    public Task InvalidAsciiParameterIsRejectedInPreviewAndNeverWritten(string value) => WpfTestHost.RunAsync(async () =>
+    {
+        var bus = new DataBus(); await using var device = new RecordingConnection();
+        using var vm = new DeviceCommandViewModel(bus, new MemoryConfig()) { ResponseTimeoutMs = 1 };
+        bus.PublishConnectionChanged(device);
+        vm.SelectedCommand = Find(CommandCatalog.CreateDefault().Groups, "设置采样率 (ASCII)");
+        Assert.Single(vm.CurrentParameters).Value = value;
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Empty(device.Sent);
+        foreach (var text in new[] { vm.PreviewText, vm.WriteStatus })
+        {
+            Assert.Contains("采样率", text);
+            Assert.Contains("0.1 ~ 500", text);
+        }
+    });
+
+    [Fact]
+    public Task NonFiniteSensitivityIsNeverWritten() => WpfTestHost.RunAsync(async () =>
+    {
+        var bus = new DataBus(); await using var device = new RecordingConnection();
+        using var vm = new DeviceCommandViewModel(bus, new MemoryConfig()) { ResponseTimeoutMs = 1 };
+        bus.PublishConnectionChanged(device);
+        vm.SelectedCommand = Find(ProtocolConfig.CreateZdzC08().Commands, "设置磁场灵敏度和零点");
+        vm.CurrentParameters.Single(p => p.Definition.Key == "sensitivity").Value = "1e999";
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Empty(device.Sent);
+        Assert.Contains("灵敏度", vm.PreviewText);
+        Assert.Contains("灵敏度", vm.WriteStatus);
+    });
+
+    [Theory]
+    [InlineData("0.1")]
+    [InlineData("500")]
+    public Task BoundaryValueIsWrittenByteForByteAsPreviewed(string value) => WpfTestHost.RunAsync(async () =>
+    {
+        var bus = new DataBus(); await using var device = new RecordingConnection();
+        using var vm = new DeviceCommandViewModel(bus, new MemoryConfig()) { ResponseTimeoutMs = 1 };
+        bus.PublishConnectionChanged(device);
+        vm.SelectedCommand = Find(CommandCatalog.CreateDefault().Groups, "设置采样率 (ASCII)");
+        Assert.Single(vm.CurrentParameters).Value = value;
+        Assert.Equal($"SET_RATE {value}\\r\\n", vm.PreviewText);
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Equal(System.Text.Encoding.ASCII.GetBytes($"SET_RATE {value}\r\n"), Assert.Single(device.Sent));
+    });
+
+    [Fact]
+    public Task ChangingNominalSampleRateNeverWritesToTheDevice() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using var app = await files.StartAsync();
+        await using var device = new RecordingConnection();
+        app.Main.ConnectionVM.ProtocolConfig = ProtocolConfig.CreateZdzC08();
+        app.Bus.PublishConnectionChanged(device);
+        app.Main.ConnectionVM.SampleRate = 250;
+        app.Main.ConnectionVM.SampleRate = 500;
+        await WpfTestHost.PumpAsync();
+        Assert.Empty(device.Sent);
+        app.Bus.PublishConnectionChanged(null);
+    });
+
+    private static DeviceCommand Find(IEnumerable<CommandGroup> groups, string name) =>
+        groups.SelectMany(g => g.Commands).Single(c => c.Name == name);
+
+    // ---- 连接页 Tab 分隔符 ----
+
+    [Fact]
+    public Task DelimiterBoxCanSelectTabAndKeepsSavedValuesUntouched() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using var app = await files.StartAsync();
+        var connection = app.Main.ConnectionVM;
+        var view = new ConnectionView { DataContext = connection };
+        var window = new Window { Content = view, Width = 1200, Height = 800, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
+        try
+        {
+            window.Show(); await WpfTestHost.PumpAsync();
+            var box = Descendants(view).OfType<TextBox>()
+                .Single(t => BindingOperations.GetBinding(t, TextBox.TextProperty)?.Path.Path == "ProtocolConfig.AsciiDelimiter");
+            void Commit() => box.GetBindingExpression(TextBox.TextProperty)!.UpdateSource();
+            async Task Load(string delimiter)
+            {
+                connection.ProtocolConfig = new ProtocolConfig { AsciiDelimiter = delimiter };
+                await WpfTestHost.PumpAsync();
+            }
+
+            box.Text = "\\t"; Commit();
+            Assert.Equal("\t", connection.ProtocolConfig.AsciiDelimiter);
+            foreach (var plain in new[] { ";", " ", "", "," })
+            {
+                box.Text = plain; Commit();
+                Assert.Equal(plain, connection.ProtocolConfig.AsciiDelimiter);
+            }
+
+            // 已保存的配置只显示、不改写；两个字符的 \t 与真正的 Tab 能分辨。
+            await Load("\t");
+            Assert.Equal("Tab", box.Text);
+            Assert.Equal("\t", connection.ProtocolConfig.AsciiDelimiter);
+            await Load("\\t");
+            Assert.Equal("\\t", box.Text);
+            Assert.Equal("\\t", connection.ProtocolConfig.AsciiDelimiter);
+
+            await Load(",");
+            var button = Assert.IsType<Button>(view.FindName("UseTabDelimiterButton"));
+            button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            Assert.Equal("Tab", box.Text);
+            Assert.Equal("\t", connection.ProtocolConfig.AsciiDelimiter);
+            Assert.Equal("\t", ProtocolConfig.FromJson(connection.ProtocolConfig.ToJson())!.AsciiDelimiter);
+        }
+        finally { window.Close(); }
+    });
+
+    private static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+        {
+            yield return child;
+            foreach (var nested in Descendants(child)) yield return nested;
+        }
+    }
+
+    // ---- 夹具 ----
+
+    /// <summary>真实临时 SQLite：旧位置 + 尚不存在的新位置，按正式初始化器迁移。</summary>
+    private sealed class TempDatabase : IDisposable
+    {
+        private readonly string _root = Path.Combine(Path.GetTempPath(), $"command-page-{Guid.NewGuid():N}");
+        private string Legacy => Path.Combine(_root, "legacy", "magnetometer.db");
+        private string Target => Path.Combine(_root, "app", "data", "magnetometer.db");
+
+        public async Task CreateLegacyAsync(CommandCatalog catalog, string? raw = null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Legacy)!);
+            var db = new DatabaseInitializer(Legacy); await db.InitializeAsync();
+            await new AppConfigService(db).SetAsync(CatalogKey, catalog);
+            if (raw != null)
+            {
+                using var conn = new SqliteConnection(db.ConnectionString);
+                await conn.ExecuteAsync("UPDATE settings SET value = @raw WHERE key = @key", new { raw, key = CatalogKey });
+            }
+            SqliteConnection.ClearAllPools();
+        }
+
+        public string WriteFile(string name, string content)
+        {
+            var path = Path.Combine(_root, name);
+            File.WriteAllText(path, content);
+            return path;
+        }
+
+        public async Task<string?> ReadRawCatalogAsync()
+        {
+            using var conn = new SqliteConnection($"Data Source={Target}");
+            return await conn.QueryFirstOrDefaultAsync<string>("SELECT value FROM settings WHERE key = @key", new { key = CatalogKey });
+        }
+
+        public async Task<RunningApp> StartAsync(bool failReads = false)
+        {
+            var app = new RunningApp(new DatabaseInitializer(Target, Legacy)) { Config = { FailReads = failReads } };
+            await WpfTestHost.PumpAsync();
+            await app.Database.InitializeAsync();
+            app.Main.IsInitialized = true;
+            await WpfTestHost.PumpAsync();
+            return app;
+        }
+
+        public void Dispose()
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private sealed class RunningApp : IAsyncDisposable
+    {
+        private readonly SqliteStorageService _storage;
+        private readonly HistoryPlaybackViewModel _history;
+        private readonly RealtimeChartViewModel _chart;
+        public DatabaseInitializer Database { get; }
+        public FaultableConfig Config { get; }
+        public DataBus Bus { get; } = new();
+        public MainViewModel Main { get; }
+        public DeviceCommandViewModel Commands => Main.DeviceCommandVM;
+
+        public RunningApp(DatabaseInitializer db)
+        {
+            Database = db;
+            Config = new FaultableConfig(new AppConfigService(db));
+            _storage = new SqliteStorageService(db, Bus);
+            var repo = new SqliteCalibrationRepository(db); var corrector = new OrthogonalityCorrector();
+            _chart = new RealtimeChartViewModel(Bus);
+            _history = new HistoryPlaybackViewModel(_storage, Bus, corrector, repo);
+            var updates = new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }),
+                new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(db));
+            Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), Bus, corrector, repo), _chart,
+                new SessionListViewModel(_storage, new CsvExporter(_storage), Bus, corrector, repo), _history,
+                new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, Bus, _storage), new SensorCalibrationViewModel(repo),
+                new SettingsViewModel(Config, updates), new DeviceCommandViewModel(Bus, Config), Bus);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Commands.Dispose(); _history.Dispose(); _chart.Dispose(); _storage.Dispose();
+            SqliteConnection.ClearAllPools();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class FaultableConfig(IAppConfigService inner) : IAppConfigService
+    {
+        public bool FailReads { get; set; }
+        public Task<T?> GetAsync<T>(string key) => FailReads
+            ? Task.FromException<T?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetAsync<T>(key);
+        public Task SetAsync<T>(string key, T value) => inner.SetAsync(key, value);
+        public Task<AppSettings> LoadSettingsAsync() => inner.LoadSettingsAsync();
+        public Task SaveSettingsAsync(AppSettings settings) => inner.SaveSettingsAsync(settings);
+    }
+
+    private sealed class MemoryConfig : IAppConfigService
+    {
+        public Task<T?> GetAsync<T>(string key) => Task.FromResult(default(T));
+        public Task SetAsync<T>(string key, T value) => Task.CompletedTask;
+        public Task<AppSettings> LoadSettingsAsync() => Task.FromResult(new AppSettings());
+        public Task SaveSettingsAsync(AppSettings settings) => Task.CompletedTask;
+    }
+
+    private sealed class RecordingConnection : IDeviceConnection
+    {
+        public List<byte[]> Sent { get; } = [];
+        public bool IsConnected => true;
+        public ConnectionConfig Config { get; } = new();
+        public event EventHandler<byte[]>? DataReceived { add { } remove { } }
+        public event EventHandler<string>? ErrorOccurred { add { } remove { } }
+        public event EventHandler<bool>? ConnectionStateChanged { add { } remove { } }
+        public Task ConnectAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task DisconnectAsync() => Task.CompletedTask;
+        public Task SendAsync(byte[] data, CancellationToken ct = default) { Sent.Add([.. data]); return Task.CompletedTask; }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}

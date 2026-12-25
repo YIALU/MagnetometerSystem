@@ -32,10 +32,18 @@ public static class CommandFrameBuilder
         }
     }
 
-    /// <summary>按命令 + 参数值构建 AsciiTemplate 字符串</summary>
+    /// <summary>按命令 + 参数值构建 AsciiTemplate 字符串；参数不符合定义时抛出 <see cref="FormatException"/>。</summary>
     public static string RenderAsciiTemplate(
         DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
+        foreach (var p in cmd.Parameters)
+        {
+            // 缺值会把 {key} 占位符原样发给设备。
+            if (!paramValues.TryGetValue(p.Key, out var v) || v is null)
+                throw new FormatException($"参数“{(string.IsNullOrWhiteSpace(p.Name) ? p.Key : p.Name)}”没有值");
+            CommandParameterValidator.Validate(p, v, ResolveEnumValue(p, v), asText: true);
+        }
+
         var result = cmd.Template ?? "";
         foreach (var (key, val) in paramValues)
         {
@@ -55,7 +63,7 @@ public static class CommandFrameBuilder
         return Encoding.UTF8.GetBytes(text);
     }
 
-    /// <summary>二进制帧分段预览（帧头/数据/校验/帧尾）</summary>
+    /// <summary>二进制帧分段预览（帧头/数据/校验/帧尾）；参数不符合定义时抛出 <see cref="FormatException"/>。</summary>
     public static FramePreview BuildBinaryFrame(
         DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
@@ -66,7 +74,9 @@ public static class CommandFrameBuilder
         foreach (var p in cmd.Parameters)
         {
             paramValues.TryGetValue(p.Key, out var v);
-            var bytes = EncodeParameter(p, v ?? p.DefaultValue);
+            var value = v ?? p.DefaultValue;
+            CommandParameterValidator.Validate(p, value, ResolveEnumValue(p, value), asText: false);
+            var bytes = EncodeParameter(p, value);
             ms.Write(bytes, 0, bytes.Length);
         }
         var data = ms.ToArray();

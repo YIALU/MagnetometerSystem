@@ -68,6 +68,12 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private bool _isInitialized = false;
 
+    /// <summary>数据库初始化（含迁移）完成后才读取已保存的命令目录；不等待，失败由命令页提示并可重试。</summary>
+    partial void OnIsInitializedChanged(bool value)
+    {
+        if (value) _ = DeviceCommandVM.EnsureCatalogLoadedAsync();
+    }
+
     /// <summary>加载遮罩上的说明；数据库升级较慢时写明正在做什么。</summary>
     [ObservableProperty]
     private string _initializationStatus = "正在初始化…";
