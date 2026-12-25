@@ -144,7 +144,7 @@ public class ProtocolParsingRegressionTests
     }
 
     [Fact]
-    public void SmallFramesWithNoise_ProduceSameReadingsAndNoRejectionForAnyChunking()
+    public void SmallFramesWithNoise_ProduceSameReadingsAndCountForAnyChunking()
     {
         var config = ProtocolConfig.CreateDefaultBinaryTriaxialSegments();
         byte[] frame = [0xAA, 0x55, 12, 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40, 0, 0, 0x40, 0x40, 0, 0x0D];
@@ -156,7 +156,7 @@ public class ProtocolParsingRegressionTests
             var values = FeedInChunks(parser, stream, chunk);
             Assert.Equal(3, values.Count);
             Assert.All(values, v => Assert.Equal([1d, 2d, 3d], v));
-            Assert.Equal(0, parser.RejectedFrameCount);
+            Assert.Equal(1, parser.RejectedFrameCount);   // 开头的残余不计，两帧之间的 0x33 计一次
         }
     }
 
@@ -183,6 +183,136 @@ public class ProtocolParsingRegressionTests
         var good = LargeFrames(125_000, 1, 0);
         while (parser.TryParse(out _)) { }
         Assert.Equal([1d], Assert.Single(FeedInChunks(parser, good, 16 * 1024)));
+    }
+
+    // ---- 噪声计数：按“一段”计，与拆块方式无关 ----
+
+    /// <summary>逐字节、整块和若干组随机拆块（固定种子）。</summary>
+    private static IEnumerable<int[]> Splits(int length)
+    {
+        yield return Enumerable.Repeat(1, length).ToArray();
+        yield return [length];
+        for (int seed = 0; seed < 20; seed++)
+        {
+            var random = new Random(seed);
+            var sizes = new List<int>();
+            for (int left = length; left > 0; left -= sizes[^1]) sizes.Add(Math.Min(left, random.Next(1, 40)));
+            yield return sizes.ToArray();
+        }
+    }
+
+    private static void AssertForAnySplit(Func<ConfigurableBinaryParser> create, byte[] stream, double[] expected, int rejected, string? error)
+    {
+        foreach (var sizes in Splits(stream.Length))
+        {
+            var parser = create();
+            var values = new List<double[]>();
+            int offset = 0;
+            foreach (var size in sizes)
+            {
+                parser.Feed(stream, offset, size);
+                offset += size;
+                values.AddRange(Drain(parser));
+            }
+            Assert.Equal(expected, values.Select(v => v[0]));
+            Assert.Equal(rejected, parser.RejectedFrameCount);
+            if (error == null) Assert.Null(parser.LastError);
+            else Assert.Contains(error, parser.LastError);
+        }
+    }
+
+    private static ConfigurableBinaryParser Cct5Parser() => new(ProtocolConfig.CreateCct5Gradiometer());
+    private static byte[] Good(float x1) => Cct5Frame(0xA1, 0x24, 1, x1);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void FrameWithDamagedHeaderBetweenGoodFrames_IsCountedOnce(int damagedByte)
+    {
+        var lost = Good(2);
+        lost[damagedByte] ^= 0x01;
+        AssertForAnySplit(Cct5Parser, [.. Good(1), .. lost, .. Good(3)], [1, 3], 1, "两帧之间");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5000)]
+    public void NoiseRunAfterAcceptedFrame_IsCountedOnceWhateverItsLength(int length)
+    {
+        var noise = new byte[length];
+        Array.Fill(noise, (byte)0x11);
+        AssertForAnySplit(Cct5Parser, [.. Good(1), .. noise, .. Good(2), .. noise, .. Good(3)], [1, 2, 3], 2, "两帧之间");
+    }
+
+    [Theory]
+    [InlineData(2, "固定值不匹配")]
+    [InlineData(20, "校验失败")]
+    [InlineData(42, "帧尾不匹配")]
+    public void RejectedFrameBetweenGoodFrames_IsCountedOnceIncludingItsRemainder(int damagedByte, string error)
+    {
+        var bad = Good(2);
+        bad[damagedByte] ^= 0x01;
+        AssertForAnySplit(Cct5Parser, [.. Good(1), .. bad, .. Good(3)], [1, 3], 1, error);
+    }
+
+    [Theory]
+    [InlineData(2)]      // 固定值不符时还不知道帧长
+    [InlineData(6000)]   // 帧尾不符
+    public void RejectedLongVariableFrame_RemainderIsNotCountedAgain(int damagedByte)
+    {
+        const int payloadLength = 6000;
+        byte[] Frame(byte low)
+        {
+            var payload = new byte[payloadLength];
+            payload[0] = low;
+            return [0xAA, 0x55, 0x01, payloadLength & 0xFF, payloadLength >> 8, .. payload, 0x0D];
+        }
+        var bad = Frame(2);
+        bad[damagedByte == 2 ? 2 : ^1] ^= 0x04;
+        AssertForAnySplit(() => new(PrefixConfig(2)), [.. Frame(1), .. bad, .. Frame(3)], [1, 3], 1, "已重新同步");
+    }
+
+    [Fact]
+    public void NonFiniteFrame_IsConsumedWhole_SoFollowingNoiseIsSeparate()
+    {
+        AssertForAnySplit(Cct5Parser, [.. Good(1), .. Good(float.NaN), .. Good(3)], [1, 3], 1, "不是有限数值");
+        AssertForAnySplit(Cct5Parser, [.. Good(1), .. Good(float.NaN), 0x11, .. Good(3)], [1, 3], 2, "两帧之间");
+    }
+
+    [Fact]
+    public void ConnectingInTheMiddleOfAFrame_IsNotCounted_IncludingAfterReset()
+    {
+        for (int cut = 1; cut < 43; cut++)
+            AssertForAnySplit(Cct5Parser, [.. Good(9)[cut..], .. Good(1), .. Good(2)], [1, 2], 0, null);
+
+        var parser = Cct5Parser();
+        byte[] first = [.. Good(1), .. Good(2)[..10]];
+        parser.Feed(first, 0, first.Length);
+        Assert.Single(Drain(parser));
+        parser.Reset();
+        byte[] second = [.. Good(3)[20..], .. Good(4)];
+        parser.Feed(second, 0, second.Length);
+        Assert.Equal([4d], Drain(parser).Select(v => v[0]));
+        Assert.Equal(0, parser.RejectedFrameCount);
+    }
+
+    [Theory]
+    [InlineData(1000, 0)]
+    [InlineData(1025, 1)]    // 末字节可能是半个帧头，留在缓冲中
+    [InlineData(5000, 4)]
+    public void NoHeaderSinceConnecting_IsReportedByThreshold(int length, int rejected)
+    {
+        var noise = new byte[length];
+        Array.Fill(noise, (byte)0x11);
+        AssertForAnySplit(Cct5Parser, noise, [], rejected, rejected == 0 ? null : "持续找不到帧头");
+    }
+
+    [Fact]
+    public void NoHeaderAfterRejectedFrame_IsStillReported()
+    {
+        var bad = Good(1);
+        bad[20] ^= 0x01;
+        AssertForAnySplit(Cct5Parser, [.. bad, .. new byte[3000]], [], 3, "持续找不到帧头");
     }
 
     // ---- 07 固定前缀 ----

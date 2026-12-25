@@ -20,8 +20,16 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
     // 一次 TryParse 尝试内的诊断：帧头前丢弃的字节、拒绝原因与候选帧字节、通过的整帧。
     private int _noiseSkipped;
-    /// <summary>上一个帧头之后连续丢弃的字节数，跨 Feed 累计；达到 <see cref="_noiseReportThreshold"/> 才报一次异常。</summary>
+    // 噪声计数跨 Feed 累计，只取决于字节流本身，与拆块方式无关。见 CountNoise。
+    /// <summary>上一帧已整帧取出，下一个字节就应是帧头。</summary>
+    private bool _expectHeader;
+    /// <summary>两帧之间的这段噪声已计过一次异常。</summary>
+    private bool _gapCounted;
+    /// <summary>连接（Reset）或拒收之后连续丢弃的字节数。</summary>
     private int _noiseRun;
+    /// <summary>属于上一次拒收的残余上限：候选帧可能的最大长度，不重复计数。</summary>
+    private int _rejectedRemainder;
+    private readonly int _maxCandidateLength;
     private readonly int _noiseReportThreshold;
     private string? _rejectReason;
     private int _rejectLength;
@@ -108,9 +116,11 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             _headerBytes = config.FrameHeaderBytes;
             _tailBytes = config.FrameTailBytes;
         }
-        // 从帧中间接入时最多先收到不足一帧的残余，不应算作异常；持续找不到帧头才报告。
+        // 从帧中间接入时先收到的残余不算异常；持续找不到帧头才报告。
         int layoutLength = _useSegments ? _segmentFrameLength : config.HasLengthByte ? 0 : config.FixedDataLength;
         _noiseReportThreshold = Math.Max(1024, 2 * layoutLength);
+        int lengthBytes = _useSegments ? _lengthSegment?.ByteCount ?? 0 : config.HasLengthByte ? config.LengthByteCount : 0;
+        _maxCandidateLength = Math.Min(MaxFrameLength, layoutLength + lengthBytes switch { 0 => 0, 1 => 0xFF, _ => 0xFFFF });
     }
 
     public void Feed(byte[] data, int offset, int count)
@@ -123,6 +133,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             _ringBuffer.Clear();
             RejectedFrameCount++;
             LastError = "二进制接收缓冲区溢出，已丢弃不完整帧";
+            ExpectRemainder();
         }
         _ringBuffer.EnsureFreeSpace(count);
         _ringBuffer.Write(data, offset, count);
@@ -141,17 +152,12 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             if (_noiseSkipped > 0) Records.Skipped(_noiseSkipped, "未对齐帧头，丢弃");
             if (parsed)
             {
+                ExpectHeader();
                 Records.Accepted(_acceptedFrame!.Length, reading!.ChannelValues.Length, _acceptedFrame, hex: true, _acceptedNote);
                 return true;
             }
-            if (_noiseRun >= _noiseReportThreshold)
-            {
-                RejectedFrameCount += _noiseRun / _noiseReportThreshold;
-                _noiseRun %= _noiseReportThreshold;
-                LastError = "二进制数据中持续找不到帧头，已丢弃无法识别的字节";
-            }
             if (_ringBuffer.Count >= before) return false;
-            // 只丢弃了噪声不算拒收：否则同一字节流会因拆块位置不同得到不同的异常数。
+            // 只丢弃了噪声：已由 CountNoise 按整段计数，不能按每次收包再计。
             if (_rejectReason is not { } reason) continue;
             RejectedFrameCount++;
             LastError = $"二进制帧{reason}，已重新同步";
@@ -162,12 +168,52 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     public void Reset()
     {
         _ringBuffer.Clear();
+        _expectHeader = _gapCounted = false;
+        _noiseRun = _rejectedRemainder = 0;
+    }
+
+    private void ExpectHeader()
+    {
+        _expectHeader = true;
+        _gapCounted = false;
+    }
+
+    private void ExpectRemainder()
+    {
+        _expectHeader = false;
         _noiseRun = 0;
+        _rejectedRemainder = _maxCandidateLength;
+    }
+
+    /// <summary>
+    /// 帧头前丢弃的字节计入异常数。两帧之间的一段噪声可能就是帧头损坏而丢失的一帧，不论长短计一次；
+    /// 连接后的半帧和拒收后的残余不计，但持续找不到帧头时按阈值报告。
+    /// </summary>
+    private void CountNoise(int skipped, bool headerFound)
+    {
+        if (_expectHeader)
+        {
+            if (skipped == 0 || _gapCounted) return;
+            _gapCounted = true;
+            RejectedFrameCount++;
+            LastError = "二进制数据两帧之间有无法识别的字节，可能丢失一帧，已重新同步";
+            return;
+        }
+        _noiseRun += skipped;
+        int reports = Math.Max(0, _noiseRun - _rejectedRemainder) / _noiseReportThreshold;
+        if (reports > 0)
+        {
+            RejectedFrameCount += reports;
+            _noiseRun -= reports * _noiseReportThreshold;
+            LastError = "二进制数据中持续找不到帧头，已丢弃无法识别的字节";
+        }
+        if (headerFound) _noiseRun = 0;
     }
 
     /// <summary>整帧已读出但数值无效：整帧丢弃并记录原因。</summary>
     private bool RejectConsumedFrame(byte[] frame, string reason)
     {
+        ExpectHeader();
         _acceptedFrame = null;
         _rejectReason = reason;
         _rejectLength = frame.Length;
@@ -178,6 +224,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     /// <summary>记录候选帧被拒绝的原因和开头的字节（在丢弃之前调用）。</summary>
     private void Fail(string reason, int candidateLength)
     {
+        ExpectRemainder();
         _rejectReason = reason;
         _rejectLength = candidateLength;
         var n = Math.Min(Math.Min(candidateLength, _ringBuffer.Count), MaxPreviewSource);
@@ -595,15 +642,14 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             if (match)
             {
                 _noiseSkipped += skipped;
-                // 先结清找到帧头之前已达到阈值的噪声，余数清零。
-                _noiseRun = (_noiseRun + skipped) / _noiseReportThreshold * _noiseReportThreshold;
+                CountNoise(skipped, headerFound: true);
                 return true;
             }
             _ringBuffer.Skip(1);
             skipped++;
         }
         _noiseSkipped += skipped;
-        _noiseRun += skipped;
+        CountNoise(skipped, headerFound: false);
         return false;
     }
 
