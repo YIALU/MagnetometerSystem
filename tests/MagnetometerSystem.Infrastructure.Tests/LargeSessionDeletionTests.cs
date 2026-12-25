@@ -52,7 +52,8 @@ public sealed class LargeSessionDeletionTests : IAsyncLifetime
             var wait = Stopwatch.StartNew();
             await SaveAsync(_live, live, sent++, 1);
             if (wait.Elapsed > longest) longest = wait.Elapsed;
-            if (!deletion.IsCompleted && !sawLock)
+            // 确认已经删掉一部分再查看占用：查看会短暂取得会话锁，不能抢在删除开始之前。
+            if (!sawLock && await CountAsync("readings", history) is > 0 and < rows)
                 sawLock = (await _live.GetSessionDeletionInfoAsync(history)).Activity == SessionActivity.InUse;
             await Task.Delay(10);
         }
