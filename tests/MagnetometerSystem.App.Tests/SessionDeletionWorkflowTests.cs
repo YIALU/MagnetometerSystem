@@ -254,13 +254,22 @@ public class SessionDeletionWorkflowTests
         var live = f.Sessions.ActiveSessionId!;
         var saving = f.Storage.SaveCorrectedReadingsAsync(readings.Select(r => CorrectedReading.FromOriginal(r, [r.ChannelValues[0] + 1], "v")));
         Assert.False(saving.IsCompleted); // 在界面线程上调用后立即返回
-        var sent = 0;
+        // 按固定 100 Hz 发送（与机器快慢无关），直到校正保存结束且至少发出 1 秒的读数。
+        const double rateHz = 100;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        int sent = 0, sentWhileSaving = 0;
         while (!saving.IsCompleted || sent < 100)
         {
-            f.Bus.PublishReading(new MagnetometerReading { Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [sent++] });
-            await WpfTestHost.PumpAsync();
+            var due = (int)(clock.Elapsed.TotalSeconds * rateHz) + 1;
+            for (; sent < due; sent++)
+            {
+                if (!saving.IsCompleted) sentWhileSaving++;
+                f.Bus.PublishReading(new MagnetometerReading { Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [sent] });
+            }
+            await Task.Delay(5);
         }
         await saving;
+        Assert.True(sentWhileSaving > 0, "校正保存进行期间有实时读数送出");
         await f.Bus.PublishAcquisitionStoppingAsync();
         f.Bus.PublishAcquisitionStopped();
 
