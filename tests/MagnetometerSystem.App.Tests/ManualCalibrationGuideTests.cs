@@ -572,6 +572,37 @@ public class ManualCalibrationGuideTests
         }
     });
 
+    [Fact]
+    public Task GridRowsHaveReadableAccessibleNames() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.CreateVm(dual: false);
+        var window = new Window
+        {
+            Content = new CalibrationPageView { DataContext = new CalibrationPage(vm, new SensorCalibrationViewModel(new SqliteCalibrationRepository(new DatabaseInitializer("unused.db")))) },
+            Width = 1280, Height = 860, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false,
+        };
+        try
+        {
+            window.Show();
+            await f.StartAsync(vm);
+            window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            var grid = Assert.Single(Descendants<ItemsControl>(window), c => ReferenceEquals(c.ItemsSource, vm.Guide.Rows));
+            var rows = UIElementAutomationPeer.CreatePeerForElement(grid).GetChildren();
+            Assert.Equal(Enumerable.Range(1, 6).Select(n => $"第 {n} 面，已记录 0 / 8"), rows.Select(r => r.GetName()));
+
+            for (int point = 0; point < 9; point++)
+            {
+                f.Hold(vm, Pose(point));
+                vm.RecordCurrentPointCommand.Execute(null);
+            }
+            Assert.Equal(["第 1 面，已记录 8 / 8", "第 2 面，已记录 1 / 8"], rows.Take(2).Select(r => r.GetName()));
+            vm.UndoLastPointCommand.Execute(null);
+            Assert.Equal("第 2 面，已记录 0 / 8", rows[1].GetName());
+        }
+        finally { window.Close(); }
+    });
+
     // Windows 默认把窗口限制在屏幕大小以内，CI 的虚拟屏幕只有 1024×768；放宽后窗口才能真正达到要检查的尺寸。
     private static void AllowLargerThanScreen(Window window)
     {
