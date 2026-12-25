@@ -231,9 +231,8 @@ public class ProtocolConfig
     /// <summary>连接前校验，避免将缺失、重叠或非数值通道静默写成零。</summary>
     public void Validate()
     {
+        ValidateEnums();
         if (ParserKind == ParserKind.Ctmbs3X2000) return;
-        if (!Enum.IsDefined(Category) || !Enum.IsDefined(ParserKind))
-            throw new ArgumentException("不支持的协议类别或解析器");
         ValidateRequiredChecksum();
         if (AsciiSkipLines < 0) throw new ArgumentException("跳过行数不能为负数");
         if (Category == ProtocolCategory.Ascii && AsciiLineEnding is not ("\r\n" or "\n" or "\r"))
@@ -275,6 +274,52 @@ public class ProtocolConfig
         }
         else if (HasLengthByte && LengthByteCount is not (1 or 2))
             throw new ArgumentException("长度字段必须为 1 或 2 字节");
+    }
+
+    /// <summary>
+    /// JSON 里的枚举允许写成数字，反序列化不检查数字是否有定义；未知数据类型会被当成 4 字节并解码为 0。
+    /// 未知名称由 JSON 转换器拒绝，其错误信息已带字段路径。
+    /// </summary>
+    private void ValidateEnums()
+    {
+        static void Check<T>(T value, string path, string? name = null) where T : struct, Enum
+        {
+            if (Enum.IsDefined(value)) return;
+            var owner = string.IsNullOrEmpty(name) ? "" : $"（{name}）";
+            throw new ArgumentException($"协议字段“{path}”{owner}的值 {value:D} 无法识别，可用值：{string.Join("、", Enum.GetNames<T>())}");
+        }
+
+        Check(Category, nameof(Category));
+        Check(ParserKind, nameof(ParserKind));
+        Check(Checksum, nameof(Checksum));
+        Check(Crc16Variant, nameof(Crc16Variant));
+        for (int i = 0; i < (FieldMappings?.Count ?? 0); i++)
+            Check(FieldMappings![i].DataType, $"FieldMappings[{i}].DataType", FieldMappings[i].Name);
+        for (int i = 0; i < (Segments?.Count ?? 0); i++)
+        {
+            var segment = Segments![i];
+            Check(segment.Type, $"Segments[{i}].Type", segment.Name);
+            Check(segment.DataType, $"Segments[{i}].DataType", segment.Name);
+            Check(segment.ChecksumAlgorithm, $"Segments[{i}].ChecksumAlgorithm", segment.Name);
+            Check(segment.Crc16Variant, $"Segments[{i}].Crc16Variant", segment.Name);
+        }
+        for (int g = 0; g < (Commands?.Count ?? 0); g++)
+        {
+            var commands = Commands![g]?.Commands;
+            for (int c = 0; c < (commands?.Count ?? 0); c++)
+            {
+                if (commands![c] is not { } command) continue;
+                var path = $"Commands[{g}].Commands[{c}]";
+                Check(command.Encoding, $"{path}.Encoding", command.Name);
+                Check(command.Checksum, $"{path}.Checksum", command.Name);
+                for (int p = 0; p < (command.Parameters?.Count ?? 0); p++)
+                {
+                    if (command.Parameters![p] is not { } parameter) continue;
+                    Check(parameter.Type, $"{path}.Parameters[{p}].Type", parameter.Name);
+                    Check(parameter.Endian, $"{path}.Parameters[{p}].Endian", parameter.Name);
+                }
+            }
+        }
     }
 
     /// <summary>校验配置必须由协议提供者确认；不推断设备端 CRC 参数。</summary>
@@ -355,6 +400,7 @@ public class ProtocolConfig
         var config = JsonSerializer.Deserialize<ProtocolConfig>(json, _safeJsonOptions);
         if (config != null)
         {
+            config.ValidateEnums();
             // 旧格式自动迁移：如果没有 Segments 但有 FieldMappings 且是二进制协议
             if (config.Category == ProtocolCategory.Binary
                 && config.Segments.Count == 0
@@ -491,6 +537,7 @@ public class ProtocolConfig
     /// 创建 CCT-5 磁梯度仪 RS422 ADC 数据上传帧（TYPE=A1）的固有协议。
     /// 固定 43 字节：HEAD(FF5A) + TYPE(A1) + LEN(24) + device_id(4) + 8×float32(LE) + CRC16 + TAIL(33)。
     /// CRC-16/IBM(ARC)，帧内高字节在前；计算范围为 TYPE+LEN+PAYLOAD（从 TYPE 段起到 CRC 前）。
+    /// TYPE 与 LEN 参与核对，其他类型或长度的帧即使 CRC 正确也不会当成 ADC 数据；device_id 可变。
     /// 通道顺序按协议文档：X1,X2,Y1,Y2,Z1,Z2 + 两路悬空 ADC6/ADC7。device_id 不作为通道展示。
     /// </summary>
     public static ProtocolConfig CreateCct5Gradiometer()
@@ -502,8 +549,8 @@ public class ProtocolConfig
             Segments =
             [
                 new() { Type = SegmentType.Header,   Name = "帧头",     ByteCount = 2, FixedHexValue = "FF5A" },
-                new() { Type = SegmentType.Padding,  Name = "类型(A1)", ByteCount = 1, FixedHexValue = "A1" },
-                new() { Type = SegmentType.Padding,  Name = "长度(24)", ByteCount = 1, FixedHexValue = "24" },
+                new() { Type = SegmentType.Padding,  Name = "类型(A1)", ByteCount = 1, FixedHexValue = "A1", ValidateFixedValue = true },
+                new() { Type = SegmentType.Padding,  Name = "长度(24)", ByteCount = 1, FixedHexValue = "24", ValidateFixedValue = true },
                 new() { Type = SegmentType.Padding,  Name = "设备编号", ByteCount = 4 },
                 new() { Type = SegmentType.DataField, Name = "X1", ByteCount = 4, DataType = FieldDataType.Float, ChannelIndex = 0 },
                 new() { Type = SegmentType.DataField, Name = "X2", ByteCount = 4, DataType = FieldDataType.Float, ChannelIndex = 1 },

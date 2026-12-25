@@ -13,10 +13,22 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     public long RejectedFrameCount { get; private set; }
     public string? LastError { get; private set; }
     public ParseRecordLog Records { get; } = new();
-    private readonly ByteRingBuffer _ringBuffer = new(131072);
+    /// <summary>单帧上限，与 <see cref="ProtocolConfig.Validate"/> 允许的最大帧长一致。</summary>
+    private const int MaxFrameLength = 131072;
+    // 留出一次 TCP 读取（16 KiB）的余量：最大帧跨块时也不必扩容。
+    private readonly ByteRingBuffer _ringBuffer = new(MaxFrameLength + 16 * 1024);
 
     // 一次 TryParse 尝试内的诊断：帧头前丢弃的字节、拒绝原因与候选帧字节、通过的整帧。
     private int _noiseSkipped;
+    // 噪声计数跨 Feed 累计，只取决于字节流本身，与拆块方式无关。见 CountNoise。
+    /// <summary>上一帧已整帧取出，下一个字节就应是帧头。</summary>
+    private bool _expectHeader;
+    /// <summary>当前这段噪声中尚未按阈值计数的字节数。</summary>
+    private int _noiseRun;
+    /// <summary>属于上一次拒收的残余上限：候选帧可能的最大长度，不重复计数。</summary>
+    private int _rejectedRemainder;
+    private readonly int _maxCandidateLength;
+    private readonly int _noiseReportThreshold;
     private string? _rejectReason;
     private int _rejectLength;
     private byte[]? _rejectBytes;
@@ -40,6 +52,9 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
     /// <summary>启用了 ValidateFixedValue 的 Padding 段：(帧内偏移, 期望字节)</summary>
     private readonly List<(int Offset, byte[] Expected)> _constantChecks = [];
+
+    /// <summary>位置不随长度字段变化的固定值段分界：之前的在读长度前核对，之后的在长度通过后核对。</summary>
+    private readonly int _prefixEnd;
 
     public ConfigurableBinaryParser(ProtocolConfig config)
     {
@@ -67,6 +82,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             if (checksum is { ChecksumEnabled: false }) _acceptedNote = "校验未启用";
             _dataSegments = config.Segments.Where(s => s.Type == SegmentType.DataField).ToList();
             _segmentFrameLength = config.TotalFrameLength;
+            _prefixEnd = _lengthSegment?.ComputedOffset ?? _segmentFrameLength;
             if (_lengthSegment != null)
             {
                 // LengthField counts every payload byte, including Padding. Mapped fields
@@ -98,18 +114,26 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             _headerBytes = config.FrameHeaderBytes;
             _tailBytes = config.FrameTailBytes;
         }
+        // 从帧中间接入时先收到的残余不算异常；持续找不到帧头才报告。
+        int layoutLength = _useSegments ? _segmentFrameLength : config.HasLengthByte ? 0 : config.FixedDataLength;
+        _noiseReportThreshold = Math.Max(1024, 2 * layoutLength);
+        int lengthBytes = _useSegments ? _lengthSegment?.ByteCount ?? 0 : config.HasLengthByte ? config.LengthByteCount : 0;
+        _maxCandidateLength = Math.Min(MaxFrameLength, layoutLength + lengthBytes switch { 0 => 0, 1 => 0xFF, _ => 0xFFFF });
     }
 
     public void Feed(byte[] data, int offset, int count)
     {
-        if (count > _ringBuffer.FreeSpace)
+        // 取尽后最多剩一个不完整的帧，再加本次数据即为所需空间，因此不论怎样拆块都不会丢合法帧。
+        // 剩余超过一帧说明调用方没有取数：丢弃旧数据，内存占用不超过一帧加一次收包。
+        if (_ringBuffer.Count > MaxFrameLength)
         {
             Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未成帧的数据");
             _ringBuffer.Clear();
             RejectedFrameCount++;
             LastError = "二进制接收缓冲区溢出，已丢弃不完整帧";
-            if (count > _ringBuffer.Capacity) { offset += count - _ringBuffer.Capacity; count = _ringBuffer.Capacity; }
+            ExpectRemainder();
         }
+        _ringBuffer.EnsureFreeSpace(count);
         _ringBuffer.Write(data, offset, count);
     }
 
@@ -126,31 +150,66 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             if (_noiseSkipped > 0) Records.Skipped(_noiseSkipped, "未对齐帧头，丢弃");
             if (parsed)
             {
+                ExpectHeader();
                 Records.Accepted(_acceptedFrame!.Length, reading!.ChannelValues.Length, _acceptedFrame, hex: true, _acceptedNote);
                 return true;
             }
             if (_ringBuffer.Count >= before) return false;
+            // 只丢弃了噪声：已由 CountNoise 按整段计数，不能按每次收包再计。
+            if (_rejectReason is not { } reason) continue;
             RejectedFrameCount++;
-            if (_rejectReason is { } reason)
-            {
-                LastError = $"二进制帧{reason}，已重新同步";
-                Records.Rejected(_rejectLength, reason, _rejectBytes, hex: true);
-            }
-            else
-            {
-                LastError = "二进制帧头前有无法识别的字节，已丢弃并重新同步";
-            }
+            LastError = $"二进制帧{reason}，已重新同步";
+            Records.Rejected(_rejectLength, reason, _rejectBytes, hex: true);
         }
     }
 
     public void Reset()
     {
         _ringBuffer.Clear();
+        _expectHeader = false;
+        _noiseRun = _rejectedRemainder = 0;
+    }
+
+    private void ExpectHeader()
+    {
+        _expectHeader = true;
+        _noiseRun = _rejectedRemainder = 0;
+    }
+
+    private void ExpectRemainder()
+    {
+        _expectHeader = false;
+        _noiseRun = 0;
+        _rejectedRemainder = _maxCandidateLength;
+    }
+
+    /// <summary>
+    /// 帧头前丢弃的字节计入异常数。两帧之间的一段噪声可能就是帧头损坏而丢失的一帧，先计一次；
+    /// 连接后的半帧和拒收后的残余不先计。之后各种情况都按阈值继续增加，持续找不到帧头时计数会一直上升。
+    /// </summary>
+    private void CountNoise(int skipped, bool headerFound)
+    {
+        if (_expectHeader && skipped > 0)
+        {
+            _expectHeader = false;
+            RejectedFrameCount++;
+            LastError = "二进制数据两帧之间有无法识别的字节，可能丢失一帧，已重新同步";
+        }
+        _noiseRun += skipped;
+        int reports = Math.Max(0, _noiseRun - _rejectedRemainder) / _noiseReportThreshold;
+        if (reports > 0)
+        {
+            RejectedFrameCount += reports;
+            _noiseRun -= reports * _noiseReportThreshold;
+            LastError = "二进制数据中持续找不到帧头，已丢弃无法识别的字节";
+        }
+        if (headerFound) _noiseRun = 0;
     }
 
     /// <summary>整帧已读出但数值无效：整帧丢弃并记录原因。</summary>
     private bool RejectConsumedFrame(byte[] frame, string reason)
     {
+        ExpectHeader();
         _acceptedFrame = null;
         _rejectReason = reason;
         _rejectLength = frame.Length;
@@ -161,6 +220,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     /// <summary>记录候选帧被拒绝的原因和开头的字节（在丢弃之前调用）。</summary>
     private void Fail(string reason, int candidateLength)
     {
+        ExpectRemainder();
         _rejectReason = reason;
         _rejectLength = candidateLength;
         var n = Math.Min(Math.Min(candidateLength, _ringBuffer.Count), MaxPreviewSource);
@@ -183,11 +243,8 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             // 有长度字段：需要先读出长度值来确定帧长
             int lengthPos = _lengthSegment.ComputedOffset;
 
-            if (_ringBuffer.Count < lengthPos + _lengthSegment.ByteCount)
-                return false;
-
             // 搜索帧头
-            if (!FindHeader())
+            if (!FindHeader() || RejectMismatchedConstant(0, _prefixEnd))
                 return false;
 
             if (_ringBuffer.Count < lengthPos + _lengthSegment.ByteCount)
@@ -210,25 +267,32 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
             int nonDataLen = _segmentFrameLength - (_payloadEnd - _payloadStart);
             frameLen = nonDataLen + dataLen;
-            if (dataLen < _requiredPayloadLength || frameLen <= 0 || frameLen > _ringBuffer.Capacity)
+            if (dataLen < _requiredPayloadLength || frameLen <= 0 || frameLen > MaxFrameLength)
             {
                 Fail($"长度字段为 {dataLen}，少于协议数据区所需的 {_requiredPayloadLength} 字节或超出缓冲", lengthPos + _lengthSegment.ByteCount);
                 _ringBuffer.Skip(1);
                 return false;
             }
+            if (RejectMismatchedConstant(_payloadStart, _payloadEnd))
+                return false;
         }
         else
         {
             // 无长度字段：使用固定帧长
             frameLen = _segmentFrameLength;
 
-            if (_ringBuffer.Count < frameLen)
+            if (!FindHeader() || RejectMismatchedConstant(0, _prefixEnd))
                 return false;
+        }
 
-            if (!FindHeader())
-                return false;
-
-            if (_ringBuffer.Count < frameLen)
+        // 校验范围只取决于帧长，不必等整帧到齐。
+        int checksumPos = 0, checksumStart = 0;
+        if (_checksumSegment != null)
+        {
+            checksumPos = GetSegmentOffset(_checksumSegment.ComputedOffset, frameLen);
+            if (_checksumSegment.ChecksumStartIndex > 0 && _checksumSegment.ChecksumStartIndex < _config.Segments.Count)
+                checksumStart = GetSegmentOffset(_config.Segments[_checksumSegment.ChecksumStartIndex].ComputedOffset, frameLen);
+            if (RejectInvalidChecksumRange(checksumStart, checksumPos, _checksumSegment.ByteCount, frameLen))
                 return false;
         }
 
@@ -250,9 +314,10 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             }
         }
 
-        // 验证固定值段（信息 ID 等）：载荷里偶然出现帧头时，这些锚点能挡掉误锁
+        // 其余固定值段的位置随实际帧长移动，整帧到齐后核对
         foreach (var (configuredOffset, expected) in _constantChecks)
         {
+            if (_lengthSegment == null || configuredOffset < _payloadEnd) continue;
             int offset = GetSegmentOffset(configuredOffset, frameLen);
             if (offset < 0 || offset + expected.Length > frameLen)
             {
@@ -274,22 +339,6 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
         // 验证校验
         if (_checksumSegment != null)
         {
-            int checksumPos = GetSegmentOffset(_checksumSegment.ComputedOffset, frameLen);
-
-            // 计算校验起始位置
-            int checksumStart = 0;
-            if (_checksumSegment.ChecksumStartIndex > 0 && _checksumSegment.ChecksumStartIndex < _config.Segments.Count)
-            {
-                checksumStart = GetSegmentOffset(_config.Segments[_checksumSegment.ChecksumStartIndex].ComputedOffset, frameLen);
-            }
-            if (checksumStart < 0 || checksumStart > checksumPos
-                || checksumPos + _checksumSegment.ByteCount > frameLen)
-            {
-                Fail("校验位置超出帧长", frameLen);
-                _ringBuffer.Skip(1);
-                return false;
-            }
-
             if (_checksumSegment.ChecksumAlgorithm == ChecksumAlgorithm.CRC16)
             {
                 // CRC-16：2 字节校验值（该段 ByteCount 应配为 2），按字节序组合后比较
@@ -365,6 +414,37 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
         return true;
     }
 
+    /// <summary>
+    /// 核对 [from, to) 内已经到齐的固定值段（信息 ID 等）。位置已确定，不必等整帧：
+    /// 误锁时读到的长度可能很大，等满才核对会把后面的正常帧一起压住。
+    /// </summary>
+    private bool RejectMismatchedConstant(int from, int to)
+    {
+        foreach (var (offset, expected) in _constantChecks)
+        {
+            if (offset < from || offset >= to || _ringBuffer.Count < offset + expected.Length) continue;
+            for (int i = 0; i < expected.Length; i++)
+            {
+                if (_ringBuffer.Peek(offset + i) == expected[i]) continue;
+                Fail($"固定值不匹配（帧内偏移 {offset}）", _lengthSegment == null ? _segmentFrameLength : offset + expected.Length);
+                _ringBuffer.Skip(1);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 起点不在校验值之前（包括空区间）时，XOR / 累加和恒为 0，等于没有校验；按非法候选拒绝。
+    /// </summary>
+    private bool RejectInvalidChecksumRange(int start, int checksumPos, int checksumLength, int frameLen)
+    {
+        if (start >= 0 && start < checksumPos && checksumPos + checksumLength <= frameLen) return false;
+        Fail($"校验范围无效（起点 {start}，校验值位于 {checksumPos}，帧长 {frameLen}）", frameLen);
+        _ringBuffer.Skip(1);
+        return true;
+    }
+
     private int GetSegmentOffset(int configuredOffset, int frameLength) =>
         _lengthSegment != null && configuredOffset >= _payloadEnd
             ? configuredOffset + frameLength - _segmentFrameLength
@@ -430,12 +510,16 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
         int frameLen = headerLen + lengthFieldLen + dataLen + checksumLen + tailLen;
         int requiredData = _config.FieldMappings.Count == 0 ? 0 : _config.FieldMappings.Max(f => f.ByteOffset + f.ByteSize);
-        if (frameLen <= 0 || frameLen > _ringBuffer.Capacity || dataLen < requiredData)
+        if (frameLen <= 0 || frameLen > MaxFrameLength || dataLen < requiredData)
         {
             Fail($"长度字段无效（数据区 {dataLen} 字节，至少需要 {requiredData}）", headerLen + lengthFieldLen);
             _ringBuffer.Skip(1);
             return false;
         }
+        int checksumPos = headerLen + lengthFieldLen + dataLen;
+        if (_config.Checksum != ChecksumType.None
+            && RejectInvalidChecksumRange(_config.ChecksumStartOffset, checksumPos, checksumLen, frameLen))
+            return false;
         if (_ringBuffer.Count < frameLen)
             return false;
 
@@ -454,7 +538,6 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
         if (_config.Checksum != ChecksumType.None)
         {
-            int checksumPos = headerLen + lengthFieldLen + dataLen;
             int start = _config.ChecksumStartOffset;
 
             if (_config.Checksum == ChecksumType.CRC16)
@@ -540,6 +623,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
         if (_headerBytes.Length == 0)
             return true;
 
+        int skipped = 0;
         while (_ringBuffer.Count >= _headerBytes.Length)
         {
             bool match = true;
@@ -551,10 +635,17 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
                     break;
                 }
             }
-            if (match) return true;
+            if (match)
+            {
+                _noiseSkipped += skipped;
+                CountNoise(skipped, headerFound: true);
+                return true;
+            }
             _ringBuffer.Skip(1);
-            _noiseSkipped++;
+            skipped++;
         }
+        _noiseSkipped += skipped;
+        CountNoise(skipped, headerFound: false);
         return false;
     }
 
