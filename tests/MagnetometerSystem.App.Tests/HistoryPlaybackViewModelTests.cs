@@ -135,6 +135,44 @@ public class HistoryPlaybackViewModelTests
         });
 
     [Fact]
+    public Task Correction_RecomputesFromOriginals_AndRefusesProcessedOnlyReadings() =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var fixture = await PlaybackFixture.CreateAsync();
+            using var vm = fixture.CreateViewModel();
+            async Task<List<MagnetometerReading>> SeekAsync(double[]? original)
+            {
+                var id = await fixture.Storage.StartSessionAsync("processed", new SensorConfig
+                {
+                    Type = SensorType.Generic, SampleRate = 10, ChannelCountOverride = 3,
+                    ChannelNamesOverride = ["X", "Y", "Z"], ChannelUnitsOverride = ["nT", "nT", "nT"],
+                }, new ConnectionConfig());
+                await fixture.Storage.SaveReadingsAsync([new MagnetometerReading
+                {
+                    SessionId = id, Timestamp = DateTime.UtcNow, ChannelValues = [9, 20, 30],
+                    OriginalChannelValues = original, IsOrthogonalityCorrected = true,
+                }]);
+                await fixture.Storage.EndSessionAsync(id);
+                await vm.LoadSessionByIdAsync(id);
+                vm.IsOrthogonalityCorrectionEnabled = true;
+                vm.SelectedOrthogonalityProfile = new OrthogonalityParams { Unit = "nT", Offset = [1, 0, 0] };
+                var displayed = new List<MagnetometerReading>();
+                fixture.Bus.ProcessedReadingReceived += displayed.Add;
+                vm.SeekTo(0);
+                fixture.Bus.ProcessedReadingReceived -= displayed.Add;
+                return displayed;
+            }
+
+            var reading = Assert.Single(await SeekAsync([10, 20, 30]));
+            Assert.Equal(new double[] { 9, 20, 30 }, reading.ChannelValues);
+            Assert.Equal(new double[] { 10, 20, 30 }, reading.OriginalChannelValues);
+
+            Assert.Empty(await SeekAsync(null));
+            Assert.Contains("1 条" + OrthogonalityCorrector.MissingOriginalDescription, vm.StatusMessage);
+            Assert.False(fixture.Bus.IsPlaybackMode);
+        });
+
+    [Fact]
     public Task CurrentConnection_BlocksPlaybackAndSeek_EvenWhileDisconnectedForReconnect() =>
         WpfTestHost.RunAsync(async () =>
         {

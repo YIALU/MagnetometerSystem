@@ -255,8 +255,7 @@ public class HistoryReadTests(ITestOutputHelper output)
         Assert.Equal([1d, 2, 3, 4], row.Values);
         foreach (var text in new[] { vm.StatusMessage, vm.AnalysisSettingsText, row.WarningText, vm.BuildCsv() })
         {
-            Assert.Contains("2 条", text);
-            Assert.Contains("缺少原始值", text);
+            Assert.Contains("2 条" + OrthogonalityCorrector.MissingOriginalDescription, text);
         }
 
         vm.RangeStartText = "3"; vm.RangeEndText = "4"; // 只读到有原始值的一条，不再提示
@@ -283,8 +282,7 @@ public class HistoryReadTests(ITestOutputHelper output)
         await vm.LoadSessionDataAsync(processed);
 
         Assert.Equal(2, vm.CollectedSampleCount); // 没有换成处理值，原有样本保留
-        Assert.Contains("2 条", vm.CollectionStatus);
-        Assert.Contains("缺少原始值", vm.CollectionStatus);
+        Assert.Contains("2 条" + OrthogonalityCorrector.MissingOriginalDescription, vm.CollectionStatus);
 
         await vm.LoadSessionDataAsync(recoverable); // 有关联原始值的照常使用原始值
         Assert.Equal(1, vm.CollectedSampleCount);

@@ -55,4 +55,25 @@ public class SphericalCoverageEstimatorTests
 
         Assert.Equal(2.0 / 72 * 100, SphericalCoverageEstimator.Estimate(samples), 9);
     }
+
+    [Fact]
+    public void NonFiniteSamplesAreIgnored()
+    {
+        List<double[]> valid = [AtCell(6, 3), AtCell(0, 2), AtCell(9, 4), AtCell(3, 1)];
+        List<double[]> mixed =
+        [
+            [double.NaN, 1, 1], valid[0], [1, double.PositiveInfinity, 1], valid[1], valid[2], [1, 1, double.NegativeInfinity], valid[3],
+        ];
+
+        Assert.Equal(SphericalCoverageEstimator.Estimate(valid), SphericalCoverageEstimator.Estimate(mixed), 9);
+    }
+
+    [Fact]
+    public void OnlyNonFiniteSamplesMeanNoCoverage() =>
+        Assert.Equal(0, SphericalCoverageEstimator.Estimate(
+            [[double.NaN, 1, 1], [1, double.PositiveInfinity, 1], [double.NaN, double.NaN, double.NaN]]));
+
+    [Fact]
+    public void OverflowingSumsDoNotThrow() =>
+        Assert.InRange(SphericalCoverageEstimator.Estimate([[1e308, 0, 0], [1e308, 0, 0], [0, 1e308, 0]]), 0, 100);
 }

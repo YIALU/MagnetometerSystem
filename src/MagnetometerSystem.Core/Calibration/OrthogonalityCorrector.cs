@@ -46,13 +46,28 @@ public class OrthogonalityCorrector
             secondGroup != null && expectedCount == 6 ? [3, 4, 5] : null);
     }
 
-    /// <summary>按显式索引改正三通道组，保留温度等未选中通道和最初原始值。</summary>
+    /// <summary>读数只剩处理后的数值，没有关联的原始值：不能重新改正，否则会重复扣除偏移。</summary>
+    public static bool IsMissingOriginal(MagnetometerReading reading) =>
+        (reading.IsOrthogonalityCorrected || reading.IsCalibrated) && reading.OriginalChannelValues is null;
+
+    /// <summary>各处提示共用的描述，前面可以加条数。</summary>
+    public const string MissingOriginalDescription = "读数只有处理后的数值，缺少原始值";
+
+    public const string MissingOriginalMessage = MissingOriginalDescription + "，不能重新改正（否则会重复扣除偏移）。";
+
+    /// <summary>
+    /// 按显式索引改正三通道组，保留温度等未选中通道和最初原始值。
+    /// 读数已含处理值时从关联的原始值重算；只有处理值而缺原始值时抛出异常。
+    /// </summary>
     public MagnetometerReading ApplyToReading(OrthogonalityParams firstGroup,
         OrthogonalityParams? secondGroup, MagnetometerReading reading,
         IReadOnlyList<int> firstChannels, IReadOnlyList<int>? secondChannels = null)
     {
         ArgumentNullException.ThrowIfNull(reading);
         ArgumentNullException.ThrowIfNull(firstGroup);
+        if (IsMissingOriginal(reading)) throw new ArgumentException(MissingOriginalMessage);
+        if (reading.OriginalChannelValues is { } saved && saved.Length != reading.ChannelValues.Length)
+            throw new ArgumentException("读数的原始值与处理值通道数不一致，不能重新改正。");
         firstGroup.Validate();
         ValidateChannels(firstChannels, reading.ChannelValues.Length);
         if ((secondGroup is null) != (secondChannels is null))
@@ -66,6 +81,8 @@ public class OrthogonalityCorrector
         }
         var result = reading.DeepClone();
         result.OriginalChannelValues ??= (double[])reading.ChannelValues.Clone();
+        result.ChannelValues = (double[])result.OriginalChannelValues.Clone();
+        result.IsCalibrated = false;   // 从原始值重算，结果不再含之前的偏移 / 增益处理
         ApplyGroup(firstGroup, firstChannels, result.ChannelValues);
         if (secondChannels != null)
             ApplyGroup(secondGroup!, secondChannels, result.ChannelValues);

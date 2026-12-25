@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Processing;
 using MagnetometerSystem.Core.Storage;
 
@@ -234,7 +235,7 @@ public partial class AnalysisViewModel : ObservableObject
         }
     }
 
-    internal static string DescribeProcessedOnly(int count) => $"其中 {count:N0} 条读数缺少原始值，使用的是处理后的数值。";
+    internal static string DescribeProcessedOnly(int count) => $"其中 {count:N0} 条{OrthogonalityCorrector.MissingOriginalDescription}，已按处理后的数值计算。";
 
     /// <summary>
     /// 按固定行数分页读取并只保留所选通道的原始值（键集分页，每条只读一次）。
@@ -256,7 +257,7 @@ public partial class AnalysisViewModel : ObservableObject
             for (int n = 0; n < page.Readings.Count; n++)
             {
                 var r = page.Readings[n];
-                if (r.OriginalChannelValues == null && (r.IsCalibrated || r.IsOrthogonalityCorrected)) processedOnly++;
+                if (OrthogonalityCorrector.IsMissingOriginal(r)) processedOnly++;
                 var raw = r.OriginalChannelValues ?? r.ChannelValues;
                 // 用存储中的 UTC 时刻：本地时间跨夏令时会产生虚假的缺失或时间回退。
                 times.Add(page.UtcTimestamps[n]);

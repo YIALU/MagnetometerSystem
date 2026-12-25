@@ -328,4 +328,84 @@ public class LiveCalibrationCollectorTests : IDisposable
         Publish(4, 5, 6);   // 已退订
         Assert.Equal(1, _samples.Count);
     }
+
+    // ---- 断开重连（Issue #35-09）----
+
+    /// <summary>只提供连接状态的假连接：测试直接触发状态事件。</summary>
+    private sealed class FakeConnection(string port) : MagnetometerSystem.Core.Communication.IDeviceConnection
+    {
+        public event EventHandler<byte[]>? DataReceived { add { } remove { } }
+        public event EventHandler<string>? ErrorOccurred { add { } remove { } }
+        public event EventHandler<bool>? ConnectionStateChanged;
+        public bool IsConnected { get; private set; } = true;
+        public ConnectionConfig Config { get; } = new() { Type = ConnectionType.Serial, PortName = port };
+        public void Raise(bool connected) { IsConnected = connected; ConnectionStateChanged?.Invoke(this, connected); }
+        public Task ConnectAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task DisconnectAsync() => Task.CompletedTask;
+        public Task SendAsync(byte[] data, CancellationToken ct = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private void PublishMany(int count, double value) { for (int i = 0; i < count; i++) Publish(value, value, value); }
+
+    [Fact]
+    public async Task DisconnectDropsBufferedReadingsKeepsPointsAndTheNextDeviceStartsFresh()
+    {
+        _bus.PublishConnectionChanged(new FakeConnection("COM3"));
+        var plan = await StartAsync([0, 1, 2], manual: true, channels: 3);
+        PublishMany(10, 50);
+        Assert.Null(_collector.RecordPoint()!.Error);
+        PublishMany(10, 100);
+        Assert.True(_bus.ManualOrthoState.HasEnoughBuffer);
+
+        _bus.PublishConnectionChanged(null);
+        _bus.PublishAcquisitionStopped();
+        Assert.False(_bus.ManualOrthoState.HasEnoughBuffer);
+        Assert.Contains("断开", _bus.ManualOrthoState.StatusMessage);
+        Assert.NotNull(_collector.RecordPoint()!.Error);
+        Assert.Equal([[50d, 50, 50]], _samples.Snapshot().First);   // 已记录的点保留
+
+        // 同样的通道布局重新连接（可能是另一台设备）：不足 10 条不能记录，满 10 条只用新读数。
+        await _bus.PublishAcquisitionStartingAsync(new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 3,
+            ChannelNamesOverride = plan.LayoutNames.ToArray(), ChannelUnitsOverride = plan.LayoutUnits.ToArray(),
+        });
+        _bus.PublishConnectionChanged(new FakeConnection("COM8"));
+        PublishMany(9, 200);
+        Assert.False(_bus.ManualOrthoState.HasEnoughBuffer);
+        Assert.Contains("9/10", _collector.RecordPoint()!.Error);
+        PublishMany(1, 200);
+        Assert.True(_bus.ManualOrthoState.HasEnoughBuffer);
+        var point = _collector.RecordPoint()!;
+        Assert.Equal([200d, 200, 200], point.Sample);
+        Assert.Equal((2, 1), (point.Count, point.Point));
+
+        // 归属可追溯：两次连接各自的数据行由注释分开，数据行格式不变。
+        _collector.Stop();
+        var rows = RawDataRows();
+        Assert.Equal(4, rows.Length);
+        Assert.StartsWith("1,", rows[0]);
+        Assert.Contains("COM3", rows[1]);
+        Assert.StartsWith("#", rows[1]);
+        Assert.Contains("COM8", rows[2]);
+        Assert.StartsWith("#", rows[2]);
+        Assert.StartsWith("2,", rows[3]);
+    }
+
+    [Fact]
+    public async Task LinkLossOnTheSameConnectionAlsoDropsBufferedReadings()
+    {
+        // TCP 自动重连：连接对象不变，只有状态事件。
+        var connection = new FakeConnection("COM3");
+        _bus.PublishConnectionChanged(connection);
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        PublishMany(9, 100);
+        connection.Raise(false);
+        connection.Raise(true);
+        PublishMany(1, 200);
+        Assert.Contains("1/10", _collector.RecordPoint()!.Error);
+        PublishMany(9, 200);
+        Assert.Equal([200d, 200, 200], _collector.RecordPoint()!.Sample);
+    }
 }
