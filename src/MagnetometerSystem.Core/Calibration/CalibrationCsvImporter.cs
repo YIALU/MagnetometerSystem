@@ -65,7 +65,7 @@ public static class CalibrationCsvImporter
             var map = BuildColumnMap(columns, dual);
             // 列名里有纯数字的通道名时，只要三个轴都能按名称找到，仍然是表头。
             if (header.Count(f => f.Length > 0) >= requiredCols
-                && (!header.Any(p => TryParseDouble(p, out _)) || map.Take(3).All(c => c >= 0)))
+                && (!header.Any(p => TryParseDouble(p, out _) || DecimalCommaNumber.IsMatch(p)) || map.Take(3).All(c => c >= 0)))
             {
                 columnMap = map;
                 startIdx = 1;
