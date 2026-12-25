@@ -557,7 +557,8 @@ public class ManualCalibrationGuideTests
             vm.StopCollectingCommand.Execute(null);
             await ExpectAsync(settings: true);
             vm.SelectedMode = CalibrationCollectionMode.Continuous;
-            await f.StartAsync(vm);
+            vm.StartCollectingCommand.Execute(null);        // 仍是同一次连接
+            Assert.True(vm.IsCollecting, vm.CollectionStatus);
             await ExpectAsync(settings: true);
         }
         finally { window.DataContext = null; window.Close(); }
