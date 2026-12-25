@@ -62,6 +62,15 @@ public static class CalibrationDataValidator
             return result;
         }
 
+        // 总场不是有限值的样本不参与下面的统计：一个 NaN 就会让均值等全部失效，看上去却像“没有问题”。
+        // 剔除规则不变，遇到这种样本会整批判为无效，所以要明确提示。
+        data = data.Where(d => double.IsFinite(Math.Sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]))).ToList();
+        if (data.Count < result.SampleCount)
+        {
+            result.Warnings.Add($"有 {result.SampleCount - data.Count} 个样本含 NaN 或无穷大，未计入以下统计；带着这些样本计算会失败，请重录或重新采集");
+            if (data.Count == 0) return result;
+        }
+
         // 1. 样本数量检查（仅警告）
         if (suggestMoreSamples && data.Count < RecommendedMinSampleCount)
         {
