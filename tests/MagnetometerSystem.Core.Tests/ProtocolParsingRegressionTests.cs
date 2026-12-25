@@ -235,13 +235,35 @@ public class ProtocolParsingRegressionTests
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(5000)]
-    public void NoiseRunAfterAcceptedFrame_IsCountedOnceWhateverItsLength(int length)
+    [InlineData(1, 1, "两帧之间")]
+    [InlineData(1023, 1, "两帧之间")]
+    [InlineData(1024, 2, "持续找不到帧头")]
+    [InlineData(5000, 5, "持续找不到帧头")]
+    public void NoiseRunAfterAcceptedFrame_IsCountedOnceThenPerThreshold(int length, int perRun, string error)
     {
         var noise = new byte[length];
         Array.Fill(noise, (byte)0x11);
-        AssertForAnySplit(Cct5Parser, [.. Good(1), .. noise, .. Good(2), .. noise, .. Good(3)], [1, 2, 3], 2, "两帧之间");
+        AssertForAnySplit(Cct5Parser, [.. Good(1), .. noise, .. Good(2), .. noise, .. Good(3)], [1, 2, 3], 2 * perRun, error);
+    }
+
+    [Fact]
+    public void StreamThatNeverFindsAHeaderAgain_KeepsIncreasingTheCount()
+    {
+        // 采集中途波特率或协议改变：之后收到的全是无法识别的数据。
+        var parser = Cct5Parser();
+        var good = Good(1);
+        parser.Feed(good, 0, good.Length);
+        Assert.Single(Drain(parser));
+        var noise = new byte[1024];
+        long last = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            parser.Feed(noise, 0, noise.Length);
+            Assert.Empty(Drain(parser));
+            Assert.True(parser.RejectedFrameCount > last);
+            last = parser.RejectedFrameCount;
+        }
+        AssertForAnySplit(Cct5Parser, [.. good, .. new byte[20 * 1024 + 1]], [1], 21, "持续找不到帧头");
     }
 
     [Theory]

@@ -23,9 +23,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     // 噪声计数跨 Feed 累计，只取决于字节流本身，与拆块方式无关。见 CountNoise。
     /// <summary>上一帧已整帧取出，下一个字节就应是帧头。</summary>
     private bool _expectHeader;
-    /// <summary>两帧之间的这段噪声已计过一次异常。</summary>
-    private bool _gapCounted;
-    /// <summary>连接（Reset）或拒收之后连续丢弃的字节数。</summary>
+    /// <summary>当前这段噪声中尚未按阈值计数的字节数。</summary>
     private int _noiseRun;
     /// <summary>属于上一次拒收的残余上限：候选帧可能的最大长度，不重复计数。</summary>
     private int _rejectedRemainder;
@@ -168,14 +166,14 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     public void Reset()
     {
         _ringBuffer.Clear();
-        _expectHeader = _gapCounted = false;
+        _expectHeader = false;
         _noiseRun = _rejectedRemainder = 0;
     }
 
     private void ExpectHeader()
     {
         _expectHeader = true;
-        _gapCounted = false;
+        _noiseRun = _rejectedRemainder = 0;
     }
 
     private void ExpectRemainder()
@@ -186,18 +184,16 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     }
 
     /// <summary>
-    /// 帧头前丢弃的字节计入异常数。两帧之间的一段噪声可能就是帧头损坏而丢失的一帧，不论长短计一次；
-    /// 连接后的半帧和拒收后的残余不计，但持续找不到帧头时按阈值报告。
+    /// 帧头前丢弃的字节计入异常数。两帧之间的一段噪声可能就是帧头损坏而丢失的一帧，先计一次；
+    /// 连接后的半帧和拒收后的残余不先计。之后各种情况都按阈值继续增加，持续找不到帧头时计数会一直上升。
     /// </summary>
     private void CountNoise(int skipped, bool headerFound)
     {
-        if (_expectHeader)
+        if (_expectHeader && skipped > 0)
         {
-            if (skipped == 0 || _gapCounted) return;
-            _gapCounted = true;
+            _expectHeader = false;
             RejectedFrameCount++;
             LastError = "二进制数据两帧之间有无法识别的字节，可能丢失一帧，已重新同步";
-            return;
         }
         _noiseRun += skipped;
         int reports = Math.Max(0, _noiseRun - _rejectedRemainder) / _noiseReportThreshold;
