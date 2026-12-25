@@ -66,6 +66,8 @@ public partial class FeedbackViewModel(IFeedbackClient client, FeedbackDraftStor
         catch (Exception ex) { Serilog.Log.Warning(ex, "读取反馈预览日志失败"); return null; }
     }
 
+    public Task<string?> RefreshLogsAsync() => PreviewLogsAsync();
+
     private async Task<string?> CollectEncodedLogsAsync()
     {
         // 空字符串表示“已尝试附带但没有可用日志”，与未勾选（null）区分，重试时不再重新收集。

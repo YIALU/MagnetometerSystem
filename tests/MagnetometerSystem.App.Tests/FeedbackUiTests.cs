@@ -166,6 +166,161 @@ public sealed class FeedbackUiTests
         finally { owner.Close(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
     });
 
+    /// <summary>模拟客户端实际收到的附件：解压后的原始 UTF-8 字节。</summary>
+    private static byte[] ReceivedLogBytes(FeedbackSubmission submission)
+    {
+        using var gzip = new System.IO.Compression.GZipStream(new MemoryStream(Convert.FromBase64String(submission.Logs!)),
+            System.IO.Compression.CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        gzip.CopyTo(output);
+        return output.ToArray();
+    }
+
+    /// <summary>每次读取都返回不同内容，模拟采集期间日志持续增长。</summary>
+    private sealed class GrowingLogSource : IFeedbackLogSource
+    {
+        public int Calls { get; private set; }
+        public Task<string?> CollectAsync(CancellationToken ct = default) => Task.FromResult<string?>($"快照 snapshot-{++Calls}\r\n");
+    }
+
+    [Fact]
+    public Task SubmitEditRetryAndRestartSendExactlyThePreviewedLogBytes() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-preview-" + Guid.NewGuid(), "draft.json");
+        try
+        {
+            var logs = new GrowingLogSource();
+            var client = new Client { Fail = true }; var vm = new FeedbackViewModel(client, new(path), logs); await vm.InitializeAsync();
+            vm.Scenario = "长时间采集"; vm.Description = "断开后数据少了";
+            var previewed = System.Text.Encoding.UTF8.GetBytes((await vm.PreviewLogsAsync())!);
+            Assert.Equal("快照 snapshot-1\r\n"u8.ToArray(), previewed);
+
+            // 预览后继续填写、自动保存草稿，再提交：发送的仍是预览过的字节。
+            vm.Description += "，约 200 条"; await vm.SaveDraftAsync();
+            await vm.SubmitCommand.ExecuteAsync(null);
+            var first = client.Last!;
+            Assert.Equal(previewed, ReceivedLogBytes(first));
+
+            // 未改内容重试：编号和字节都不变。
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal(first, client.Last);
+
+            // 改了文字换新编号，但日志仍是用户看过的那份。
+            vm.Description += "。补充说明";
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.NotEqual(first.FeedbackId, client.Last!.FeedbackId);
+            Assert.Equal(previewed, ReceivedLogBytes(client.Last));
+            var second = client.Last;
+
+            client.Fail = false;
+            var restarted = new FeedbackViewModel(client, new(path), logs); await restarted.InitializeAsync();
+            await restarted.SubmitCommand.ExecuteAsync(null);
+            Assert.True(restarted.HasSubmitted);
+            Assert.Equal(second, client.Last);
+            Assert.Equal(1, logs.Calls);
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task PreviewClosedWithoutSubmittingIsStillWhatTheNextWindowSends() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-preview-close-" + Guid.NewGuid(), "draft.json");
+        try
+        {
+            var logs = new GrowingLogSource(); var client = new Client();
+            var vm = new FeedbackViewModel(client, new(path), logs); await vm.InitializeAsync();
+            vm.Scenario = "导出"; vm.Description = "问题"; var previewed = await vm.PreviewLogsAsync(); await vm.SaveDraftAsync();
+            var reopened = new FeedbackViewModel(client, new(path), logs); await reopened.InitializeAsync();
+            reopened.Description = "问题，补充";
+            await reopened.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal(System.Text.Encoding.UTF8.GetBytes(previewed!), ReceivedLogBytes(client.Last!));
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task RefreshShowsNewLogsAndUncheckingSendsNone() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-refresh-" + Guid.NewGuid(), "draft.json");
+        try
+        {
+            var logs = new GrowingLogSource(); var client = new Client { Fail = true };
+            var vm = new FeedbackViewModel(client, new(path), logs); await vm.InitializeAsync();
+            vm.Scenario = "采集"; vm.Description = "结果不明";
+            Assert.Equal("快照 snapshot-1\r\n", await vm.PreviewLogsAsync());
+            // 再次打开预览仍是同一份，只有主动刷新才换。
+            Assert.Equal("快照 snapshot-1\r\n", await vm.PreviewLogsAsync());
+            await vm.SubmitCommand.ExecuteAsync(null); var beforeRefresh = client.Last!;
+            Assert.Equal("快照 snapshot-2\r\n", await vm.RefreshLogsAsync());
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal("快照 snapshot-2\r\n"u8.ToArray(), ReceivedLogBytes(client.Last!));
+            // 换了日志必须换编号，服务端才不会按“同编号不同内容”拒绝。
+            Assert.NotEqual(beforeRefresh.FeedbackId, client.Last!.FeedbackId);
+
+            vm.IncludeLogs = false; client.Fail = false;
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.True(vm.HasSubmitted); Assert.Null(client.Last!.Logs);
+            // 已提交后预览窗口的刷新不再读取新日志。
+            await vm.RefreshLogsAsync();
+            Assert.Equal(2, logs.Calls);
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task PreviewThatFoundNoLogsDoesNotAttachLaterOnes() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-empty-" + Guid.NewGuid(), "draft.json");
+        try
+        {
+            var logs = new LogSource(null); var client = new Client();
+            var vm = new FeedbackViewModel(client, new(path), logs); await vm.InitializeAsync();
+            vm.Scenario = "采集"; vm.Description = "问题";
+            Assert.True(string.IsNullOrEmpty(await vm.PreviewLogsAsync()));
+            logs.Text = "预览之后才出现的日志";
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal("", client.Last!.Logs);
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task PreviewWindowRefreshButtonUpdatesTextAndSubmittedLogs() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-preview-ui-" + Guid.NewGuid(), "draft.json");
+        var client = new Client(); var vm = new FeedbackViewModel(client, new(path), new GrowingLogSource());
+        var dialog = new FeedbackDialog(vm) { Left = -10000, Top = -10000, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+        try
+        {
+            dialog.Show(); await WpfTestHost.PumpAsync();
+            vm.Scenario = "采集"; vm.Description = "问题";
+            var link = (System.Windows.Documents.Hyperlink)dialog.FindName("PreviewLogsLink");
+            link.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent)); await WpfTestHost.PumpAsync();
+            var preview = Assert.Single(dialog.OwnedWindows.Cast<Window>());
+            var text = Assert.Single(LogicalDescendants(preview).OfType<TextBox>());
+            Assert.Equal("快照 snapshot-1\r\n", text.Text);
+            // 重复点击不再开第二个窗口，避免两个窗口显示不同内容。
+            link.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent)); await WpfTestHost.PumpAsync();
+            Assert.Single(dialog.OwnedWindows.Cast<Window>());
+            var refresh = Assert.Single(LogicalDescendants(preview).OfType<Button>());
+            refresh.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); await WpfTestHost.PumpAsync();
+            Assert.Equal("快照 snapshot-2\r\n", text.Text);
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal(System.Text.Encoding.UTF8.GetBytes(text.Text), ReceivedLogBytes(client.Last!));
+        }
+        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    private static IEnumerable<DependencyObject> LogicalDescendants(DependencyObject root)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+        {
+            yield return child;
+            foreach (var nested in LogicalDescendants(child)) yield return nested;
+        }
+    }
+
     private sealed class LogSource(string? text) : IFeedbackLogSource
     {
         public string? Text { get; set; } = text; public bool Fail { get; set; } public int Calls { get; private set; }

@@ -196,6 +196,10 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         _ = LoadCatalogAsync();
     }
 
+    public bool IsCatalogLoaded => true;
+    public string? CatalogNotice => null;
+    [RelayCommand] public Task LoadCatalogAgainAsync() => Task.CompletedTask;
+
     private async Task LoadCatalogAsync()
     {
         CommandCatalog? catalog = null;
@@ -610,7 +614,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     {
         var name = PromptInput("新建命令组", "组名:", "新命令组");
         if (string.IsNullOrWhiteSpace(name)) return;
+        await AddUserGroupAsync(name);
+    }
 
+    internal async Task AddUserGroupAsync(string name)
+    {
         var group = new CommandGroup { Name = name };
         _userGroups.Add(group);
         RebuildGroups();
