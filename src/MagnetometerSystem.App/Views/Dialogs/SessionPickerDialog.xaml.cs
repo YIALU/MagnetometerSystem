@@ -23,8 +23,10 @@ public partial class SessionPickerDialog : Window
         try
         {
             var sessions = await _storageService.GetSessionsAsync();
-            SessionsGrid.ItemsSource = sessions;
-            StatusText.Text = $"共 {sessions.Count} 个会话";
+            var usable = sessions.Where(s => !s.IsDeletionPending).ToList();
+            SessionsGrid.ItemsSource = usable;
+            StatusText.Text = $"共 {usable.Count} 个会话"
+                + (usable.Count < sessions.Count ? $"，另有 {sessions.Count - usable.Count} 个正在删除或没有删完，未列出" : "");
         }
         catch (System.Exception ex)
         {

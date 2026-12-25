@@ -18,11 +18,14 @@ public enum HelpTopic
 /// </summary>
 public interface IDialogService
 {
-    /// <summary>“是 / 否”确认（警告图标），选“是”时返回 true。</summary>
-    bool Confirm(string message, string title);
+    /// <summary>“是 / 否”确认，选“是”时返回 true。<paramref name="warning"/> 为 false 时用询问图标。</summary>
+    bool Confirm(string message, string title, bool warning = true);
 
     /// <summary>只有“确定”按钮的提示。</summary>
     void Notify(string message, string title);
+
+    /// <summary>输入一行文字，取消时返回 null。</summary>
+    string? PromptText(string title, string prompt, string defaultValue);
 
     /// <summary>选择要打开的文件，取消时返回 null。</summary>
     string? PickOpenFile(string title, string filter, string defaultExt);

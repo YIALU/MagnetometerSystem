@@ -64,9 +64,12 @@ public partial class DataPageViewModel : ObservableObject
         ? s.Duration is { } duration ? FormatDuration(duration) : "进行中"
         : "";
 
+    internal const string UnfinishedDeletionReason = "上次没有删完，剩余数据不完整，不能回放、导出或修改。请再次点“删除”。";
+
     /// <summary>不能回放时说明原因；能回放时为空。</summary>
     public string PlaybackBlockedReason =>
-        IsSelectedDeleting ? "该会话正在删除，不能回放、导出或修改。"
+        IsSelectedDeleting || Selected is { IsDeleting: true } ? "该会话正在删除，不能回放、导出或修改。"
+        : Selected is { IsDeletionPending: true } ? UnfinishedDeletionReason
         : IsLiveConnected ? "连接期间不能回放。断开后可回放；回放只用于查看，不写入任何会话。"
         : IsSelectedActive ? "该会话正在采集，结束后才能回放。"
         : IsSelectedLegacy ? "旧格式数据需要迁移后才能回放和导出，原始表保留未删除。"
@@ -140,7 +143,7 @@ public partial class DataPageViewModel : ObservableObject
         foreach (var c in ExportChannels) c.IsSelected = target;
     }
 
-    private bool CanExport() => HasSelection && !IsSelectedLegacy && !IsSelectedDeleting && ExportChannels.Any(c => c.IsSelected);
+    private bool CanExport() => !IsSelectedLegacy && Sessions.CanUseSession(Selected) && ExportChannels.Any(c => c.IsSelected);
 
     [RelayCommand(CanExecute = nameof(CanExport))]
     private Task ExportSessionAsync() => Sessions.ExportSessionCommand.ExecuteAsync(Sessions.SelectedSession);
@@ -160,13 +163,15 @@ public partial class DataPageViewModel : ObservableObject
 
     public async Task OpenPlaybackAsync(string sessionId)
     {
-        if (_dataBus.CurrentConnection != null) return;
+        // 检查期间可能已建立连接，之后再看一次。
+        if (_dataBus.CurrentConnection != null || !await Sessions.EnsureSessionUsableAsync(sessionId)
+            || _dataBus.CurrentConnection != null) return;
         IsPlaybackOpen = true;
         await Playback.LoadSessionByIdAsync(sessionId);
     }
 
     private bool CanOpenSelectedPlayback() =>
-        !IsLiveConnected && Sessions.SelectedSession is { } s && s.LegacyDataTable == null && s.Id != Sessions.ActiveSessionId && !IsSelectedDeleting;
+        !IsLiveConnected && Sessions.SelectedSession is { } s && s.LegacyDataTable == null && s.Id != Sessions.ActiveSessionId && Sessions.CanUseSession(s);
 
     [RelayCommand(CanExecute = nameof(CanOpenSelectedPlayback))]
     private Task OpenSelectedPlaybackAsync() =>

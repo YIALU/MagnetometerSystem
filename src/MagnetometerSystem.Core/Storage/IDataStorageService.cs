@@ -57,7 +57,7 @@ public interface IDataStorageService
     /// </summary>
     Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null);
 
-    /// <summary>更新会话名称和备注</summary>
+    /// <summary>更新会话名称和备注；会话正在删除或删除未完成时抛出且不修改。</summary>
     Task UpdateSessionAsync(string sessionId, string name, string? notes);
 
     // === 校正数据（独立存储，不覆盖原始数据） ===
