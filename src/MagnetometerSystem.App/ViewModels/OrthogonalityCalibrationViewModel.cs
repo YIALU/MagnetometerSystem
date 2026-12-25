@@ -105,7 +105,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     public FittingChannelSelectorViewModel Fitting { get; }
 
     /// <summary>导入文件有自己的列映射，不显示通道选择。</summary>
-    public bool ShowsFittingChannels => DataSource != CalibrationDataSource.File;
+    public bool ShowsFittingChannels => DataSource != CalibrationDataSource.File && !IsManualCollecting;
 
     /// <summary>当前在通道选项中显示的会话（来源为“已保存会话”时）。</summary>
     private SessionInfo? _loadedSession;
@@ -416,6 +416,9 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     }
     public bool IsContinuousMode => SelectedMode == CalibrationCollectionMode.Continuous;
 
+    /// <summary>手动采集进行中：来源、通道和方式已锁定，页面把它们收成一行摘要。</summary>
+    public bool IsManualCollecting => IsManualMode && IsCollecting;
+
     /// <summary>数据来源只决定第 2 步显示哪组操作；三种来源都填充同一份样本。</summary>
     [ObservableProperty]
     private CalibrationDataSource _dataSource = CalibrationDataSource.Live;
@@ -449,6 +452,10 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     [ObservableProperty]
     private string _liveValuesText = "—";
 
+    /// <summary>采集所用的来源、方式、通道和单位；手动采集中用它代替已锁定的设置，把高度留给格子和提示。</summary>
+    [ObservableProperty]
+    private string _collectionSummary = "";
+
     [RelayCommand]
     private void StartCollecting()
     {
@@ -476,6 +483,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         CollectedSampleCount = 0;
         SphericityCoverage = 0;
         LiveValuesText = "—";
+        CollectionSummary = $"实时数据 · {(plan.Manual ? "手动 48 点" : "连续采集")} · "
+            + $"{string.Join("；", plan.Labels.Chunk(3).Select(group => string.Join(" / ", group)))}（{CollectedUnit}）";
         CollectionStatus = SelectedMode == CalibrationCollectionMode.Manual48
             ? "手动模式：按示意图摆好并停稳，点「记录当前点」（这里或顶部链路条都可以）。建议采满 48 个方位，计算至少需要 "
               + $"{OrthogonalityCalculator.ManualMinSampleCount} 个有效样本。"
@@ -805,6 +814,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         UndoLastPointCommand.NotifyCanExecuteChanged();
         ClearManualPointsCommand.NotifyCanExecuteChanged();
         if (!value) LiveValuesText = "—";
+        OnPropertyChanged(nameof(IsManualCollecting));
+        OnPropertyChanged(nameof(ShowsFittingChannels));
         UpdateStepNavigation();
     }
 

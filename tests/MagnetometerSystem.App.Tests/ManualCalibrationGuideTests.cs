@@ -1,21 +1,27 @@
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using MagnetometerSystem.App.Controls;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.App.Views;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Configuration;
 using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Export;
 using MagnetometerSystem.Infrastructure.Services;
+using MagnetometerSystem.Infrastructure.Update;
 using Microsoft.Data.Sqlite;
 
 namespace MagnetometerSystem.App.Tests;
@@ -28,6 +34,7 @@ public class ManualCalibrationGuideTests
         private readonly string _path = Path.Combine(Path.GetTempPath(), $"guide_{Guid.NewGuid():N}.db");
         private readonly string _rawDir = Path.Combine(Path.GetTempPath(), $"guide_raw_{Guid.NewGuid():N}");
         private readonly List<OrthogonalityCalibrationViewModel> _models = [];
+        private readonly List<IDisposable> _disposables = [];
         private DatabaseInitializer _database = null!;
         private SqliteStorageService _storage = null!;
         private TimeSpan _now = TimeSpan.FromMinutes(1);
@@ -55,6 +62,25 @@ public class ManualCalibrationGuideTests
             vm.Collector.Clock = () => _now;
             _models.Add(vm);
             return vm;
+        }
+
+        /// <summary>真实主窗口，停在校正页第 2 步。</summary>
+        public MainWindow CreateMainWindow(OrthogonalityCalibrationViewModel ortho)
+        {
+            var repo = new SqliteCalibrationRepository(_database);
+            var corrector = new OrthogonalityCorrector();
+            var config = new AppConfigService(_database);
+            var chart = new RealtimeChartViewModel(Bus);
+            var history = new HistoryPlaybackViewModel(_storage, Bus, corrector, repo);
+            _disposables.Add(chart);
+            _disposables.Add(history);
+            var updates = new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }),
+                new UserPreferencesService(_database));
+            var main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), Bus, corrector, repo), chart,
+                new SessionListViewModel(_storage, new CsvExporter(_storage), Bus, corrector, repo), history, ortho, new SensorCalibrationViewModel(repo),
+                new SettingsViewModel(config, updates), new DeviceCommandViewModel(Bus, config), Bus, new AnalysisViewModel(_storage))
+            { IsInitialized = true, CurrentPage = AppPage.Calibration };
+            return new MainWindow { DataContext = main, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
         }
 
         public async Task StartAsync(OrthogonalityCalibrationViewModel vm)
@@ -94,6 +120,7 @@ public class ManualCalibrationGuideTests
         {
             Bus.PublishConnectionChanged(null);
             foreach (var vm in _models) vm.Cleanup();
+            foreach (var item in _disposables) item.Dispose();
             _storage.Dispose();
             SqliteConnection.ClearAllPools();
             foreach (var suffix in new[] { "", "-wal", "-shm" })
@@ -425,20 +452,156 @@ public class ManualCalibrationGuideTests
             PresentationTraceSources.DataBindingSource.Listeners.Remove(listener);
         }
 
-        async Task SaveAsync(string name)
+        Task SaveAsync(string name) => SaveScreenshotAsync(window, name);
+    });
+
+    /// <summary>
+    /// 真实主窗口（尺寸含标题栏）：手动采集中不滚动就能看到示意图、提示、记录按钮、6 行格子和未完成的面；
+    /// 最小窗口下格子可以滚动，其余仍在可视区内。设置截图目录时保存 PNG。
+    /// </summary>
+    [Theory]
+    [InlineData(ProbeShape.Cube)]
+    [InlineData(ProbeShape.Cylinder)]
+    [InlineData(ProbeShape.Rod)]
+    public Task MainWindow_ShowsEverythingNeededWhileCollecting_WithoutScrolling(ProbeShape shape) => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.CreateVm(dual: shape == ProbeShape.Rod);
+        if (shape != ProbeShape.Rod) vm.Guide.Shape = shape;
+        SetAxes(vm);
+        var window = f.CreateMainWindow(vm);
+        var problems = new List<string>();
+        var errors = new StringWriter();
+        using var listener = new TextWriterTraceListener(errors);
+        PresentationTraceSources.DataBindingSource.Listeners.Add(listener);
+        try
         {
-            window.UpdateLayout(); await WpfTestHost.PumpAsync();
-            if (Environment.GetEnvironmentVariable("MAGNETOMETER_TEST_SCREENSHOTS") is not { Length: > 0 } directory) return;
-            var content = (FrameworkElement)window.Content;
-            var bitmap = new RenderTargetBitmap((int)content.ActualWidth, (int)content.ActualHeight, 96, 96, PixelFormats.Pbgra32);
-            bitmap.Render(content);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(bitmap));
-            Directory.CreateDirectory(directory);
-            using var stream = File.Create(Path.Combine(directory, name));
-            encoder.Save(stream);
+            window.Show();
+            AllowLargerThanScreen(window);
+            await f.StartAsync(vm);
+            await CheckAsync("start");                       // 6 个面都没做：未完成的说明最长
+            const int target = 19;
+            for (int point = 0; point < target; point++)
+            {
+                f.Hold(vm, Pose(point));
+                vm.RecordCurrentPointCommand.Execute(null);
+            }
+            f.Hold(vm, Pose(ManualPoses.FaceOf(target), ManualPoses.HeadingOf(target) - 30));
+            Assert.Equal(ManualGuideStage.Turn, vm.Guide.Stage);
+            await CheckAsync("turn");
+            Assert.True(problems.Count == 0, string.Join("\n", problems));
+            Assert.DoesNotContain("System.Windows.Data Error", errors.ToString());
+        }
+        finally
+        {
+            window.DataContext = null;                       // 不走退出保存流程
+            window.Close();
+            PresentationTraceSources.DataBindingSource.Listeners.Remove(listener);
+        }
+
+        async Task CheckAsync(string state)
+        {
+            foreach (var (width, height) in new[] { (1440, 920), (1536, 824), (1100, 680) })
+            {
+                (window.Width, window.Height) = (width, height);
+                window.UpdateLayout(); await WpfTestHost.PumpAsync(); window.UpdateLayout();
+                Assert.Equal((width, height), ((int)Math.Round(window.ActualWidth), (int)Math.Round(window.ActualHeight)));
+                await SaveScreenshotAsync(window, $"main-{width}x{height}-{shape}-{state}.png");
+
+                var page = Assert.Single(Descendants<OrthogonalityCalibrationView>(window));
+                var cells = Descendants<Button>(page).Where(b => b.DataContext is ManualPointSlot && b.IsVisible).ToArray();
+                Assert.Equal(48, cells.Length);
+                var required = new List<(string Name, FrameworkElement Element)>
+                {
+                    ("记录当前点", Assert.Single(Descendants<Button>(page), b => b.IsVisible && Equals(b.Content, "记录当前点"))),
+                    ("当前点", Text(vm.Guide.PoseTitle)), ("转动提示", Text(vm.Guide.GuidanceText)), ("未完成的面", Text(vm.Guide.MissingText)),
+                    ("示意图", Assert.Single(Descendants<ProbePoseView>(page), v => v.IsVisible)),
+                };
+                if (vm.IsDualSensor && state == "turn")
+                {
+                    var values = Text(vm.LiveValuesText);
+                    Assert.All(new[] { "X1", "Y1", "Z1", "X2", "Y2", "Z2" }, name => Assert.Contains(name + " ", vm.LiveValuesText));
+                    Assert.Equal(TextTrimming.None, values.TextTrimming);
+                    Assert.True(values.ActualHeight >= 2 * values.FontSize, "两组实时读数应分两行显示");
+                    required.Add(("实时读数", values));
+                }
+                if (height > 680) required.AddRange(cells.Select(c => ($"格子 {c.Content}", (FrameworkElement)c)));
+
+                var viewport = Descendants<ScrollViewer>(page).First(v => v.IsAncestorOf(required[0].Element));
+                Assert.Equal(0, viewport.VerticalOffset);
+                foreach (var (name, element) in required)
+                {
+                    var box = element.TransformToAncestor(viewport).TransformBounds(new Rect(element.RenderSize));
+                    if (box.Top < 0 || box.Left < 0 || box.Bottom > viewport.ViewportHeight || box.Right > viewport.ViewportWidth)
+                        problems.Add($"{state} {width}×{height} {name}：{box.Left:0},{box.Top:0}–{box.Right:0},{box.Bottom:0}，可视区 {viewport.ViewportWidth:0}×{viewport.ViewportHeight:0}");
+                }
+
+                TextBlock Text(string text) => Assert.Single(Descendants<TextBlock>(page), t => t.IsVisible && t.Text == text);
+            }
         }
     });
+
+    [Fact]
+    public Task LockedSettings_CollapseOnlyDuringManualCollection() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.CreateVm(dual: true);
+        var window = f.CreateMainWindow(vm);
+        try
+        {
+            window.Show();
+            await ExpectAsync(settings: true);
+            await f.StartAsync(vm);
+            await ExpectAsync(settings: false);
+            Assert.All(new[] { "实时数据", "手动 48 点", "X1", "Z2", "nT" }, part => Assert.Contains(part, vm.CollectionSummary));
+            vm.StopCollectingCommand.Execute(null);
+            await ExpectAsync(settings: true);
+            vm.SelectedMode = CalibrationCollectionMode.Continuous;
+            await f.StartAsync(vm);
+            await ExpectAsync(settings: true);
+        }
+        finally { window.DataContext = null; window.Close(); }
+
+        async Task ExpectAsync(bool settings)
+        {
+            window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            var page = Assert.Single(Descendants<OrthogonalityCalibrationView>(window));
+            foreach (var label in new[] { "数据来源", "拟合通道", "采集方式" })
+                Assert.Equal(settings, Descendants<TextBlock>(page).Any(t => t.IsVisible && t.Text == label));
+        }
+    });
+
+    // Windows 默认把窗口限制在屏幕大小以内，CI 的虚拟屏幕只有 1024×768；放宽后窗口才能真正达到要检查的尺寸。
+    private static void AllowLargerThanScreen(Window window)
+    {
+        const int WM_GETMINMAXINFO = 0x0024, MaxTrackSizeOffset = 32;
+        HwndSource.FromHwnd(new WindowInteropHelper(window).Handle)!.AddHook((IntPtr _, int message, IntPtr _, IntPtr info, ref bool _) =>
+        {
+            if (message == WM_GETMINMAXINFO)
+            {
+                Marshal.WriteInt32(info, MaxTrackSizeOffset, 8000);
+                Marshal.WriteInt32(info, MaxTrackSizeOffset + 4, 8000);
+            }
+            return IntPtr.Zero;
+        });
+        // 先改到较小的尺寸，让 WPF 重新读取上限。
+        (window.Width, window.Height) = (1101, 681);
+        (window.Width, window.Height) = (1102, 682);
+    }
+
+    private static async Task SaveScreenshotAsync(Window window, string name)
+    {
+        window.UpdateLayout(); await WpfTestHost.PumpAsync();
+        if (Environment.GetEnvironmentVariable("MAGNETOMETER_TEST_SCREENSHOTS") is not { Length: > 0 } directory) return;
+        var content = (FrameworkElement)window.Content;
+        var bitmap = new RenderTargetBitmap((int)content.ActualWidth, (int)content.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(content);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        Directory.CreateDirectory(directory);
+        using var stream = File.Create(Path.Combine(directory, name));
+        encoder.Save(stream);
+    }
 
     private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
     {

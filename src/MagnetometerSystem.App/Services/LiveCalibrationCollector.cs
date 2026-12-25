@@ -382,8 +382,10 @@ public sealed class LiveCalibrationCollector : IDisposable
         var map = plan.Map;
         var labels = plan.Labels;
         if (map.Length == 0 || reading.ChannelValues.Length <= map.Max()) return;
-        var text = string.Join("   ", map.Select((channel, i) =>
-            $"{(i < labels.Length ? labels[i] : "XYZ"[i % 3].ToString())} {reading.ChannelValues[channel]:0.0}"));
+        // 每组三轴占一行，双三轴的第二组不会被挤出页面。
+        var text = string.Join("\n", map.Select((channel, i) =>
+            $"{(i < labels.Length ? labels[i] : "XYZ"[i % 3].ToString())} {reading.ChannelValues[channel]:0.0}")
+            .Chunk(3).Select(group => string.Join("   ", group)));
         _postToUi(() => { if (IsCurrent(plan)) LiveValuesChanged?.Invoke(text); });
     }
 
