@@ -30,7 +30,7 @@ public sealed class FeedbackDraftStore(string path)
 
     private const string IncludeLogsKey = "IncludeLogs";
 
-    public async Task SaveAsync(FeedbackSubmission value, bool? includeLogs = null)
+    public async Task SaveAsync(FeedbackSubmission value, bool? includeLogs = null, DateTimeOffset? logsReadAt = null)
     {
         await _gate.WaitAsync().ConfigureAwait(false);
         var temporary = path + ".tmp";

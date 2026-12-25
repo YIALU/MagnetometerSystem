@@ -333,6 +333,114 @@ public sealed class FeedbackUiTests
         finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
     });
 
+    private static readonly DateTimeOffset Yesterday = new(2026, 12, 24, 9, 30, 15, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 12, 24, 9, 30, 15)));
+
+    /// <summary>昨天留下的草稿：日志已固定。readAt 为 null 时等同没有记录读取时间的旧草稿。</summary>
+    private static Task SaveOldDraftAsync(string path, string text, DateTimeOffset? readAt) => new FeedbackDraftStore(path).SaveAsync(
+        new FeedbackSubmission(Guid.NewGuid(), "采集", "昨天的问题", "", "", "0.0.0", FeedbackLogPayload.Encode(text)), true, readAt);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task ReopenedWindowWarnsAboutOldLogsOnTheMainFormAndSendsThemUnlessRefreshed(bool refresh) => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-old-" + Guid.NewGuid(), "draft.json");
+        await SaveOldDraftAsync(path, "昨天的日志", Yesterday);
+        var client = new Client(); var vm = new FeedbackViewModel(client, new(path), new LogSource("今天的日志"));
+        var dialog = new FeedbackDialog(vm) { Left = -10000, Top = -10000, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+        try
+        {
+            dialog.Show(); await WpfTestHost.PumpAsync();
+            // 窗口最小时提示也必须在可见范围内，不能要滚动才看到。
+            dialog.Width = dialog.MinWidth; dialog.Height = dialog.MinHeight; await WpfTestHost.PumpAsync();
+            var status = Assert.IsType<TextBlock>(dialog.FindName("LogSnapshotStatus"));
+            var button = Assert.IsType<Button>(dialog.FindName("RefreshLogsButton"));
+            Assert.True(status.IsVisible); Assert.True(button.IsVisible); Assert.True(button.IsEnabled);
+            var root = (FrameworkElement)dialog.Content;
+            Assert.True(status.TransformToAncestor(root).TransformBounds(new Rect(status.RenderSize)).Bottom <= root.ActualHeight);
+            Assert.True(vm.IsLogSnapshotFromEarlierWindow);
+            Assert.Contains("以前", status.Text); Assert.Contains("2026-12-24 09:30:15", status.Text);
+
+            // 改文字不会自动换日志，提示也不消失。
+            vm.Description = "今天的另一个问题"; await vm.SaveDraftAsync();
+            Assert.True(vm.IsLogSnapshotFromEarlierWindow);
+            Assert.Contains("2026-12-24 09:30:15", status.Text);
+
+            if (refresh)
+            {
+                button.Command.Execute(button.CommandParameter); await WpfTestHost.PumpAsync();
+                Assert.False(vm.IsLogSnapshotFromEarlierWindow);
+                Assert.DoesNotContain("以前", status.Text); Assert.DoesNotContain("2026-12-24 09:30:15", status.Text);
+            }
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal(System.Text.Encoding.UTF8.GetBytes(refresh ? "今天的日志" : "昨天的日志"), ReceivedLogBytes(client.Last!));
+            Assert.False(button.IsEnabled);
+        }
+        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task OldDraftWithoutReadTimeSaysItWasSavedEarlier() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-notime-" + Guid.NewGuid(), "draft.json");
+        try
+        {
+            await SaveOldDraftAsync(path, "旧日志", null);
+            var vm = new FeedbackViewModel(new Client(), new(path), new LogSource("新日志")); await vm.InitializeAsync();
+            Assert.True(vm.IsLogSnapshotFromEarlierWindow);
+            Assert.Contains("以前保存的日志", vm.LogSnapshotText);
+            Assert.Contains("没有记录读取时间", vm.LogSnapshotText);
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task ReadTimeSurvivesRestartAndStatusFollowsSnapshot() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-time-" + Guid.NewGuid(), "draft.json");
+        try
+        {
+            var client = new Client { Fail = true };
+            var first = new FeedbackViewModel(client, new(path), new GrowingLogSource()); await first.InitializeAsync();
+            Assert.Contains("提交时读取", first.LogSnapshotText);
+            first.Scenario = "采集"; first.Description = "问题";
+            await first.SubmitCommand.ExecuteAsync(null); // 没有预览过，提交失败
+            var time = System.Text.RegularExpressions.Regex.Match(first.LogSnapshotText, @"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d").Value;
+            Assert.NotEqual("", time); Assert.False(first.IsLogSnapshotFromEarlierWindow);
+
+            var reopened = new FeedbackViewModel(client, new(path), new GrowingLogSource()); await reopened.InitializeAsync();
+            Assert.True(reopened.IsLogSnapshotFromEarlierWindow);
+            Assert.Contains(time, reopened.LogSnapshotText);
+            // 再经一次自动保存和重开，读取时间仍是原来的。
+            reopened.Description = "改过的文字"; await reopened.SaveDraftAsync();
+            var again = new FeedbackViewModel(client, new(path), new GrowingLogSource()); await again.InitializeAsync();
+            Assert.Contains(time, again.LogSnapshotText);
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    [Fact]
+    public Task RefreshOnTheMainFormAlsoUpdatesAnOpenPreview() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-both-" + Guid.NewGuid(), "draft.json");
+        var client = new Client(); var vm = new FeedbackViewModel(client, new(path), new GrowingLogSource());
+        var dialog = new FeedbackDialog(vm) { Left = -10000, Top = -10000, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+        try
+        {
+            dialog.Show(); await WpfTestHost.PumpAsync(); vm.Scenario = "采集"; vm.Description = "问题";
+            ((System.Windows.Documents.Hyperlink)dialog.FindName("PreviewLogsLink")).RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+            await WpfTestHost.PumpAsync();
+            var text = Assert.Single(LogicalDescendants(Assert.Single(dialog.OwnedWindows.Cast<Window>())).OfType<TextBox>());
+            Assert.Equal("快照 snapshot-1\r\n", text.Text);
+            var button = Assert.IsType<Button>(dialog.FindName("RefreshLogsButton"));
+            button.Command.Execute(button.CommandParameter); await WpfTestHost.PumpAsync();
+            Assert.Equal("快照 snapshot-2\r\n", text.Text);
+            await vm.SubmitCommand.ExecuteAsync(null);
+            Assert.Equal(System.Text.Encoding.UTF8.GetBytes(text.Text), ReceivedLogBytes(client.Last!));
+        }
+        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
     private sealed class PendingLogSource : IFeedbackLogSource
     {
         public TaskCompletionSource<string?> Pending { get; } = new();

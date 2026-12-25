@@ -767,28 +767,28 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
         try
         {
-            var json = await File.ReadAllTextAsync(dlg.FileName);
-            var catalog = System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>(json);
-            if (catalog == null)
-            {
-                MessageBox.Show("文件格式错误", "错误");
-                return;
-            }
-
-            // 导入只替换用户组；协议自带的内置组不受影响
-            _userGroups.Clear();
-            foreach (var g in catalog.Groups)
-            {
-                g.IsBuiltIn = false;
-                _userGroups.Add(g);
-            }
-            RebuildGroups();
-            await SaveCatalogAsync();
+            await ImportCatalogFileAsync(dlg.FileName);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"导入失败: {ex.Message}", "错误");
+            MessageBox.Show($"导入失败，原有命令未改变: {ex.Message}", "错误");
         }
+    }
+
+    internal async Task ImportCatalogFileAsync(string fileName)
+    {
+        var catalog = System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>(await File.ReadAllTextAsync(fileName))
+            ?? throw new InvalidDataException("文件格式错误");
+
+        // 导入只替换用户组；协议自带的内置组不受影响
+        _userGroups.Clear();
+        foreach (var g in catalog.Groups)
+        {
+            g.IsBuiltIn = false;
+            _userGroups.Add(g);
+        }
+        RebuildGroups();
+        await SaveCatalogAsync();
     }
 
     [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]

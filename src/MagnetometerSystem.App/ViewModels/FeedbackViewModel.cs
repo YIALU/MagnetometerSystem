@@ -29,6 +29,8 @@ public partial class FeedbackViewModel(IFeedbackClient client, FeedbackDraftStor
     public bool CanEdit => IsInitialized && !IsSubmitting && !HasSubmitted;
     partial void OnIsInitializedChanged(bool value) { OnPropertyChanged(nameof(CanEdit)); SubmitCommand.NotifyCanExecuteChanged(); }
     private bool CanSubmit() => CanEdit;
+    public string LogSnapshotText => "";
+    public bool IsLogSnapshotFromEarlierWindow => false;
     partial void OnIsSubmittingChanged(bool value) { OnPropertyChanged(nameof(CanEdit)); SubmitCommand.NotifyCanExecuteChanged(); }
     partial void OnHasSubmittedChanged(bool value) { OnPropertyChanged(nameof(CanEdit)); SubmitCommand.NotifyCanExecuteChanged(); }
 

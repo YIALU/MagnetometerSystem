@@ -98,6 +98,7 @@ public sealed class CommandPageTests
     [InlineData("{broken")]
     [InlineData("{\"Groups\":null}")]
     [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":null}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
     public Task UnreadableCatalogTextIsKeptAsIs(string raw) => WpfTestHost.RunAsync(async () =>
     {
         using var files = new TempDatabase();
@@ -106,6 +107,45 @@ public sealed class CommandPageTests
         await app.Commands.AddUserGroupAsync("New");
         Assert.Equal(raw, await files.ReadRawCatalogAsync());
         Assert.False(app.Commands.IsCatalogLoaded);
+    });
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{broken")]
+    [InlineData("{\"Groups\":null}")]
+    [InlineData("{\"Groups\":[null]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":null}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[null]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":null}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    public Task IncompleteImportLeavesMemoryAndDatabaseUntouched(string json) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var saved = await files.ReadRawCatalogAsync();
+        var import = files.WriteFile("import.json", json);
+
+        Assert.NotNull(await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(import)));
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+        Assert.Equal(saved, await files.ReadRawCatalogAsync());
+
+        // 失败后继续新增，保存的仍是原目录加新组。
+        await app.Commands.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task CompleteImportReplacesUserGroupsAndSurvivesRestart() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json",
+            "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}"));
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Imported"], restarted.Commands.Groups.Select(g => g.Name));
     });
 
     private static CommandCatalog CustomCatalog() => new()
@@ -260,6 +300,13 @@ public sealed class CommandPageTests
                 await conn.ExecuteAsync("UPDATE settings SET value = @raw WHERE key = @key", new { raw, key = CatalogKey });
             }
             SqliteConnection.ClearAllPools();
+        }
+
+        public string WriteFile(string name, string content)
+        {
+            var path = Path.Combine(_root, name);
+            File.WriteAllText(path, content);
+            return path;
         }
 
         public async Task<string?> ReadRawCatalogAsync()
