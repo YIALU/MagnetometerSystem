@@ -71,7 +71,7 @@
                                             <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                         </DockPanel>
                                         <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,3,0,0">
-                                            <Run Text="{Binding StartedAt, Mode=OneWay, StringFormat=yyyy-MM-dd HH:mm:ss}" FontFamily="{DynamicResource MonoFont}"/><Run Text="　"/><Run Text="{Binding TotalReadings, Mode=OneWay, StringFormat={}{0:N0} 条}"/><Run Text="　"/><Run Text="{Binding ChannelCount, Mode=OneWay, StringFormat={}{0} 通道}"/>
+                                            <Run Text="{Binding StartedAt, Mode=OneWay, StringFormat=yyyy-MM-dd HH:mm:ss}" FontFamily="{DynamicResource MonoFont}"/><Run Text="　"/><Run Text="{Binding ReadingsText, Mode=OneWay}"/><Run Text="　"/><Run Text="{Binding ChannelCount, Mode=OneWay, StringFormat={}{0} 通道}"/>
                                         </TextBlock>
                                         <TextBlock Text="{Binding Notes}" Foreground="{DynamicResource Ink2Brush}" FontSize="12" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"
                                                    Visibility="{Binding Notes, Converter={StaticResource NullToCollapsed}}"/>
@@ -122,7 +122,7 @@
                                     <TextBlock Grid.Row="1" Text="时长" Style="{StaticResource InfoLabel}"/>
                                     <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource InfoValue}" FontFamily="{DynamicResource MonoFont}" Text="{Binding SelectedDurationText}"/>
                                     <TextBlock Grid.Row="1" Grid.Column="2" Text="读数" Style="{StaticResource InfoLabel}"/>
-                                    <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource InfoValue}" FontFamily="{DynamicResource MonoFont}" Text="{Binding Selected.TotalReadings, StringFormat={}{0:N0} 条}"/>
+                                    <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource InfoValue}" FontFamily="{DynamicResource MonoFont}" Text="{Binding Selected.ReadingsText}" ToolTip="没有正常结束的会话未统计条数，其中可能有数据；删除前会显示数据库中的实际条数"/>
                                     <TextBlock Grid.Row="2" Text="标称采样率" Style="{StaticResource InfoLabel}"/>
                                     <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource InfoValue}" ToolTip="采集时记录的标称值，不代表设备实际输出频率">
                                         <Run Text="{Binding Selected.SampleRate, Mode=OneWay, StringFormat={}{0:0.###} Hz}" FontFamily="{DynamicResource MonoFont}"/><Run Text="（记录值）" Foreground="{DynamicResource MutedBrush}"/>

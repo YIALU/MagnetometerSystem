@@ -112,8 +112,15 @@ public class SessionInfo
     public string? Notes { get; set; }
     public long TotalReadings { get; set; }
 
-    /// <summary>列表中显示的条数。</summary>
-    public string ReadingsText => IsDeletionPending ? "删除未完成" : $"{TotalReadings:N0} 条";
+    /// <summary>
+    /// 列表中显示的条数。<see cref="TotalReadings"/> 只在结束时更新，没有结束信息时不能显示成“0 条”。
+    /// </summary>
+    public string ReadingsText => IsDeletionPending ? "删除未完成"
+        : EndedAt != null ? $"{TotalReadings:N0} 条"
+        : IsCollecting ? "采集中" : "未正常结束";
+
+    /// <summary>读取列表时有程序实例正在采集这个会话（旧版本程序不登记，识别不到）。</summary>
+    public bool IsCollecting { get; set; }
 
     /// <summary>上次删除中途停止：剩余数据不完整，只能继续删除。</summary>
     public bool IsDeletionPending { get; set; }

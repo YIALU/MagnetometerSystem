@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Storage;
 
@@ -92,8 +93,7 @@ public class CsvExporter(IDataStorageService storageService) : IDataExporter
         int[] indices, ExportOptions options)
     {
         var rawValues = reading.OriginalChannelValues ?? reading.ChannelValues;
-        if (options.Source != ExportDataSource.Corrected &&
-            (reading.IsCalibrated || reading.IsOrthogonalityCorrected) && reading.OriginalChannelValues == null)
+        if (options.Source != ExportDataSource.Corrected && OrthogonalityCorrector.IsMissingOriginal(reading))
             throw new InvalidOperationException("历史记录只有处理后数据，不能将其标记为原始数据导出。");
         var fields = new List<string> { reading.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) };
         string Value(double[] values, int index)

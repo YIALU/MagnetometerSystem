@@ -270,7 +270,10 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         foreach (var row in rows)
         {
-            sessions.Add(MapRowToSession(row));
+            SessionInfo session = MapRowToSession(row);
+            // 不在这里统计条数：大库中每个未结束的会话都要扫描整段索引，开始采集前的列表刷新也会变慢。
+            session.IsCollecting = session.EndedAt == null && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
+            sessions.Add(session);
         }
 
         return sessions;

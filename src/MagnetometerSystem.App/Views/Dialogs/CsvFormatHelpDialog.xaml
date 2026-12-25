@@ -53,7 +53,7 @@
                     <TextBlock TextWrapping="Wrap">
                         <Run FontWeight="SemiBold">通用规则：</Run><LineBreak/>
                         • 分隔符：逗号 / 制表符 / 分号 任一<LineBreak/>
-                        • 小数点：必须用英文 <Run FontFamily="Consolas">.</Run>（不支持中文逗号）<LineBreak/>
+                        • 小数点：用英文 <Run FontFamily="Consolas">.</Run>。没有表头、用分号分隔的文件也可以用英文逗号（如 <Run FontFamily="Consolas">1,5;2,5;3,5</Run>），无法确定逗号的用途时不导入<LineBreak/>
                         • 空行自动跳过<LineBreak/>
                         • 空字段保留列位置；缺少任一必需轴或解析失败的行会跳过，并提示行号和列号<LineBreak/>
                         • 校正采集的原始记录（*_raw.csv）不能导入：跳过、重录、撤销和清空只写在 # 注释里。请从“已保存会话”加载，或从数据页导出会话后导入
