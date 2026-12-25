@@ -76,7 +76,7 @@ public static class CalibrationCsvImporter
             }
         }
 
-        var timestampedCounts = columnMap == null ? FindTimestampedColumnCounts(lines, separators) : [];
+        var layouts = columnMap == null ? FindFirstColumnLayouts(lines, separators) : [];
         for (int i = startIdx; i < lines.Count; i++)
         {
             var line = lines[i];
@@ -86,13 +86,19 @@ public static class CalibrationCsvImporter
             var map = columnMap;
             if (map == null)
             {
-                int offset = parts.Length > requiredCols && timestampedCounts.Contains(parts.Length) ? 1 : 0;
                 if (parts.Length < requiredCols)
                 {
                     Skip(i, $"只有 {parts.Length} 列，至少需要 {requiredCols} 列");
                     continue;
                 }
-                map = Enumerable.Range(offset, requiredCols).ToArray();
+                // 列数刚好够时没有多余的首列；全部行的首列都为空时没有记录，按没有时间戳处理。
+                var layout = parts.Length > requiredCols ? layouts.GetValueOrDefault(parts.Length) : FirstColumn.X;
+                if (layout == FirstColumn.Ambiguous)
+                {
+                    Skip(i, "首列在有的行是数值、有的行不是，不能确定它是时间戳还是 X，请加上表头");
+                    continue;
+                }
+                map = Enumerable.Range(layout == FirstColumn.Timestamp ? 1 : 0, requiredCols).ToArray();
             }
 
             if (!TryExtract(parts, map, 0, dual, out var triple, out var problem))
@@ -140,25 +146,31 @@ public static class CalibrationCsvImporter
         return false;
     }
 
+    private enum FirstColumn { X, Timestamp, Ambiguous }
+
     /// <summary>
-    /// 没有表头时，按列数判断首列是不是时间戳：同样列数的行里，首列非数值的占多数才是。
-    /// 个别行的首列为空或写坏时，它是缺了 X，不能当成时间戳跳过、再用后面的列补位。
+    /// 没有表头时，按列数判断首列是 X 还是时间戳。首列全部不是数值，或日期多于数值，才是时间戳；数值占多数时是 X。
+    /// 其余情况没有依据，不能靠写坏的行把正常行移一列。首列为空的行不参与判断：它是缺了首列，不能再用后面的列补位。
     /// </summary>
-    private static HashSet<int> FindTimestampedColumnCounts(IReadOnlyList<string> lines, string separators)
+    private static Dictionary<int, FirstColumn> FindFirstColumnLayouts(IReadOnlyList<string> lines, string separators)
     {
-        var votes = new Dictionary<int, (int Text, int Number, bool Date)>();
+        var votes = new Dictionary<int, (int Text, int Number, int Date)>();
         foreach (var line in lines)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             var parts = Split(line, separators, out _);
             if (parts[0].Length == 0) continue;
             var (text, number, date) = votes.GetValueOrDefault(parts.Length);
-            votes[parts.Length] = TryParseDouble(parts[0], out _)
-                ? (text, number + 1, date)
-                : (text + 1, number, date || DateTime.TryParse(parts[0], CultureInfo.InvariantCulture, out _));
+            if (TryParseDouble(parts[0], out _)) number++;
+            else
+            {
+                text++;
+                if (DateTime.TryParse(parts[0], CultureInfo.InvariantCulture, out _)) date++;
+            }
+            votes[parts.Length] = (text, number, date);
         }
-        return votes.Where(v => v.Value.Text > v.Value.Number || (v.Value.Text == v.Value.Number && v.Value.Date))
-            .Select(v => v.Key).ToHashSet();
+        return votes.ToDictionary(v => v.Key, v => v.Value.Number == 0 || v.Value.Date > v.Value.Number ? FirstColumn.Timestamp
+            : v.Value.Number > v.Value.Text ? FirstColumn.X : FirstColumn.Ambiguous);
     }
 
     /// <summary>

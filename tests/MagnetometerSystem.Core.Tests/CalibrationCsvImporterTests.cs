@@ -151,6 +151,20 @@ public class CalibrationCsvImporterTests
     }
 
     [Fact]
+    public void WithoutHeaderAmbiguousFirstColumnIsRejectedInsteadOfShifted()
+    {
+        // 写坏的 X 占多数：不能据此认定首列是时间戳，把正常行移成 [2, 3, 25]。
+        var ambiguous = CalibrationCsvImporter.Parse(["1,2,3,25", "--,2,3,25", "--,2,3,25"], dual: false);
+        Assert.Empty(ambiguous.First);
+        Assert.Equal(3, ambiguous.SkippedLines);
+
+        // 首列多数是日期时才有依据：个别写成数值的时间戳不影响三轴的位置。
+        var dated = CalibrationCsvImporter.Parse(
+            ["2026-01-01 08:00:00,1,2,3", "2026-01-01 08:00:01,4,5,6", "45000.5,7,8,9"], dual: false);
+        AssertSamples(dated.First, [1, 2, 3], [4, 5, 6], [7, 8, 9]);
+    }
+
+    [Fact]
     public void RowsAreSplitOnlyByTheHeaderSeparator()
     {
         // 小数逗号不能被拆成两列，把 5 当成 Y。
