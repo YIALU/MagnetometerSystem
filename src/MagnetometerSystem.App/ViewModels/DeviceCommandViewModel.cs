@@ -91,6 +91,8 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private long _pendingSentTicks;
     private string? _pendingCommandName;
     private const int MaxTrafficEntries = 500;
+    // 暂停滚动时一次刷新最多逐条增删的条数（含开头移除）；更多时整体替换。100 Hz 每次刷新约 10 条新增、10 条移除。
+    private const int MaxIncrementalTrafficChanges = 64;
     private const int MaxRxContentChars = 240;
     private const string CatalogKey = "device.commandCatalog";
 
@@ -978,13 +980,26 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     /// <summary>
     /// 把最近的记录整体替换到 <see cref="TrafficEntries"/>：每次只有一个 Reset 通知，列表只重排一次。
     /// 逐条增删时 100 Hz 设备每次刷新有十来次通知，每次都让列表重新布局（有自动化客户端时还逐次发结构变化事件）。
+    /// 暂停滚动时例外：小批量逐条增删，仍在列表里的行保持原来的行控件，用户悬停查看的提示不会被打断。
     /// </summary>
     private void ShowTrafficLog()
     {
         if (!_trafficDisplayStale) return;
         // 裁掉的先是界面上已有的最旧条目，其次才是还没显示过的新条目。
         var removedFromDisplay = Math.Min(_trimmedSinceShown, TrafficEntries.Count);
-        TrafficEntries.ReplaceAll(_trafficLog.ToArray());
+        var kept = TrafficEntries.Count - removedFromDisplay;
+        var added = _trafficLog.Count - kept;
+        if (PauseAutoScroll && kept > 0 && removedFromDisplay + added <= MaxIncrementalTrafficChanges)
+        {
+            // 暂停滚动是为了细看某一行：逐条增删让仍在列表里的行保持原来的行控件，悬停提示（完整内容）才出得来。
+            // 整体替换会重建所有可见行。跟随最新时的主要开销是逐条滚动而不是逐条通知，这里不滚动。
+            for (int i = 0; i < removedFromDisplay; i++) TrafficEntries.RemoveAt(0);
+            for (int i = kept; i < _trafficLog.Count; i++) TrafficEntries.Add(_trafficLog[i]);
+        }
+        else
+        {
+            TrafficEntries.ReplaceAll(_trafficLog.ToArray());
+        }
         _trimmedSinceShown = 0;
         _trafficDisplayStale = false;
         TrafficLogFlushed?.Invoke(removedFromDisplay);

@@ -206,6 +206,49 @@ public class HighRateUiTests(ITestOutputHelper output)
         Assert.Empty(ws.UiErrors);
     });
 
+    /// <summary>
+    /// 暂停滚动是为了细看某一行：内容列被截断，完整内容在悬停提示里，提示要悬停一段时间才出现。
+    /// 刷新时仍在列表里的可见行必须保持同一个行控件，否则来数时每 100 ms 换一次控件，提示出不来。
+    /// </summary>
+    [Theory]
+    [InlineData(300)] // 列表未满：只在末尾追加
+    [InlineData(500)] // 列表已满：开头移除、末尾追加
+    public Task PausedTrafficLogKeepsTheSameRowControls(int initial) => WpfTestHost.RunAsync(async () =>
+    {
+        await using var ws = await Workspace.OpenAsync();
+        ws.Receive(initial); ws.FlushLog(); await ws.SettleAsync();
+        ws.Log.PauseAutoScroll = true;
+        var viewer = ScrollViewerOf(ws.TrafficList);
+        viewer.ScrollToVerticalOffset(viewer.ExtentHeight / 2);
+        await ws.SettleAsync();
+        var before = VisibleItems(ws.TrafficList);
+        Assert.NotEmpty(before);
+        var containers = before.Select(i => ws.TrafficList.ItemContainerGenerator.ContainerFromItem(i)).ToList();
+        int scrolls = ws.View.TrafficScrollCount;
+
+        for (int k = 0; k < 4; k++)
+        {
+            ws.Receive(10); ws.FlushLog(); await ws.SettleAsync();
+        }
+
+        var after = VisibleItems(ws.TrafficList);
+        var reused = before.Select((item, i) => ReferenceEquals(ws.TrafficList.ItemContainerGenerator.ContainerFromItem(item), containers[i])).Count(same => same);
+        output.WriteLine($"初始 {initial} 条，暂停后 4 次刷新：可见 {before.Count} 行中 {reused} 行保持同一控件");
+        Assert.Equal(before, after); // 位置不动
+        Assert.Equal(before.Count, reused);
+        Assert.Equal(scrolls, ws.View.TrafficScrollCount);
+        int total = initial + 40, count = Math.Min(total, 500);
+        Assert.Equal(Enumerable.Range(total - count, count).Select(i => $"#{i}"), ws.Log.TrafficEntries.Select(e => e.Content));
+        Assert.Equal(ws.Log.TrafficEntries, ws.TrafficList.Items.Cast<TrafficEntry>());
+
+        // 取消暂停：下一次刷新跟到最新。
+        ws.Log.PauseAutoScroll = false;
+        ws.Receive(3); ws.FlushLog(); await ws.SettleAsync();
+        Assert.True(LastItemIsVisible(ws.TrafficList));
+        Assert.Equal($"#{total + 2}", ws.Log.TrafficEntries[^1].Content);
+        Assert.Empty(ws.UiErrors);
+    });
+
     public enum Hiding { 其他页签, 收起停靠区, 最小化 }
 
     [Theory]
