@@ -94,6 +94,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         SavedSecondProfile = null;
         OnPropertyChanged(nameof(CollectedUnit));
         OnPropertyChanged(nameof(ReferenceUnit)); OnPropertyChanged(nameof(ReferenceUnitText));
+        Guide.RefreshPoints();
         return generation;
     }
 
@@ -189,7 +190,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         ICalibrationRepository calibrationRepository,
         DataBus dataBus,
         IDataStorageService storageService,
-        IDialogService? dialogs = null)
+        IDialogService? dialogs = null,
+        Infrastructure.Services.IUserPreferencesService? preferences = null)
     {
         _orthogonalityService = orthogonalityService;
         _calibrationRepository = calibrationRepository;
@@ -204,6 +206,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         _collector.SamplesAdded += OnCollectedSamplesAdded;
         _collector.LayoutChanged += OnCollectionLayoutChanged;
         _collector.LiveValuesChanged += text => LiveValuesText = text;
+        Guide = new ManualCalibrationGuideViewModel(_collector, _samples, preferences, ManualTargetStatus);
+        Guide.PointChanged += OnManualPointChanged;
 
         ProfileName = $"正交度校正_{DateTime.Now:yyyyMMdd_HHmmss}";
         UpdateStepNavigation();
@@ -243,6 +247,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     {
         if (_isLoaded) return;
         _isLoaded = true;
+        await Guide.LoadSettingsAsync();
         await Library.LoadSavedProfilesAsync();
     }
 
@@ -364,6 +369,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(IsDualSensor));
         OnPropertyChanged(nameof(SensorSummary));
+        Guide.IsDual = IsDualSensor;
         if (value != SensorType.DualTriaxialFluxgate) SelectedResultGroup = 0;
         if (!IsCollecting) Fitting.ApplySuggestion();
         UpdateStepNavigation();
@@ -420,10 +426,24 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         RefreshFittingChannels();
     }
 
-    /// <summary>手动 48 点的格子：已记录为 "on"，下一个为 "next"，其余为空。</summary>
-    public IReadOnlyList<string> ManualPointSlots => Enumerable.Range(0, ManualPointTarget)
-        .Select(i => i < CollectedSampleCount ? "on" : i == CollectedSampleCount && IsCollecting ? "next" : "")
-        .ToArray();
+    /// <summary>手动 48 点的格子、示意图与实时提示。</summary>
+    public ManualCalibrationGuideViewModel Guide { get; }
+
+    // 手动采集时定时更新提示：读数在接收线程到达，提示不必逐条计算；读数中断也要靠它发现。
+    private System.Windows.Threading.DispatcherTimer? _guideTimer;
+
+    private void StartGuide()
+    {
+        Guide.RefreshPoints();
+        _guideTimer ??= new System.Windows.Threading.DispatcherTimer(TimeSpan.FromMilliseconds(200),
+            System.Windows.Threading.DispatcherPriority.Background, (_, _) => Guide.Refresh(), System.Windows.Threading.Dispatcher.CurrentDispatcher);
+        _guideTimer.Start();
+    }
+
+    /// <summary>已记录的手动点及其第一组样本（诊断与测试用）。</summary>
+    internal IReadOnlyList<RecordedManualPoint> ManualPointRecords() => _samples.ManualPointRecords(out _);
+
+    private void OnManualPointChanged(string message) => CollectionStatus = message;
 
     /// <summary>最近一条读数的前三个（双三轴为六个）通道值，约每 0.2 秒更新一次。</summary>
     [ObservableProperty]
@@ -457,7 +477,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         SphericityCoverage = 0;
         LiveValuesText = "—";
         CollectionStatus = SelectedMode == CalibrationCollectionMode.Manual48
-            ? "手动模式：把传感器转到一个稳定方位，点「记录当前点」（这里或顶部链路条都可以）。建议采满 48 个方位并在球面上均匀分布，计算至少需要 "
+            ? "手动模式：按示意图摆好并停稳，点「记录当前点」（这里或顶部链路条都可以）。建议采满 48 个方位，计算至少需要 "
               + $"{OrthogonalityCalculator.ManualMinSampleCount} 个有效样本。"
             : "采集中（连续模式）：缓慢旋转传感器，尽量覆盖所有方位。";
         IsCollecting = true;
@@ -473,6 +493,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
         // 订阅读数；手动模式同时发布链路条的“采集中”状态。
         _collector.Start(plan);
+        if (plan.Manual) StartGuide();
         UpdateStepNavigation();
     }
 
@@ -513,12 +534,14 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         // 退订、结束链路条的手动状态，并把还没显示的样本并入界面。
         // 退订不会取消已在进行的读数回调：采集器在同一把锁内结束采集，这些回调不会再加入样本，也不会把状态改回“采集中”。
         _collector.Stop();
+        _guideTimer?.Stop();
+        Guide.RefreshPoints();
         IsCollecting = false;
         // 采集中途重连了别的协议时选项没有刷新；停止后若实时布局已变，按新布局重建，免得下拉框仍显示旧通道名。
         if (DataSource == CalibrationDataSource.Live && CurrentFittingSourceKey() != Fitting.OptionsSourceKey)
             RefreshFittingChannels();
         CollectionStatus = $"采集完成，共 {CollectedSampleCount} 个样本"
-            + (_samples.ManualPoints && DescribeShortage() is { } shortage ? $"。{shortage}" : "");
+            + (_samples.ManualPoints ? DescribeManualGaps() : "");
 
         _rawRecorder.Close();
         UpdateRawFileStatus();
@@ -526,6 +549,14 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         UpdateCoverageEstimate();
         RunDataValidation();
         UpdateStepNavigation();
+    }
+
+    /// <summary>手动采集结束时：整面没转的面，以及按拟合门槛还差多少有效样本。</summary>
+    private string DescribeManualGaps()
+    {
+        var recorded = ManualPointRecords().Select(p => p.Point).ToArray();
+        var untouched = recorded.Length > 0 ? ManualPoses.DescribeUntouchedFaces(recorded) : null;
+        return string.Concat(new[] { untouched, DescribeShortage() }.Where(t => t != null).Select(t => "。" + t));
     }
 
     /// <summary>当前这一批按拟合门槛还差多少有效样本；双三轴逐组检查并注明是哪一组。够用时返回 null。</summary>
@@ -540,7 +571,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     }
 
     /// <summary>
-    /// 手动模式下，把最近 10 条读数对每通道求均值，作为 1 个点加入样本。
+    /// 手动模式下，把上一次记录或换点之后的最近 10 条读数对每通道求均值，记到当前点；重录时替换该点的样本。
+    /// 指导提示不影响能否记录。
     /// </summary>
     [RelayCommand]
     private void RecordCurrentPoint()
@@ -553,13 +585,17 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             return;
         }
 
-        CollectedData.Add(point.Sample);
+        if (point.Replaced) CollectedData[point.Index] = point.Sample;
+        else CollectedData.Add(point.Sample);
         CollectedSampleCount = point.Count;
-        CollectionStatus = $"已记录第 {point.Count} 点（最近 {point.Averaged} 条读数的均值）"
+        CollectionStatus = (point.Replaced
+                ? $"已重录第 {point.Point + 1} 点，替换了原来的样本"
+                : $"已记录第 {point.Point + 1} 点（最近 {point.Averaged} 条新读数的均值）")
             + (point.Count >= ManualPointTarget ? $"。{ManualTargetStatus()}" : "");
         UpdateRawFileStatus();
-        UpdateManualState(point.Buffered);
-        if (point.Count % 6 == 0)
+        Guide.RefreshPoints();
+        // 重录只换一个点，覆盖度几乎不变，不在这里重算；结束采集时会更新。
+        if (!point.Replaced && point.Count % 6 == 0)
         {
             UpdateCoverageEstimate();
             RunDataValidation();
@@ -568,16 +604,17 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     private bool CanEditManualPoints() => IsManualMode && IsCollecting && CollectedSampleCount > 0;
 
-    /// <summary>撤销最后一个手动点。原始 CSV 只追加一行注释，不改写已记录的行。</summary>
+    /// <summary>撤销最近一次记录并回到该点；撤销的是重录时恢复原来的样本。原始 CSV 只追加一行注释，不改写已记录的行。</summary>
     [RelayCommand(CanExecute = nameof(CanEditManualPoints))]
     private void UndoLastPoint()
     {
-        if (_collector.UndoLastPoint() is not { } count) return;
-        if (CollectedData.Count > 0) CollectedData.RemoveAt(CollectedData.Count - 1);
-        CollectedSampleCount = count;
-        CollectionStatus = $"已撤销第 {count + 1} 点";
+        if (_collector.UndoLastPoint() is not { } change) return;
+        if (change.Replaced) CollectedData[change.Index] = SnapshotSamples()[change.Index];
+        else CollectedData.RemoveAt(change.Index);
+        CollectedSampleCount = change.Count;
+        CollectionStatus = change.Replaced ? $"已撤销第 {change.Point + 1} 点的重录，恢复了原来的样本" : $"已撤销第 {change.Point + 1} 点";
         UpdateRawFileStatus();
-        UpdateManualState(null);
+        Guide.RefreshPoints();
         UpdateCoverageEstimate();
         RunDataValidation();
     }
@@ -595,16 +632,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         ValidationStatusText = string.Empty;
         CollectionStatus = $"已清空 {removed} 点，可以重新记录";
         UpdateRawFileStatus();
-        UpdateManualState(null);
-    }
-
-    /// <summary>记录、撤销或清空后更新链路条的手动采集状态；采集器只在手动采集进行中发布。</summary>
-    private void UpdateManualState(int? buffered)
-    {
-        int bufferCount = buffered ?? _collector.BufferedCount;
-        _collector.PublishManualState(CollectedSampleCount,
-            CollectedSampleCount >= ManualPointTarget ? ManualTargetStatus() : $"已记录 {CollectedSampleCount} 点",
-            bufferCount >= LiveCalibrationCollector.RecentBufferSize);
+        Guide.RefreshPoints();
     }
 
     /// <summary>采满目标点数后的提示：有效样本达到拟合门槛才说可以结束，否则说明差多少。</summary>
@@ -613,7 +641,6 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     partial void OnCollectedSampleCountChanged(int value)
     {
-        OnPropertyChanged(nameof(ManualPointSlots));
         UndoLastPointCommand.NotifyCanExecuteChanged();
         ClearManualPointsCommand.NotifyCanExecuteChanged();
         UpdateStepNavigation();
@@ -775,7 +802,6 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     partial void OnIsCollectingChanged(bool value)
     {
-        OnPropertyChanged(nameof(ManualPointSlots));
         UndoLastPointCommand.NotifyCanExecuteChanged();
         ClearManualPointsCommand.NotifyCanExecuteChanged();
         if (!value) LiveValuesText = "—";
@@ -1054,6 +1080,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         // 作废这一批并停止采集：在途的读数回调与计算都不再生效，链路条不再显示手动采集。
         _samples.Invalidate();
         _collector.Dispose();
+        _guideTimer?.Stop();
         IsCollecting = false;
         _dataBus.ManualOrthoRecordRequested -= OnManualOrthoRecordRequested;
         _dataBus.ConnectionChanged -= OnConnectionChanged;

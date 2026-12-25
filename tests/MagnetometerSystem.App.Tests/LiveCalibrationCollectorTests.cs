@@ -133,10 +133,14 @@ public class LiveCalibrationCollectorTests : IDisposable
 
         // 停止之后，在途的回调、记录 / 撤销 / 清空和状态发布都不能把链路条改回“采集中”。
         _collector.OnReadingReceived(new MagnetometerReading { Timestamp = DateTime.Now, ChannelValues = [1, 2, 3] });
-        _collector.PublishManualState(1, "已记录 1 点", true);
+        _collector.PublishManualStatus("可以记录");
         Assert.Null(_collector.RecordPoint());
         Assert.Null(_collector.UndoLastPoint());
         Assert.Null(_collector.ClearPoints());
+        Assert.False(_collector.SelectPoint(3));
+        Assert.False(_collector.SkipPoint());
+        Assert.Null(_collector.CurrentPoint);
+        Assert.Null(_collector.GuideInput(null));
         Assert.False(state.IsActive);
     }
 
@@ -154,17 +158,23 @@ public class LiveCalibrationCollectorTests : IDisposable
         // 共 12 条读数，只取最近 10 条（i = 2..11）的均值；第二组与第一组逐点对应。
         for (int i = 0; i < 12; i++) Publish(i, i, i, 10 + i, 10 + i, 10 + i);
         Assert.True(_bus.ManualOrthoState.HasEnoughBuffer);
-        Assert.Equal("缓冲就绪，可以记录", _bus.ManualOrthoState.StatusMessage);
+        // 只满足 10 条还不能说“可以记录”：是否到位、停稳由指导提示判断。
+        Assert.DoesNotContain("可以记录", _bus.ManualOrthoState.StatusMessage);
         var point = _collector.RecordPoint()!;
         Assert.Null(point.Error);
         Assert.Equal([6.5, 6.5, 6.5], point.Sample);
         Assert.Equal((1, 10, 10), (point.Count, point.Buffered, point.Averaged));
+        Assert.Equal((0, 0, false), (point.Point, point.Index, point.Replaced));
         Assert.Equal([[16.5, 16.5, 16.5]], _samples.Snapshot().Second);
+        Assert.False(_bus.ManualOrthoState.HasEnoughBuffer);   // 上一姿态的读数不再计入下一点
 
+        void Fill(double v) { for (int i = 0; i < 10; i++) Publish(v, v, v, 10 + v, 10 + v, 10 + v); }
+        Fill(20);
         Assert.Equal(2, _collector.RecordPoint()!.Count);
-        Assert.Equal(1, _collector.UndoLastPoint());
+        Assert.Equal(new ManualPointChange(1, 1, 1, false), _collector.UndoLastPoint());
         Assert.Equal(1, _collector.ClearPoints());
         Assert.Null(_collector.UndoLastPoint());   // 没有点可撤销
+        Fill(30);
         Assert.Equal(1, _collector.RecordPoint()!.Count);
         Assert.Empty(_added);   // 手动点由调用方直接显示，不经过“新增样本”通知
 
@@ -177,6 +187,59 @@ public class LiveCalibrationCollectorTests : IDisposable
         Assert.EndsWith("已撤销第 2 点", rows[2]);
         Assert.EndsWith("已清空之前的 1 点，重新记录", rows[3]);
         Assert.StartsWith("3,", rows[4]);
+    }
+
+    [Fact]
+    public async Task ManualPointNeverMixesReadingsFromThePreviousPose()
+    {
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        for (int i = 0; i < 10; i++) Publish(100, 0, 0);
+        Assert.Null(_collector.RecordPoint()!.Error);
+        // 转到新姿态后只来了 5 条：旧写法会取 5 条旧读数 + 5 条新读数的均值。
+        for (int i = 0; i < 5; i++) Publish(0, 100, 0);
+        Assert.Contains("5/10", _collector.RecordPoint()!.Error);
+        Assert.Equal(1, _samples.Count);
+        for (int i = 0; i < 5; i++) Publish(0, 100, 0);
+        Assert.Equal([0d, 100, 0], _collector.RecordPoint()!.Sample);
+
+        // 换点、跳过、撤销后同样重新收集。
+        foreach (var change in new Action[] { () => _collector.SelectPoint(10), () => _collector.SkipPoint(), () => _collector.UndoLastPoint() })
+        {
+            for (int i = 0; i < 10; i++) Publish(1, 2, 3);
+            Assert.True(_bus.ManualOrthoState.HasEnoughBuffer);
+            change();
+            Assert.False(_bus.ManualOrthoState.HasEnoughBuffer);
+            Assert.Equal(0, _collector.BufferedCount);
+        }
+    }
+
+    [Fact]
+    public async Task SkippingSelectingAndReRecordingAreTraceableInTheRawFile()
+    {
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        void Record(double v)
+        {
+            for (int i = 0; i < 10; i++) Publish(v, v, v);
+            Assert.Null(_collector.RecordPoint()!.Error);
+        }
+        Record(1);
+        Assert.True(_collector.SkipPoint());           // 跳过第 2 点
+        Assert.Equal(2, _collector.CurrentPoint);
+        Record(3);
+        Assert.True(_collector.SelectPoint(0));
+        Record(10);                                    // 重录第 1 点
+        Assert.Equal(1, _collector.CurrentPoint);      // 回到最前面的未记录点
+        Record(2);
+        Assert.Equal(3, _collector.CurrentPoint);
+        Assert.False(_collector.SelectPoint(48));
+
+        Assert.Equal([[10d, 10, 10], [3d, 3, 3], [2d, 2, 2]], _samples.Snapshot().First);
+        Assert.Equal([0, 2, 1], _samples.ManualPointRecords(out _).Select(r => r.Point));
+        _collector.Stop();
+        // 数据行格式不变；行号与点号不一致时用注释说明。
+        var rows = RawDataRows();
+        Assert.Equal(["1,…1,1,1", "下一行是第 3 点", "2,…3,3,3", "重录第 1 点：下一行替换该点之前的样本", "3,…10,10,10", "4,…2,2,2"],
+            rows.Select(r => r[0] == '#' ? r.Split(' ', 4)[3] : r[..2] + "…" + r[(r.IndexOf(',', 2) + 1)..]));
     }
 
     [Fact]

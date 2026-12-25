@@ -209,7 +209,7 @@ public class CalibrationWizardTests
         await f.PrepareLiveAsync(6);
         vm.StartCollectingCommand.Execute(null);
         Assert.True(f.Bus.ManualOrthoState.IsActive);
-        Assert.Equal("next", vm.ManualPointSlots[0]);
+        Assert.True(vm.Guide.Slots[0].IsCurrent);
 
         vm.RecordCurrentPointCommand.Execute(null);
         Assert.Equal(0, vm.CollectedSampleCount); // 还没有读数
@@ -220,13 +220,21 @@ public class CalibrationWizardTests
         Assert.Equal(0, vm.CollectedSampleCount);
         Assert.Contains("5/10", vm.CollectionStatus);
         Assert.False(vm.ManualState.HasEnoughBuffer);
-        for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading([1, 2, 3, 4, 5, 6 + i]));
+        void Fill() { for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading([1, 2, 3, 4, 5, 6 + i])); }
+        Fill();
         vm.RecordCurrentPointCommand.Execute(null);
+        // 每点只用上一次记录之后的新读数：没有新读数时两个入口都不能用同一批读数再记一点。
+        vm.RecordCurrentPointCommand.Execute(null);
+        f.Bus.RaiseManualOrthoRecord();
+        Assert.Equal(1, vm.CollectedSampleCount);
+        Fill();
         f.Bus.RaiseManualOrthoRecord(); // 链路条上的“记录当前点”
+        Fill();
         f.Bus.RaiseManualOrthoRecord();
         Assert.Equal(3, vm.CollectedSampleCount);
         Assert.Equal(3, f.Bus.ManualOrthoState.PointsRecorded);
-        Assert.Equal(["on", "on", "on", "next"], vm.ManualPointSlots.Take(4));
+        Assert.Equal([true, true, true, false], vm.Guide.Slots.Take(4).Select(s => s.IsRecorded));
+        Assert.Equal(3, Assert.Single(vm.Guide.Slots, s => s.IsCurrent).Point);
         Assert.Equal([1d, 2, 3], vm.CollectedData[0]);
 
         vm.UndoLastPointCommand.Execute(null);
@@ -236,7 +244,7 @@ public class CalibrationWizardTests
         Assert.Equal(0, vm.CollectedSampleCount);
         Assert.False(vm.UndoLastPointCommand.CanExecute(null));
 
-        for (int i = 0; i < 3; i++) vm.RecordCurrentPointCommand.Execute(null);
+        for (int i = 0; i < 3; i++) { Fill(); vm.RecordCurrentPointCommand.Execute(null); }
         Assert.Equal(vm.RawFilePath, f.Bus.ManualOrthoState.RawFilePath);
         vm.StopCollectingCommand.Execute(null);
         Assert.False(f.Bus.ManualOrthoState.IsActive);
@@ -486,9 +494,13 @@ public class CalibrationWizardTests
     {
         using var f = await Fixture.CreateAsync();
         var vm = f.Ortho;
-        // 剔除规则遇到非有限值会整批失效：点数超过 48 也不能提示可以结束。
-        // 放在第 49 点：每 6 点一次的覆盖度估算不支持非有限值，这里只验证结束提示。
-        await CollectManualAsync(f, Enumerable.Range(0, 49).Select(i => i == 48 ? [double.NaN, 1, 1] : DistortedSample(i, 48)));
+        // 剔除规则遇到非有限值会整批失效：48 点都已记录也不能提示可以结束。
+        // 采满后重录第 48 点：每 6 点一次的覆盖度估算不支持非有限值，这里只验证结束提示。
+        await CollectManualAsync(f, Enumerable.Range(0, 48).Select(i => DistortedSample(i, 48)));
+        vm.Guide.SelectPointCommand.Execute(vm.Guide.Slots[47]);
+        for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading([double.NaN, 1, 1]));
+        vm.RecordCurrentPointCommand.Execute(null);
+        Assert.Equal(48, vm.CollectedSampleCount);
         Assert.DoesNotContain("可以结束采集", f.Bus.ManualOrthoState.StatusMessage);
         Assert.DoesNotContain("可以结束采集", vm.CollectionStatus);
         Assert.Contains("数据无效", vm.CollectionStatus);

@@ -40,6 +40,14 @@
     <SolidColorBrush x:Key="RxBrush" Color="#2B5C4F"/>
     <SolidColorBrush x:Key="RxSoftBrush" Color="#E3EEEA"/>
 
+    <!-- 手动 48 点示意图：与打印版指导图同色 -->
+    <SolidColorBrush x:Key="ProbeHeadBrush" Color="#2F6FB0"/>
+    <SolidColorBrush x:Key="ProbeSideBrush" Color="#D03E30"/>
+    <SolidColorBrush x:Key="ProbeBodyBrush" Color="#DEE2E5"/>
+    <SolidColorBrush x:Key="ProbeRodBrush" Color="#BEC5CA"/>
+    <SolidColorBrush x:Key="ProbeArrowBrush" Color="#1D7A4F"/>
+    <SolidColorBrush x:Key="ProbeArrowSoftBrush" Color="#D3F0DF"/>
+
     <!-- 旧键名：保留给尚未迁移的引用 -->
     <SolidColorBrush x:Key="WorkspaceBackground" Color="#E8ECEA"/>
     <SolidColorBrush x:Key="SurfaceBrush" Color="#FBFCFB"/>

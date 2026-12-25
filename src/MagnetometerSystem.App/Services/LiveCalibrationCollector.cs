@@ -9,7 +9,7 @@ namespace MagnetometerSystem.App.Services;
 /// <param name="Labels">所选通道的显示名称，与 <paramref name="Map"/> 一一对应。</param>
 /// <param name="LayoutNames">开始时连接的协议通道名称。</param>
 /// <param name="LayoutUnits">开始时连接的协议通道单位。</param>
-/// <param name="Manual">手动模式：每点取最近 10 条读数的均值；否则每条读数都是一个样本。</param>
+/// <param name="Manual">手动模式：每点取上一次记录或换点之后最近 10 条读数的均值；否则每条读数都是一个样本。</param>
 /// <param name="Generation">样本集里这一批的代号。</param>
 public sealed record LiveCalibrationPlan(
     int[] Map, string[] Labels, IReadOnlyList<string> LayoutNames, IReadOnlyList<string> LayoutUnits, bool Manual, long Generation);
@@ -20,11 +20,16 @@ public sealed record LiveCalibrationPlan(
 /// <param name="Buffered">记录时缓冲的读数条数。</param>
 /// <param name="Averaged">参与求均值的读数条数。</param>
 /// <param name="Error">不能记录的原因。</param>
-public sealed record ManualPointResult(double[] Sample, int Count, int Buffered, int Averaged, string? Error);
+/// <param name="Point">记录到的点号（从 0 开始）。</param>
+/// <param name="Index">该点的样本在样本集中的位置。</param>
+/// <param name="Replaced">重录：替换了该点原有的样本。</param>
+public sealed record ManualPointResult(double[] Sample, int Count, int Buffered, int Averaged, string? Error,
+    int Point = -1, int Index = -1, bool Replaced = false);
 
 /// <summary>
 /// 实时拟合采集：订阅读数，按开始时冻结的通道取样本，加入样本集并在同一临界区写原始 CSV 的对应行；
-/// 手动模式保留最近 10 条读数，记录点时取均值，并发布链路条上的手动采集状态。
+/// 手动模式保留最近 10 条读数，记录点时取均值，并发布链路条上的手动采集状态。每个样本绑定到当前点号；
+/// 记录、撤销、换点之后清空这些读数，下一点不会混入上一姿态的读数。
 /// 读数在接收线程到达：这里只入队，经注入的 postToUi 排队通知界面，从不同步等待界面线程（接收端在自己的锁内回调）。
 /// 锁顺序固定为“采集器 → 样本集 / 原始 CSV”，后两者不回调采集器。采集状态与链路条状态在同一把锁内改变，
 /// 停止或换了一批之后，在途的读数回调不能混入样本，也不能把链路条改回“采集中”；排队中的界面通知到达时也会丢弃。
@@ -32,7 +37,7 @@ public sealed record ManualPointResult(double[] Sample, int Count, int Buffered,
 public sealed class LiveCalibrationCollector : IDisposable
 {
     /// <summary>手动模式每个点取均值的读数条数。</summary>
-    public const int RecentBufferSize = 10;
+    public const int RecentBufferSize = ManualPoseGuide.RequiredReadings;
 
     private readonly DataBus _dataBus;
     private readonly CalibrationSampleSet _samples;
@@ -45,6 +50,10 @@ public sealed class LiveCalibrationCollector : IDisposable
     private LiveCalibrationPlan? _plan;   // 采集中为本次采集的参数，否则为 null
     private int _uiFlushPending;
     private long _lastLiveValuesTicks;
+    private int? _currentPoint;          // 手动模式的当前点（从 0 开始）；全部已记录时为 null
+    private int _expectedPoint;          // 按顺序记录时的下一点，不一致时在原始 CSV 注明点号
+    private string _manualStatus = "";   // 链路条上的指导提示，由界面更新
+    private TimeSpan _lastReadingAt;
 
     /// <param name="dataBus">读数来源，以及链路条上的手动采集状态。</param>
     /// <param name="samples">样本集：采集只向开始时那一批追加。</param>
@@ -82,6 +91,15 @@ public sealed class LiveCalibrationCollector : IDisposable
         get { lock (_gate) return _recentReadings.Count; }
     }
 
+    /// <summary>手动模式的当前点（从 0 开始）；全部已记录或未在手动采集时为 null。</summary>
+    public int? CurrentPoint
+    {
+        get { lock (_gate) return _plan is { Manual: true } ? _currentPoint : null; }
+    }
+
+    /// <summary>单调时钟，用于读数中断与停稳判断；测试可替换。</summary>
+    internal Func<TimeSpan> Clock { get; set; } = () => TimeSpan.FromMilliseconds(Environment.TickCount64);
+
     /// <summary>开始采集并订阅读数。手动模式立即发布“采集中”的链路条状态。</summary>
     public void Start(LiveCalibrationPlan plan)
     {
@@ -91,6 +109,10 @@ public sealed class LiveCalibrationCollector : IDisposable
             _plan = plan;
             _recentReadings.Clear();
             _pendingUiSamples.Clear();
+            _currentPoint = 0;
+            _expectedPoint = 0;
+            _manualStatus = "";
+            _lastReadingAt = Clock();
             if (plan.Manual) _dataBus.ManualOrthoState.Update(true, 0, _recorder.FilePath, "等待数据缓冲...", false);
         }
         _dataBus.ReadingReceived += OnReadingReceived;
@@ -153,9 +175,8 @@ public sealed class LiveCalibrationCollector : IDisposable
             if (plan.Manual)
             {
                 // 手动模式：只保持队列，记录点时才加入样本；更新缓冲就绪状态
-                bool enough = buffered >= RecentBufferSize;
-                _dataBus.ManualOrthoState.Update(true, _samples.Count, _recorder.FilePath,
-                    enough ? "缓冲就绪，可以记录" : $"缓冲中 ({buffered}/{RecentBufferSize})", enough);
+                _lastReadingAt = Clock();
+                PublishManualState();
             }
             else
             {
@@ -177,7 +198,8 @@ public sealed class LiveCalibrationCollector : IDisposable
     }
 
     /// <summary>
-    /// 界面线程：把最近 10 条读数对每个所选通道求均值，作为一个点加入样本集并写原始 CSV。
+    /// 界面线程：把上一次记录或换点之后的最近 10 条读数对每个所选通道求均值，记到当前点并写原始 CSV；
+    /// 当前点已有样本时替换它。之后转到下一个未记录的点。没有当前点（全部已记录）时不记录。
     /// 未在手动采集或这一批已经换了时返回 null；缓冲不足等不能记录的情况在 <see cref="ManualPointResult.Error"/> 中说明。
     /// </summary>
     public ManualPointResult? RecordPoint()
@@ -186,11 +208,13 @@ public sealed class LiveCalibrationCollector : IDisposable
         {
             if (_plan is not { Manual: true } plan) return null;
             int buffered = _recentReadings.Count;
+            if (_currentPoint is not { } current)
+                return Rejected($"{ManualPoses.Count} 点都已记录；要重录某一点，先在格子里选中它", buffered);
             if (buffered == 0)
-                return Rejected("还没有收到读数：确认设备已连接并在输出数据", buffered);
-            // 每个点承诺为最近 RecentBufferSize 条读数的均值；不足时不记录（页面按钮、链路条按钮和快捷键一致）。
+                return Rejected("还没有收到新读数：确认设备已连接并在输出数据", buffered);
+            // 每个点承诺为 RecentBufferSize 条新读数的均值；不足时不记录（页面按钮、链路条按钮和快捷键一致）。
             if (buffered < RecentBufferSize)
-                return Rejected($"缓冲中（{buffered}/{RecentBufferSize}），收满 {RecentBufferSize} 条读数后再记录", buffered);
+                return Rejected($"缓冲中（{buffered}/{RecentBufferSize}），收满 {RecentBufferSize} 条新读数后再记录", buffered);
 
             var map = plan.Map;
             int n = map.Length, validCount = 0;
@@ -209,24 +233,83 @@ public sealed class LiveCalibrationCollector : IDisposable
             var avg = new double[n];
             for (int i = 0; i < n; i++) avg[i] = sums[i] / validCount;
             var first = new[] { avg[0], avg[1], avg[2] };
-            int count = _samples.TryAdd(plan.Generation, first, n == 6 ? new[] { avg[3], avg[4], avg[5] } : null);
-            if (count < 0) return null;
+            var change = _samples.TryRecordPoint(plan.Generation, current, first, n == 6 ? new[] { avg[3], avg[4], avg[5] } : null);
+            if (change == null) return null;
+            // 数据行格式不变，行号只表示先后；点号与顺序不一致时用注释说明下一行是哪一点。
+            if (change.Replaced) _recorder.AppendComment($"重录第 {current + 1} 点：下一行替换该点之前的样本");
+            else if (current != _expectedPoint) _recorder.AppendComment($"下一行是第 {current + 1} 点");
             _recorder.AppendPoint(lastTs, avg);
-            return new ManualPointResult(first, count, buffered, validCount, null);
+            _expectedPoint = current + 1;
+            MoveTo(NextUnrecorded(current));
+            return new ManualPointResult(first, change.Count, buffered, validCount, null, current, change.Index, change.Replaced);
         }
     }
 
-    /// <summary>界面线程：撤销最后一个手动点，原始 CSV 只追加一行注释。返回剩下的样本数；未在手动采集或没有样本时返回 null。</summary>
-    public int? UndoLastPoint()
+    /// <summary>
+    /// 界面线程：撤销最近一次记录并回到该点，原始 CSV 只追加一行注释；撤销的是重录时恢复原来的样本。
+    /// 未在手动采集或没有可撤销的记录时返回 null。
+    /// </summary>
+    public ManualPointChange? UndoLastPoint()
+    {
+        lock (_gate)
+        {
+            if (_plan is not { Manual: true } plan || _samples.TryUndoPoint(plan.Generation) is not { } change) return null;
+            _recorder.AppendComment(change.Replaced
+                ? $"已撤销第 {change.Point + 1} 点的重录，恢复之前的样本"
+                : $"已撤销第 {change.Point + 1} 点");
+            _expectedPoint = change.Point;
+            MoveTo(change.Point);
+            return change;
+        }
+    }
+
+    /// <summary>界面线程：选中一个点作为当前点；已记录的点再次记录时替换它的样本。</summary>
+    public bool SelectPoint(int point)
+    {
+        lock (_gate)
+        {
+            if (_plan is not { Manual: true } || point is < 0 or >= ManualPoses.Count) return false;
+            if (point != _currentPoint) MoveTo(point);
+            return true;
+        }
+    }
+
+    /// <summary>界面线程：跳过当前点，转到下一个未记录的点；跳过的点仍算未记录。没有别的未记录点时不变并返回 false。</summary>
+    public bool SkipPoint()
+    {
+        lock (_gate)
+        {
+            if (_plan is not { Manual: true } || _currentPoint is not { } current) return false;
+            var next = NextUnrecorded(current);
+            if (next == current) return false;
+            MoveTo(next);
+            return true;
+        }
+    }
+
+    /// <summary>界面线程：计算指导提示所需的当前点、已记录的点和最近的新读数；未在手动采集时返回 null。</summary>
+    public ManualGuideInput? GuideInput(ProbeAxes? axes)
     {
         lock (_gate)
         {
             if (_plan is not { Manual: true } plan) return null;
-            int count = _samples.TryRemoveLast(plan.Generation);
-            if (count < 0) return null;
-            _recorder.AppendComment($"已撤销第 {count + 1} 点");
-            return count;
+            var recorded = _samples.ManualPointRecords(out var last);
+            var recent = _recentReadings.Where(r => r.ChannelValues.Length == plan.LayoutUnits.Count)
+                .Select(r => Pick(r.ChannelValues, plan.Map)).ToArray();
+            var now = Clock();
+            return new ManualGuideInput(_currentPoint, recorded, last, recent, now - _lastReadingAt, now, axes);
         }
+    }
+
+    private int? NextUnrecorded(int after) =>
+        ManualPoses.NextUnrecorded(_samples.ManualPointRecords(out _).Select(r => r.Point).ToHashSet(), after);
+
+    /// <summary>换当前点：丢弃此前的读数，新的点只用之后收到的读数。调用方持有锁。</summary>
+    private void MoveTo(int? point)
+    {
+        _currentPoint = point;
+        _recentReadings.Clear();
+        PublishManualState();
     }
 
     /// <summary>界面线程：清空已记录的手动点，继续采集；原始 CSV 追加注释说明之前的点已作废。返回清掉的点数；未在手动采集时返回 null。</summary>
@@ -238,21 +321,34 @@ public sealed class LiveCalibrationCollector : IDisposable
             int removed = _samples.TryClear(plan.Generation);
             if (removed < 0) return null;
             _recorder.AppendComment($"已清空之前的 {removed} 点，重新记录");
+            _expectedPoint = 0;
+            MoveTo(0);
             return removed;
         }
     }
 
     /// <summary>
-    /// 只在手动采集进行中发布链路条的“采集中”状态。检查与发布在同一把锁内，停止采集之后不会把状态改回采集中。
+    /// 界面线程：更新链路条上的指导提示。只在手动采集进行中生效；检查与发布在同一把锁内，停止采集之后不会把状态改回采集中。
     /// 订阅者只有界面绑定，跨线程通知由绑定异步转到界面线程，不会在锁内等待界面。
     /// </summary>
-    public void PublishManualState(int points, string status, bool enoughBuffer)
+    public void PublishManualStatus(string status)
     {
         lock (_gate)
         {
             if (_plan is not { Manual: true }) return;
-            _dataBus.ManualOrthoState.Update(true, points, _recorder.FilePath, status, enoughBuffer);
+            _manualStatus = status;
+            PublishManualState();
         }
+    }
+
+    /// <summary>发布链路条状态：有当前点且收满新读数才能记录。只满足条数时不说“可以记录”。调用方持有锁。</summary>
+    private void PublishManualState()
+    {
+        int buffered = _recentReadings.Count;
+        bool enough = _currentPoint != null && buffered >= RecentBufferSize;
+        var status = _manualStatus.Length > 0 ? _manualStatus
+            : buffered < RecentBufferSize ? $"缓冲中 ({buffered}/{RecentBufferSize})" : $"已收到 {RecentBufferSize} 条新读数";
+        _dataBus.ManualOrthoState.Update(true, _samples.Count, _recorder.FilePath, status, enough);
     }
 
     private bool IsCurrent(LiveCalibrationPlan plan)

@@ -144,6 +144,70 @@
                 </DataTrigger>
             </Style.Triggers>
         </Style>
+
+        <!-- 48 点格子的一格：已记录 / 当前 / 未记录 -->
+        <Style x:Key="PointCell" TargetType="Button">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Margin" Value="2"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Background" Value="{DynamicResource Panel3Brush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Ink2Brush}"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="ToolTipService.ShowOnDisabled" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="2" CornerRadius="3">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsRecorded}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
+                    <Setter Property="Foreground" Value="White"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsCurrent}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                    <Setter Property="FontWeight" Value="SemiBold"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                </DataTrigger>
+                <!-- 重录中：既有样本，又是当前点 -->
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsRecorded}" Value="True"/>
+                        <Condition Binding="{Binding IsCurrent}" Value="True"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}"/>
+                </MultiDataTrigger>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource InkBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- 实时提示：可以记录为绿色，姿态不符或只剩示意图为黄色 -->
+        <Style x:Key="GuidanceCallout" TargetType="Border" BasedOn="{StaticResource Callout}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Stage}" Value="Ready">
+                    <Setter Property="Background" Value="{DynamicResource OkSoftBrush}"/>
+                    <Setter Property="TextElement.Foreground" Value="{DynamicResource OkBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Stage}" Value="Mismatch">
+                    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}"/>
+                    <Setter Property="TextElement.Foreground" Value="{DynamicResource WarnBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Stage}" Value="DrawingOnly">
+                    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}"/>
+                    <Setter Property="TextElement.Foreground" Value="{DynamicResource WarnBrush}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
     </UserControl.Resources>
 
     <DockPanel>
@@ -298,7 +362,7 @@
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,10">
                                         <TextBlock DockPanel.Dock="Right" Style="{StaticResource Hint}" VerticalAlignment="Center"
-                                                   Text="每点取最近 10 条读数的均值" Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}"/>
+                                                   Text="每点取 10 条新读数的均值" Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}"/>
                                         <TextBlock FontSize="14" FontWeight="SemiBold" Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
                                             <Run Text="已记录 "/><Run Text="{Binding CollectedSampleCount, Mode=OneWay}"/><Run Text=" / 48 点"/>
                                         </TextBlock>
@@ -307,28 +371,45 @@
                                         </TextBlock>
                                     </DockPanel>
 
-                                    <!-- 48 点格子 -->
-                                    <ItemsControl ItemsSource="{Binding ManualPointSlots}" Margin="-2,0,-2,10" Focusable="False"
-                                                  Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
-                                        <ItemsControl.ItemsPanel>
-                                            <ItemsPanelTemplate><UniformGrid Columns="12"/></ItemsPanelTemplate>
-                                        </ItemsControl.ItemsPanel>
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <Border x:Name="Cell" Height="16" CornerRadius="3" Margin="2" Background="{DynamicResource Panel3Brush}"/>
-                                                <DataTemplate.Triggers>
-                                                    <DataTrigger Binding="{Binding}" Value="on">
-                                                        <Setter TargetName="Cell" Property="Background" Value="{DynamicResource AccentBrush}"/>
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding}" Value="next">
-                                                        <Setter TargetName="Cell" Property="Background" Value="White"/>
-                                                        <Setter TargetName="Cell" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                                        <Setter TargetName="Cell" Property="BorderThickness" Value="2"/>
-                                                    </DataTrigger>
-                                                </DataTemplate.Triggers>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
+                                    <!-- 48 点格子：6 个面 × 8 个方向，点格子可换点或重录 -->
+                                    <StackPanel Margin="0,0,0,10" Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
+                                        <DockPanel Margin="0,0,0,2">
+                                            <Border DockPanel.Dock="Left" Width="62"/>
+                                            <ItemsControl ItemsSource="{Binding Guide.Headings}" Focusable="False">
+                                                <ItemsControl.ItemsPanel>
+                                                    <ItemsPanelTemplate><UniformGrid Rows="1"/></ItemsPanelTemplate>
+                                                </ItemsControl.ItemsPanel>
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding}" FontSize="11" HorizontalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </DockPanel>
+                                        <ItemsControl ItemsSource="{Binding Guide.Rows}" Focusable="False">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <DockPanel>
+                                                        <TextBlock DockPanel.Dock="Left" Width="62" Text="{Binding Face.Name}" FontSize="12.5" VerticalAlignment="Center"
+                                                                   Foreground="{DynamicResource Ink2Brush}" ToolTip="{Binding Face.How}"/>
+                                                        <ItemsControl ItemsSource="{Binding Slots}" Focusable="False">
+                                                            <ItemsControl.ItemsPanel>
+                                                                <ItemsPanelTemplate><UniformGrid Rows="1"/></ItemsPanelTemplate>
+                                                            </ItemsControl.ItemsPanel>
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate>
+                                                                    <Button Style="{StaticResource PointCell}" Content="{Binding Number}" ToolTip="{Binding Description}"
+                                                                            AutomationProperties.Name="{Binding Description}" CommandParameter="{Binding}"
+                                                                            Command="{Binding DataContext.Guide.SelectPointCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"/>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                    </DockPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0" Text="{Binding Guide.MissingText}"/>
+                                    </StackPanel>
 
                                     <TextBlock Text="{Binding LiveValuesText}" FontFamily="{DynamicResource MonoFont}" FontSize="12.5" Margin="0,0,0,10"
                                                Foreground="{DynamicResource Ink2Brush}" TextTrimming="CharacterEllipsis"
@@ -341,12 +422,14 @@
                                     <!-- 采集中 -->
                                     <StackPanel Visibility="{Binding IsCollecting, Converter={StaticResource BoolToVis}}">
                                         <StackPanel Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
-                                            <!-- 与链路条按钮相同：缓冲满 10 条读数后才能记录 -->
+                                            <!-- 与链路条按钮相同：上一次记录或换点之后收满 10 条新读数即可记录，不受指导提示限制 -->
                                             <Button Content="记录当前点" Style="{StaticResource PrimaryButton}" Height="40" FontSize="14"
                                                     IsEnabled="{Binding ManualState.HasEnoughBuffer}" Command="{Binding RecordCurrentPointCommand}"/>
                                             <DockPanel Margin="0,8,0,0">
                                                 <Button DockPanel.Dock="Right" Content="结束采集" Style="{StaticResource SmallButton}" Command="{Binding StopCollectingCommand}"/>
                                                 <Button Content="撤销上一点" Style="{StaticResource SmallButton}" Command="{Binding UndoLastPointCommand}" Margin="0,0,6,0"/>
+                                                <Button Content="跳过此点" Style="{StaticResource SmallButton}" Command="{Binding Guide.SkipPointCommand}" Margin="0,0,6,0"
+                                                        ToolTip="转到下一个未记录的点；跳过的点仍算未记录"/>
                                                 <Button Content="清空重来" Style="{StaticResource SmallButton}" Command="{Binding ClearManualPointsCommand}" HorizontalAlignment="Left"/>
                                             </DockPanel>
                                         </StackPanel>
@@ -413,8 +496,86 @@
                         </Border>
                     </StackPanel>
 
-                    <!-- 覆盖与质量 -->
+                    <!-- 手动 48 点的指导，以及覆盖与质量 -->
                     <StackPanel Grid.Column="2">
+                        <Grid Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
+                            <Border Style="{StaticResource Panel}" Padding="14" Margin="0,0,0,14" DataContext="{Binding Guide}"
+                                    Visibility="{Binding DataContext.DataSource, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource DockTabVisible}, ConverterParameter=Live}">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                        <controls:ProbePoseView Width="270" Height="205" Shape="{Binding DisplayShape}" Point="{Binding DisplayPoint}"
+                                                                AutomationProperties.Name="{Binding PoseTitle}"/>
+                                        <StackPanel Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding PoseTitle}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                            <TextBlock Text="{Binding PoseHow}" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="{DynamicResource Ink2Brush}"/>
+                                            <TextBlock Text="{Binding FaceChangeText}" TextWrapping="Wrap" Margin="0,4,0,0" FontWeight="SemiBold" Foreground="{DynamicResource WarnBrush}"
+                                                       Visibility="{Binding FaceChangeText, Converter={StaticResource NullToCollapsed}}"/>
+                                            <Border Style="{StaticResource GuidanceCallout}" Margin="0,10,0,0">
+                                                <TextBlock Text="{Binding GuidanceText}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                            </Border>
+                                            <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0" Text="提示只供参考，任何时候都可以手动记录。"/>
+                                        </StackPanel>
+                                    </Grid>
+                                    <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,0">
+                                        <Run Text="■" Foreground="{DynamicResource ProbeHeadBrush}"/><Run Text="头　"/>
+                                        <Run Text="■" Foreground="{DynamicResource ProbeSideBrush}"/><Run Text="侧标　"/>
+                                        <Run Text="■" Foreground="{DynamicResource ProbeArrowBrush}"/><Run Text="要对准的方向（俯视顺时针，不用对准北）　虚线：在背面，被挡住"/>
+                                    </TextBlock>
+                                    <Border Style="{StaticResource WarnCallout}" Margin="0,10,0,0" Visibility="{Binding IsDual, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock TextWrapping="Wrap" Text="以杆的中点为圆心转。两端扫过的范围内磁场要均匀，附近不要有铁器。每次记录同时保存两组数据。"/>
+                                    </Border>
+
+                                    <Border BorderBrush="{DynamicResource Line2Brush}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
+                                        <StackPanel>
+                                            <WrapPanel>
+                                                <StackPanel Margin="0,0,18,6" Visibility="{Binding IsDual, Converter={StaticResource InverseBoolToVis}}">
+                                                    <TextBlock Text="探头外形" Style="{StaticResource FieldLabel}"/>
+                                                    <Border Style="{StaticResource SegmentGroup}">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <RadioButton Style="{StaticResource SegmentItem}" Content="方块" IsChecked="{Binding Shape, Converter={StaticResource EnumToBool}, ConverterParameter=Cube}"/>
+                                                            <RadioButton Style="{StaticResource SegmentItem}" Content="圆柱" IsChecked="{Binding Shape, Converter={StaticResource EnumToBool}, ConverterParameter=Cylinder}"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,18,6">
+                                                    <TextBlock Text="{Binding AxisTitle}" Style="{StaticResource FieldLabel}"/>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="头 =" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                        <ComboBox Width="66" ItemsSource="{Binding AxisOptions}" DisplayMemberPath="Label" SelectedValuePath="Axis" SelectedValue="{Binding HeadAxis}"
+                                                                  AutomationProperties.Name="头对应的轴"/>
+                                                        <TextBlock Text="侧 =" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                                                        <ComboBox Width="66" ItemsSource="{Binding AxisOptions}" DisplayMemberPath="Label" SelectedValuePath="Axis" SelectedValue="{Binding SideAxis}"
+                                                                  AutomationProperties.Name="侧对应的轴"/>
+                                                    </StackPanel>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,0,6">
+                                                    <TextBlock Text="传感器坐标系" Style="{StaticResource FieldLabel}"/>
+                                                    <Border Style="{StaticResource SegmentGroup}">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <RadioButton Style="{StaticResource SegmentItem}" Content="右手系" IsChecked="{Binding IsRightHanded}"/>
+                                                            <RadioButton Style="{StaticResource SegmentItem}" Content="左手系" IsChecked="{Binding IsLeftHanded}"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </StackPanel>
+                                            </WrapPanel>
+                                            <TextBlock Text="{Binding AxisHint}" TextWrapping="Wrap" FontSize="12">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HasAxes}" Value="False">
+                                                                <Setter Property="Foreground" Value="{DynamicResource WarnBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
                         <DockPanel Margin="0,0,0,6">
                             <TextBlock DockPanel.Dock="Right" FontFamily="{DynamicResource MonoFont}" FontWeight="SemiBold"
                                        Text="{Binding SphericityCoverage, StringFormat={}{0:F0}%}"/>

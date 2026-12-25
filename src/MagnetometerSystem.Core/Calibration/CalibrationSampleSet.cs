@@ -14,9 +14,19 @@ public sealed record CalibrationSamples(List<double[]> First, List<double[]> Sec
     public int MinValidSamples => OrthogonalityCalculator.MinSampleCountFor(ManualPoints);
 }
 
+/// <summary>手动点的一条记录：点号（从 0 开始）和该点第一组的均值样本。</summary>
+public sealed record RecordedManualPoint(int Point, double[] Sample);
+
+/// <summary>记录、重录或撤销一个手动点之后的结果。</summary>
+/// <param name="Point">点号（从 0 开始）。</param>
+/// <param name="Index">该点的样本在两组样本中的位置；撤销新增的点时是它原来的位置。</param>
+/// <param name="Count">之后的样本数。</param>
+/// <param name="Replaced">记录时：替换了该点原有的样本；撤销时：恢复了重录之前的样本。</param>
+public sealed record ManualPointChange(int Point, int Index, int Count, bool Replaced);
+
 /// <summary>
 /// 正交度拟合的一批样本：第一组三轴、双三轴时的第二组，以及这一批的单位、通道数、来源和所用通道。
-/// 每换一批（开始实时采集、导入文件或会话）代号加一；带旧代号的追加、撤销和清空不再生效，
+/// 每换一批（开始实时采集、导入文件或会话）代号加一；带旧代号的追加、记录、撤销和清空不再生效，
 /// 迟到的读数回调和在途的计算据此发现样本已经换了。所有成员都可以从任意线程调用。
 /// </summary>
 public sealed class CalibrationSampleSet
@@ -30,6 +40,10 @@ public sealed class CalibrationSampleSet
     private string _sourceKey = "";
     private int[]? _map;
     private bool _manualPoints;
+
+    // 手动逐点记录时：_points[i] 是两组第 i 个样本的点号；_history 供撤销，重录时带被替换的样本。
+    private readonly List<int> _points = new();
+    private readonly Stack<(int Point, double[]? First, double[]? Second)> _history = new();
 
     /// <summary>当前这一批的代号。</summary>
     public long Generation { get { lock (_lock) return _generation; } }
@@ -60,6 +74,8 @@ public sealed class CalibrationSampleSet
         {
             _first.Clear();
             _second.Clear();
+            _points.Clear();
+            _history.Clear();
             _first.AddRange(first);
             _second.AddRange(second);
             _unit = unit;
@@ -87,17 +103,60 @@ public sealed class CalibrationSampleSet
     }
 
     /// <summary>
-    /// 撤销这一批的最后一个样本；第二组比第一组多时同时撤销它的最后一个，两组保持逐点对应。
-    /// 返回剩下的样本数；已经换了一批或没有样本时返回 -1。
+    /// 把一个手动点记到代号为 <paramref name="generation"/> 的这一批：该点还没有样本时追加，已有时替换两组样本。
+    /// 已经换了一批时不记录并返回 null。
     /// </summary>
-    public int TryRemoveLast(long generation)
+    public ManualPointChange? TryRecordPoint(long generation, int point, double[] first, double[]? second = null)
     {
         lock (_lock)
         {
-            if (generation != _generation || _first.Count == 0) return -1;
-            _first.RemoveAt(_first.Count - 1);
-            if (_second.Count > _first.Count) _second.RemoveAt(_second.Count - 1);
-            return _first.Count;
+            if (generation != _generation) return null;
+            int index = _points.IndexOf(point);
+            if (index < 0)
+            {
+                _points.Add(point);
+                _first.Add(first);
+                if (second != null) _second.Add(second);
+                _history.Push((point, null, null));
+                return new ManualPointChange(point, _first.Count - 1, _first.Count, false);
+            }
+            _history.Push((point, _first[index], second == null ? null : _second[index]));
+            _first[index] = first;
+            if (second != null) _second[index] = second;
+            return new ManualPointChange(point, index, _first.Count, true);
+        }
+    }
+
+    /// <summary>撤销最近一次记录：新增的点去掉，重录的点恢复原来的样本。已经换了一批或没有可撤销的记录时返回 null。</summary>
+    public ManualPointChange? TryUndoPoint(long generation)
+    {
+        lock (_lock)
+        {
+            if (generation != _generation || !_history.TryPop(out var change)) return null;
+            int index = _points.IndexOf(change.Point);
+            if (change.First == null)
+            {
+                // 之后的记录都已撤销，这个点必然是最后加入的。
+                _points.RemoveAt(index);
+                _first.RemoveAt(index);
+                if (_second.Count > index) _second.RemoveAt(index);
+            }
+            else
+            {
+                _first[index] = change.First;
+                if (change.Second != null) _second[index] = change.Second;
+            }
+            return new ManualPointChange(change.Point, index, _first.Count, change.First != null);
+        }
+    }
+
+    /// <summary>已记录的手动点，按首次记录的顺序；<paramref name="last"/> 是最近一次记录（且未撤销）的点号。</summary>
+    public IReadOnlyList<RecordedManualPoint> ManualPointRecords(out int? last)
+    {
+        lock (_lock)
+        {
+            last = _history.TryPeek(out var change) ? change.Point : null;
+            return _points.Select((point, i) => new RecordedManualPoint(point, _first[i])).ToArray();
         }
     }
 
@@ -110,6 +169,8 @@ public sealed class CalibrationSampleSet
             int removed = _first.Count;
             _first.Clear();
             _second.Clear();
+            _points.Clear();
+            _history.Clear();
             return removed;
         }
     }
@@ -121,6 +182,8 @@ public sealed class CalibrationSampleSet
         {
             _first.Clear();
             _second.Clear();
+            _points.Clear();
+            _history.Clear();
             _generation++;
         }
     }

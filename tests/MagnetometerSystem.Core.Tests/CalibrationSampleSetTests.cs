@@ -46,7 +46,8 @@ public class CalibrationSampleSetTests
 
         var current = set.Replace([], [], "nT", 3);
         Assert.Equal(-1, set.TryAdd(old, [4, 5, 6]));
-        Assert.Equal(-1, set.TryRemoveLast(old));
+        Assert.Null(set.TryRecordPoint(old, 0, [4, 5, 6]));
+        Assert.Null(set.TryUndoPoint(old));
         Assert.Equal(-1, set.TryClear(old));
         Assert.Equal(0, set.Count);
 
@@ -57,34 +58,74 @@ public class CalibrationSampleSetTests
         Assert.Equal(current + 1, set.Generation);
     }
 
+    private static double[] V(double v) => [v, v, v];
+
+    private static void AssertPoints(CalibrationSampleSet set, params (int Point, double Value)[] expected)
+    {
+        var records = set.ManualPointRecords(out var last);
+        Assert.Equal(expected, records.Select(r => (r.Point, r.Sample[0])));
+        // 拟合用的两组样本与点号逐一对应。
+        var snapshot = set.Snapshot();
+        Assert.Equal(expected.Select(e => V(e.Value)), snapshot.First);
+        Assert.Equal(expected.Select(e => V(e.Value * 10)), snapshot.Second);
+        Assert.Equal(expected.Length, set.Count);
+        if (expected.Length == 0) Assert.Null(last);
+    }
+
     [Fact]
-    public void UndoAndClearKeepTheTwoGroupsAligned()
+    public void RecordingSkippingReplacingAndUndoingKeepPointsAndBothGroupsAligned()
     {
         var set = new CalibrationSampleSet();
-        var generation = set.Replace([], [], "nT", 6);
-        for (int i = 1; i <= 3; i++) set.TryAdd(generation, [i, i, i], [10 * i, 10 * i, 10 * i]);
+        var generation = set.Replace([], [], "nT", 6, manualPoints: true);
+        ManualPointChange Record(int point, double v) => set.TryRecordPoint(generation, point, V(v), V(v * 10))!;
 
-        Assert.Equal(2, set.TryRemoveLast(generation));
-        var snapshot = set.Snapshot();
-        Assert.Equal([[1d, 1, 1], [2d, 2, 2]], snapshot.First);
-        Assert.Equal([[10d, 10, 10], [20d, 20, 20]], snapshot.Second);
+        Assert.Equal(new ManualPointChange(0, 0, 1, false), Record(0, 1));
+        Record(1, 2);
+        Assert.Equal(new ManualPointChange(5, 2, 3, false), Record(5, 3));   // 跳过 2～4
+        Record(3, 4);                                                        // 换顺序
+        AssertPoints(set, (0, 1), (1, 2), (5, 3), (3, 4));
 
-        Assert.Equal(2, set.TryClear(generation));
-        Assert.Equal(-1, set.TryRemoveLast(generation));   // 没有样本可撤销
-        Assert.Empty(set.Snapshot().Second);
-        Assert.Equal(1, set.TryAdd(generation, [4, 4, 4], [40, 40, 40]));   // 清空后同一批仍可继续追加
+        // 重录：替换该点的两组样本，不追加，也不影响其他点。
+        Assert.Equal(new ManualPointChange(1, 1, 4, true), Record(1, 20));
+        AssertPoints(set, (0, 1), (1, 20), (5, 3), (3, 4));
+        set.ManualPointRecords(out var last);
+        Assert.Equal(1, last);
+
+        // 撤销重录：恢复原来的样本；再撤销则去掉最后加入的点。
+        Assert.Equal(new ManualPointChange(1, 1, 4, true), set.TryUndoPoint(generation));
+        AssertPoints(set, (0, 1), (1, 2), (5, 3), (3, 4));
+        Assert.Equal(new ManualPointChange(3, 3, 3, false), set.TryUndoPoint(generation));
+        AssertPoints(set, (0, 1), (1, 2), (5, 3));
+        set.ManualPointRecords(out last);
+        Assert.Equal(5, last);
+
+        Assert.Equal(3, set.TryClear(generation));
+        AssertPoints(set);
+        Assert.Null(set.TryUndoPoint(generation));      // 没有可撤销的点
+        Record(0, 7);                                   // 清空后同一批仍可继续记录
+        AssertPoints(set, (0, 7));
         Assert.Equal("nT", set.Unit);
     }
 
     [Fact]
-    public void UndoOnlyRemovesTheSecondGroupWhenItIsLonger()
+    public void ANewBatchForgetsRecordedPoints()
     {
-        // 导入的双三轴文件里第二组可能缺行，第二组比第一组短。
         var set = new CalibrationSampleSet();
-        var generation = set.Replace([[1, 1, 1], [2, 2, 2], [3, 3, 3]], [[10, 10, 10]], "nT", 6);
+        var generation = set.Replace([], [], "nT", 6, manualPoints: true);
+        set.TryRecordPoint(generation, 0, V(1), V(10));
 
-        Assert.Equal(2, set.TryRemoveLast(generation));
-        Assert.Equal([[10d, 10, 10]], set.Snapshot().Second);
+        // 连续采集、导入文件或会话的样本没有点号，也不能按点撤销。
+        generation = set.Replace([V(1), V(2)], [V(10), V(20)], "nT", 6);
+        Assert.Empty(set.ManualPointRecords(out var last));
+        Assert.Null(last);
+        Assert.Null(set.TryUndoPoint(generation));
+        Assert.Equal(2, set.Count);
+
+        generation = set.Replace([], [], "nT", 6, manualPoints: true);
+        set.TryRecordPoint(generation, 0, V(1), V(10));
+        set.Invalidate();
+        Assert.Empty(set.ManualPointRecords(out _));
+        Assert.Null(set.TryUndoPoint(set.Generation));
     }
 
     [Fact]
