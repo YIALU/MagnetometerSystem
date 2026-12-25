@@ -164,6 +164,55 @@ public class SessionDeletionWorkflowTests
             .Select(name => Assert.Single(Descendants<Button>(view), b => Equals(b.Content, name)).IsEnabled).ToArray();
     });
 
+    [Fact]
+    public Task UnfinishedDeletion_DetailsPanelOnlyAllowsDelete() => RunAsync(async f =>
+    {
+        var normal = await f.StartOtherAsync(5);
+        await f.Other.EndSessionAsync(normal);
+        var id = await f.StartOtherAsync(3_000);
+        await f.Other.EndSessionAsync(id);
+        f.Execute("CREATE TRIGGER fail_delete BEFORE DELETE ON readings WHEN OLD.data LIKE '%[2500]%' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+        f.Dialogs.ConfirmAnswer = true;
+        await f.DeleteAsync(id);
+        f.Execute("DROP TRIGGER fail_delete");
+
+        using var playback = new HistoryPlaybackViewModel(f.Storage, new DataBus(), new OrthogonalityCorrector(),
+            new SqliteCalibrationRepository(new DatabaseInitializer(f.DatabasePath)));
+        var page = new DataPageViewModel(f.Sessions, playback, f.Bus);
+        var view = new DataPageView { DataContext = page };
+        var window = new Window { Content = view, Width = 1280, Height = 1400, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
+        try
+        {
+            window.Show();
+            // 对照：正常会话的导出与生成校正输入都可用，下面的断言不是空检查。
+            f.Sessions.SelectedSession = f.Sessions.Sessions.Single(s => s.Id == normal);
+            await SettleAsync();
+            var inputs = DetailInputs().ToArray();
+            Assert.True(inputs.OfType<CheckBox>().Count() >= 3, "通道勾选与表头选项"); // 1 个通道 + 2 个表头选项
+            Assert.Equal(3, inputs.OfType<ComboBox>().Count(c => c.IsVisible)); // 数据来源与两组参数（数据来源为原始值时改正版本收起）
+            Assert.All(inputs, c => Assert.True(c.IsEnabled, Describe(c)));
+
+            f.Sessions.SelectedSession = f.Sessions.Sessions.Single(s => s.Id == id);
+            await SettleAsync();
+            Assert.True(f.Sessions.SelectedSession!.IsDeletionPending);
+            Assert.All(DetailInputs(), c => Assert.False(c.IsEnabled, Describe(c)));
+            Assert.Equal(new[] { false, false, true }, new[] { "重命名", "编辑备注", "删除" }
+                .Select(name => Assert.Single(Descendants<Button>(view), b => Equals(b.Content, name)).IsEnabled));
+        }
+        finally { window.Close(); }
+
+        async Task SettleAsync() { await WpfTestHost.PumpAsync(); window.UpdateLayout(); await WpfTestHost.PumpAsync(); }
+        // 详情区（导出按钮所在的滚动区）里所有可操作的控件。
+        IEnumerable<Control> DetailInputs()
+        {
+            DependencyObject details = Assert.Single(Descendants<Button>(view), b => Equals(b.Content, "导出 CSV…"));
+            while (details is not ScrollViewer) details = VisualTreeHelper.GetParent(details);
+            return Descendants<Control>(details).Where(c => c is TextBox or ComboBox or CheckBox or Button
+                && c.TemplatedParent is not Control); // 不含下拉框、滚动条等模板内部的部件
+        }
+        static string Describe(Control c) => $"{c.GetType().Name} {(c as ContentControl)?.Content ?? (c as TextBox)?.ToolTip ?? (c as ComboBox)?.SelectedItem}";
+    });
+
     private static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject

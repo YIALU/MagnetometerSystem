@@ -59,6 +59,9 @@ public partial class DataPageViewModel : ObservableObject
 
     public bool IsSelectedDeleting => Sessions.SelectedSession is { } s && s.Id == Sessions.DeletingSessionId;
 
+    /// <summary>选中的会话可以导出和生成校正：没有正在删除，也不是上次没删完的会话。否则详情区只留“删除”可用。</summary>
+    public bool IsSelectedUsable => Sessions.CanUseSession(Sessions.SelectedSession);
+
     // 时长按 UTC 时刻计算，跨夏令时切换不会多或少一小时。
     public string SelectedDurationText => Sessions.SelectedSession is { } s
         ? s.Duration is { } duration ? FormatDuration(duration) : "进行中"
@@ -93,6 +96,7 @@ public partial class DataPageViewModel : ObservableObject
         OnPropertyChanged(nameof(IsSelectedLegacy));
         OnPropertyChanged(nameof(IsSelectedActive));
         OnPropertyChanged(nameof(IsSelectedDeleting));
+        OnPropertyChanged(nameof(IsSelectedUsable));
         OnPropertyChanged(nameof(SelectedDurationText));
         OnPropertyChanged(nameof(PlaybackBlockedReason));
         OpenSelectedPlaybackCommand.NotifyCanExecuteChanged();
