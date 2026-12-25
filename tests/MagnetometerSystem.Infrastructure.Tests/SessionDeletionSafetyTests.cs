@@ -150,7 +150,12 @@ public sealed class SessionDeletionSafetyTests : IAsyncLifetime
             holder.Kill(entireProcessTree: true);
             await holder.WaitForExitAsync();
         }
-        Assert.Equal(new SessionDeletionInfo(SessionActivity.Interrupted, 2), await _other.GetSessionDeletionInfoAsync(id));
+        // Windows 可能在进程退出后稍晚才放开文件；此前按正在使用处理。等待条件成立，超时仍未释放则失败。
+        var released = Stopwatch.StartNew();
+        SessionDeletionInfo info;
+        while ((info = await _other.GetSessionDeletionInfoAsync(id)).Activity == SessionActivity.InUse && released.Elapsed < TimeSpan.FromSeconds(20))
+            await Task.Delay(20);
+        Assert.Equal(new SessionDeletionInfo(SessionActivity.Interrupted, 2), info);
     }
 
     /// <summary>启动独立进程独占锁文件，返回时已持有。</summary>
