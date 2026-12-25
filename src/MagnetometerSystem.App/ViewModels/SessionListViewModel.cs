@@ -151,6 +151,13 @@ public partial class SessionListViewModel : ObservableObject
     [ObservableProperty]
     private long _activeSessionReadingCount;
 
+    // ---- 删除 ----
+    /// <summary>本窗口正在删除的会话；一次只删除一个。</summary>
+    [ObservableProperty] private string? _deletingSessionId;
+
+    /// <summary>删除进度说明；没有在删除时为 null。</summary>
+    [ObservableProperty] private string? _deletionStatus;
+
     // ---- 批量校正 ----
     [ObservableProperty]
     private ObservableCollection<OrthogonalityParams> _availableProfiles = new();

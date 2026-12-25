@@ -591,11 +591,17 @@ public class ManualCalibrationGuideTests
             var rows = UIElementAutomationPeer.CreatePeerForElement(grid).GetChildren();
             Assert.Equal(Enumerable.Range(1, 6).Select(n => $"第 {n} 面，已记录 0 / 8"), rows.Select(r => r.GetName()));
 
+            // 每一格外层的列表项与里面的按钮同名。
+            var cells = Assert.Single(rows[0].GetChildren(), c => c.GetClassName() == nameof(ItemsControl)).GetChildren();
+            Assert.Equal(vm.Guide.Slots.Take(8).Select(s => s.Description), cells.Select(c => c.GetName()));
+            Assert.StartsWith("第 1 点 · 头朝上 · 0°", cells[0].GetName());
+
             for (int point = 0; point < 9; point++)
             {
                 f.Hold(vm, Pose(point));
                 vm.RecordCurrentPointCommand.Execute(null);
             }
+            Assert.Contains("已记录", cells[0].GetName());
             Assert.Equal(["第 1 面，已记录 8 / 8", "第 2 面，已记录 1 / 8"], rows.Take(2).Select(r => r.GetName()));
             vm.UndoLastPointCommand.Execute(null);
             Assert.Equal("第 2 面，已记录 0 / 8", rows[1].GetName());

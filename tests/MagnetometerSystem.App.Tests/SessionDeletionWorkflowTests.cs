@@ -1,5 +1,9 @@
 using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
 using MagnetometerSystem.App.ViewModels;
+using MagnetometerSystem.App.Views;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
@@ -80,6 +84,112 @@ public class SessionDeletionWorkflowTests
         Assert.Empty(f.Sessions.Sessions);
         Assert.Single(f.Dialogs.Notifications);
     });
+
+    [Fact]
+    public Task DeletionInProgress_ShowsProgress_AndDisablesActionsOnThatSession() => RunAsync(async f =>
+    {
+        var id = await f.StartOtherAsync(20);
+        await f.Other.EndSessionAsync(id);
+        var other = await f.StartOtherAsync(5);
+        await f.Other.EndSessionAsync(other);
+        var storage = new GatedDeletion(f.Storage);
+        var repository = new SqliteCalibrationRepository(new DatabaseInitializer(f.DatabasePath));
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), f.Bus, new OrthogonalityCorrector(), repository, f.Dialogs);
+        using var playback = new HistoryPlaybackViewModel(storage, f.Bus, new OrthogonalityCorrector(), repository);
+        var page = new DataPageViewModel(sessions, playback, f.Bus);
+        var view = new DataPageView { DataContext = page };
+        var window = new Window { Content = view, Width = 1280, Height = 900, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
+        try
+        {
+            window.Show();
+            await sessions.RefreshSessionsCommand.ExecuteAsync(null);
+            sessions.SelectedSession = sessions.Sessions.Single(s => s.Id == id);
+            await SettleAsync();
+            Assert.Equal(new[] { true, true, true, true, true }, Actions());
+            f.Dialogs.ConfirmAnswer = true;
+
+            // 第一次失败：说明清掉，操作恢复。
+            storage.Release = NewGate();
+            var deleting = sessions.DeleteSessionCommand.ExecuteAsync(sessions.SelectedSession);
+            await storage.Started.Task;
+            await ShowsAsync("正在删除 另一窗口…可以继续采集和其他操作");
+            Assert.False(sessions.DeleteSessionCommand.CanExecute(sessions.SelectedSession));
+            Assert.Equal(new[] { false, false, false, false, false }, Actions());
+            Assert.False(page.OpenSelectedPlaybackCommand.CanExecute(null));
+            Assert.Contains("正在删除", page.PlaybackBlockedReason);
+            Assert.Empty(f.Dialogs.Notifications);
+
+            storage.Progress!.Report(new(true, 0, 40));
+            storage.Progress.Report(new(true, 1500, 4000));
+            await ShowsAsync("正在删除 另一窗口：改正结果已删 1,500 / 共 4,000 条，可以继续采集和其他操作");
+            storage.Progress.Report(new(false, 7, 20));
+            await ShowsAsync("正在删除 另一窗口：已删 7 / 共 20 条，可以继续采集和其他操作");
+
+            // 换到别的会话：可以导出和回放，进度仍在。
+            sessions.SelectedSession = sessions.Sessions.Single(s => s.Id == other);
+            await SettleAsync();
+            Assert.Equal(new[] { true, true, false, true, true }, Actions()); // 一次只删除一个会话
+            Assert.True(page.OpenSelectedPlaybackCommand.CanExecute(null));
+            Assert.NotNull(sessions.DeletionStatus);
+            sessions.SelectedSession = sessions.Sessions.Single(s => s.Id == id);
+
+            storage.Release.SetException(new IOException("disk I/O error"));
+            await deleting;
+            Assert.Contains("disk I/O error", Assert.Single(f.Dialogs.Notifications).Message);
+            storage.Progress.Report(new(false, 9, 20)); // 迟到的进度不能让说明重新出现
+            await SettleAsync();
+            Assert.Null(sessions.DeletionStatus);
+            Assert.Equal(new[] { true, true, true, true, true }, Actions());
+
+            // 第二次删完：说明清掉，会话从列表消失。
+            storage.Release = NewGate();
+            storage.Release.SetResult();
+            await sessions.DeleteSessionCommand.ExecuteAsync(sessions.SelectedSession);
+            await SettleAsync();
+            Assert.Null(sessions.DeletionStatus);
+            Assert.Equal(other, Assert.Single(sessions.Sessions).Id);
+            Assert.Single(f.Dialogs.Notifications);
+        }
+        finally { window.Close(); }
+
+        async Task SettleAsync() { await WpfTestHost.PumpAsync(); window.UpdateLayout(); await WpfTestHost.PumpAsync(); }
+        async Task ShowsAsync(string text)
+        {
+            await SettleAsync();
+            Assert.Equal(text, sessions.DeletionStatus);
+            Assert.Single(Descendants<TextBlock>(view), t => t.IsVisible && t.Text == text);
+        }
+        bool[] Actions() => new[] { "重命名", "编辑备注", "删除", "导出 CSV…", "生成校正数据" }
+            .Select(name => Assert.Single(Descendants<Button>(view), b => Equals(b.Content, name)).IsEnabled).ToArray();
+    });
+
+    private static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match) yield return match;
+            foreach (var nested in Descendants<T>(child)) yield return nested;
+        }
+    }
+
+    /// <summary>删除停在中途，由测试报告进度并决定何时失败或继续；放行后执行真实删除。</summary>
+    private sealed class GatedDeletion(IDataStorageService inner) : StorageDecorator(inner)
+    {
+        public TaskCompletionSource Release { get; set; } = NewGate();
+        public TaskCompletionSource Started { get; } = NewGate();
+        public IProgress<SessionDeletionProgress>? Progress { get; private set; }
+
+        public override async Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null)
+        {
+            Progress = progress;
+            Started.TrySetResult();
+            await Release.Task;
+            await base.DeleteSessionAsync(sessionId, expectedReadings, progress);
+        }
+    }
 
     [Fact]
     public Task LiveAcquisitionThroughSessionPage_ContinuesDuringLargeCorrectionSave() => RunAsync(async f =>

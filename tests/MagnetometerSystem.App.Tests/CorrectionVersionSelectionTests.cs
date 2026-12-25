@@ -148,7 +148,7 @@ public class CorrectionVersionSelectionTests
         public Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => throw new NotSupportedException();
         public Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string id, DateTime? startTime = null, DateTime? endTime = null) => throw new NotSupportedException();
         public Task<ReadingPage> GetReadingsPageAsync(string id, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit) => throw new NotSupportedException();
-        public Task DeleteSessionAsync(string id, long? expectedReadings = null) => throw new NotSupportedException();
+        public Task DeleteSessionAsync(string id, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null) => throw new NotSupportedException();
         public Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string id) => throw new NotSupportedException();
         public Task<SessionDeletionInfo> RecoverSessionAsync(string id) => throw new NotSupportedException();
         public Task UpdateSessionAsync(string id, string name, string? notes) => throw new NotSupportedException();

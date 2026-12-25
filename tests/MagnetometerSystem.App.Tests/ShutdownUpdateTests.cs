@@ -186,6 +186,37 @@ public class ShutdownUpdateTests
         Assert.Equal(0, fixture.Updates.ApplyCalls);
     });
 
+    [Fact]
+    public Task WindowClosesWithoutWaitingForSessionDeletion() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Settings.ReleaseSave.TrySetResult();
+        fixture.Main.CurrentView = null;
+        var id = await fixture.Storage.StartSessionAsync("历史", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
+        }, new ConnectionConfig());
+        await fixture.Storage.EndSessionAsync(id);
+        fixture.Window.ShowInTaskbar = false;
+        fixture.Window.ShowActivated = false;
+        fixture.Window.Left = -10000;
+        fixture.Window.Top = -10000;
+        fixture.Window.Show();
+
+        Task deletion;
+        using (var blocker = new SqliteConnection($"Data Source={fixture.DatabasePath}"))
+        {
+            // 占住写锁，让删除停在中途。
+            blocker.Open();
+            using var transaction = blocker.BeginTransaction();
+            deletion = fixture.Storage.DeleteSessionAsync(id);
+            fixture.Window.Close();
+            await WaitForAsync(() => !fixture.Window.IsVisible);
+            Assert.False(deletion.IsCompleted);
+        }
+        await deletion;
+    });
+
     private static TaskCompletionSource NewCompletion() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private static async Task WaitForAsync(Func<bool> predicate)
     {

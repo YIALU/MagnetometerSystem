@@ -71,6 +71,54 @@ public sealed class LargeSessionDeletionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Progress_CoversCorrectedResultsAndReadings_WithoutFlooding()
+    {
+        const int rows = 6_000;
+        var id = await CreateEndedSessionAsync(rows, corrected: true);
+        await SlowDownDeletesAsync(TimeSpan.FromSeconds(3), rows);
+        var progress = new RecordingProgress();
+
+        var elapsed = Stopwatch.StartNew();
+        var deletion = _other.DeleteSessionAsync(id, rows, progress);
+        var sawDeleting = false;
+        while (!deletion.IsCompleted)
+        {
+            // 已删掉一部分、会话锁仍被持有：说明正在删除，不能让用户“再次删除”。
+            if (!sawDeleting && progress.Reports.Any(p => p is { CorrectedResults: false, Deleted: > 0 and < rows }))
+            {
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(() => _live.GetReadingsAsync(id));
+                var text = (await _live.GetSessionsAsync()).Single(s => s.Id == id).ReadingsText;
+                if (deletion.IsCompleted) break;
+                Assert.Contains("正在删除", error.Message);
+                Assert.DoesNotContain("再次删除", error.Message);
+                Assert.Equal("正在删除", text);
+                sawDeleting = true;
+            }
+            await Task.Delay(10);
+        }
+        await deletion;
+
+        Assert.True(sawDeleting, "删除中途没有收到进度");
+        var reports = progress.Reports.ToArray();
+        Assert.Equal(reports.OrderByDescending(p => p.CorrectedResults).ThenBy(p => p.Deleted), reports);
+        foreach (var stage in reports.GroupBy(p => p.CorrectedResults))
+        {
+            Assert.All(stage, p => Assert.Equal(rows, p.Total));
+            Assert.Equal((0L, (long)rows), (stage.First().Deleted, stage.Last().Deleted));
+            Assert.Equal(stage.Count(), stage.Distinct().Count());
+        }
+        Assert.Equal(2, reports.GroupBy(p => p.CorrectedResults).Count());
+        Assert.True(reports.Length <= elapsed.ElapsedMilliseconds / 200 + 4, $"{elapsed.ElapsedMilliseconds} ms 内报告了 {reports.Length} 次");
+    }
+
+    /// <summary>在报告线程上直接记录，保留顺序。</summary>
+    private sealed class RecordingProgress : IProgress<SessionDeletionProgress>
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<SessionDeletionProgress> Reports { get; } = new();
+        public void Report(SessionDeletionProgress value) => Reports.Enqueue(value);
+    }
+
+    [Fact]
     public async Task InterruptedDeletion_IsMarkedUnreadable_AndResumesInAnotherInstance()
     {
         var id = await CreateEndedSessionAsync(3_000, corrected: true);

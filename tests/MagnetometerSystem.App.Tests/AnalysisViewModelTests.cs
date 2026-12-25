@@ -307,7 +307,7 @@ public class AnalysisViewModelTests
         public Task WaitForPendingWritesAsync(int timeoutMs = 5000) => inner.WaitForPendingWritesAsync(timeoutMs);
         public Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();
         public Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => inner.GetSessionsAsync();
-        public Task DeleteSessionAsync(string sessionId, long? expectedReadings = null) => inner.DeleteSessionAsync(sessionId, expectedReadings);
+        public Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null) => inner.DeleteSessionAsync(sessionId, expectedReadings, progress);
         public Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string sessionId) => inner.GetSessionDeletionInfoAsync(sessionId);
         public Task<SessionDeletionInfo> RecoverSessionAsync(string sessionId) => inner.RecoverSessionAsync(sessionId);
         public Task UpdateSessionAsync(string sessionId, string name, string? notes) => inner.UpdateSessionAsync(sessionId, name, notes);

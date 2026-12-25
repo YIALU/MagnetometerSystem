@@ -417,7 +417,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     });
 
     /// <inheritdoc />
-    public async Task DeleteSessionAsync(string sessionId, long? expectedReadings = null)
+    public async Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null)
     {
         await Task.Run(async () =>
         {
