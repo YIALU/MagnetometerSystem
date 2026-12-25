@@ -229,6 +229,7 @@ public class SqliteStorageServiceTests : IAsyncLifetime
         };
         await _service.SaveReadingsAsync(readings);
         await Task.Delay(1000);
+        await _service.EndSessionAsync(sessionId); // 正在采集的会话不能删除
 
         // Act
         await _service.DeleteSessionAsync(sessionId);
