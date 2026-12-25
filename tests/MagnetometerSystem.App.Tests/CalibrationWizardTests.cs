@@ -689,4 +689,167 @@ public class CalibrationWizardTests
         Assert.Contains("通道数不一致", vm.CollectionStatus);
         Assert.Equal(3, vm.CollectedSampleCount);
     });
+
+    private static string WriteCsv(Fixture f, string name, params string[] lines)
+    {
+        Directory.CreateDirectory(f.RawDir);
+        var path = Path.Combine(f.RawDir, name);
+        File.WriteAllLines(path, lines);
+        return path;
+    }
+
+    [Fact]
+    public Task CsvImport_ChecksHeaderUnitAgainstTheSelectedUnit() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.CurrentStep = 2;
+        vm.DataSource = CalibrationDataSource.File;
+        var path = WriteCsv(f, "export.csv", "Timestamp,X [nT],Y [nT],Z [nT]", "2026-01-01 08:00:00.000,1,2,3", "2026-01-01 08:00:01.000,4,5,6");
+
+        vm.FittingUnit = "uT";
+        vm.ImportCsvFile(path);
+        Assert.StartsWith("导入失败", vm.CollectionStatus);
+        Assert.Contains("nT", vm.CollectionStatus);
+        Assert.Contains("uT", vm.CollectionStatus);
+        Assert.Equal(0, vm.CollectedSampleCount);
+
+        vm.FittingUnit = "nT";
+        vm.ImportCsvFile(path);
+        AssertSamples(vm.CollectedData, [1, 2, 3], [4, 5, 6]);
+        Assert.Equal("nT", vm.CollectedUnit);
+
+        // 表头写明的不是磁场单位，或三轴单位不同：不能按所选单位套用。
+        foreach (var header in new[] { "X [V],Y [V],Z [V]", "X [nT],Y [uT],Z [nT]" })
+        {
+            vm.ImportCsvFile(WriteCsv(f, "units.csv", header, "7,8,9"));
+            Assert.StartsWith("导入失败", vm.CollectionStatus);
+            AssertSamples(vm.CollectedData, [1, 2, 3], [4, 5, 6]);
+        }
+    });
+
+    [Fact]
+    public Task CsvImport_NamesTheSkippedRowAndColumn() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.CurrentStep = 2;
+        vm.DataSource = CalibrationDataSource.File;
+        vm.FittingUnit = "nT";
+        vm.ImportCsvFile(WriteCsv(f, "missing.csv", "X,Y,Z,Temp", "1,,3,25", "1,2,3,25"));
+        AssertSamples(vm.CollectedData, [1, 2, 3]);
+        Assert.Contains("第 2 行缺少 Y（第 2 列）", vm.CollectionStatus);
+    });
+
+    [Fact]
+    public Task CsvImport_ExplainsWhyTheCollectionSidecarCannotBeImported() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        // 软件自己写出的手动采集记录：含重录和撤销。
+        await CollectManualAsync(f, Enumerable.Range(0, 3).Select(i => DistortedSample(i, 48)));
+        vm.UndoLastPointCommand.Execute(null);
+        vm.StopCollectingCommand.Execute(null);
+        var before = vm.CollectedData.ToArray();
+        var path = Assert.IsType<string>(vm.RawFilePath);
+
+        foreach (var file in new[] { path, WriteCsv(f, "stripped.csv", File.ReadAllLines(path).Where(l => !l.StartsWith('#')).ToArray()) })
+        {
+            vm.ImportCsvFile(file);
+            Assert.StartsWith("导入失败", vm.CollectionStatus);
+            Assert.Contains("校正采集的原始记录", vm.CollectionStatus);
+            Assert.Contains("撤销", vm.CollectionStatus);
+            Assert.Contains("已保存会话", vm.CollectionStatus);
+            Assert.Equal(before, vm.CollectedData);
+        }
+    });
+
+    // ---- 参考场强（Issue #36-25）----
+
+    [Fact]
+    public Task ReferenceField_FirstUnitSameUnitAndChangedUnit() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        List<double[]> samples = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+
+        // 第一次确定单位（选择文件单位）：旧数值不套用，并说明原来填的是什么。
+        vm.ReferenceFieldStrength = 50000;
+        vm.FittingUnit = "nT";
+        Assert.Null(vm.ReferenceFieldStrength);
+        Assert.Contains("参考场强", vm.CollectionStatus);
+        Assert.Contains("50000", vm.CollectionStatus);
+
+        // 重新填写后，同单位换批保留，不再提示。
+        vm.ReferenceFieldStrength = 48000;
+        vm.DataSource = CalibrationDataSource.File;
+        var path = WriteCsv(f, "same.csv", "x,y,z", "1,2,3", "4,5,6", "7,8,9");
+        vm.ImportCsvFile(path);
+        vm.ImportCsvFile(path);
+        Assert.Equal(48000, vm.ReferenceFieldStrength);
+        Assert.Equal("已从文件导入 3 个样本", vm.CollectionStatus);
+
+        // 改变单位：清空并说明。
+        vm.FittingUnit = "uT";
+        Assert.Equal(48000, vm.ReferenceFieldStrength);   // 样本仍是 nT，参考场强仍属于它
+        vm.ImportCsvFile(path);
+        Assert.Null(vm.ReferenceFieldStrength);
+        Assert.Contains("48000 nT", vm.CollectionStatus);
+    });
+
+    [Fact]
+    public Task ReferenceField_FirstUnitFromLiveCollectionIsReported() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.ReferenceFieldStrength = 50000;
+        vm.CurrentStep = 2;
+        await f.PrepareLiveAsync(3);
+        vm.StartCollectingCommand.Execute(null);
+        Assert.True(vm.IsCollecting, vm.CollectionStatus);
+        Assert.Null(vm.ReferenceFieldStrength);
+        Assert.Contains("参考场强", vm.CollectionStatus);
+        vm.StopCollectingCommand.Execute(null);
+    });
+
+    // ---- 断开重连（Issue #35-09）----
+
+    [Fact]
+    public Task ManualCollection_SurvivesReconnectAndUsesOnlyNewReadings() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        await CollectManualAsync(f, [[50, 50, 50]]);
+        for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading([100, 100, 100]));
+        Assert.True(vm.ManualState.HasEnoughBuffer);
+
+        f.Bus.PublishConnectionChanged(null);
+        f.Bus.PublishAcquisitionStopped();
+        Assert.False(vm.ManualState.HasEnoughBuffer);
+        Assert.Contains("已断开", vm.CollectionStatus);
+        vm.RecordCurrentPointCommand.Execute(null);
+        AssertSamples(vm.CollectedData, [50, 50, 50]);
+        Assert.True(vm.IsCollecting);
+
+        await f.PrepareLiveAsync(3);
+        f.Bus.PublishReading(Reading([200, 200, 200]));
+        vm.RecordCurrentPointCommand.Execute(null);
+        Assert.Equal(1, vm.CollectedSampleCount);
+        for (int i = 0; i < 9; i++) f.Bus.PublishReading(Reading([200, 200, 200]));
+        vm.RecordCurrentPointCommand.Execute(null);
+        AssertSamples(vm.CollectedData, [50, 50, 50], [200, 200, 200]);
+        vm.StopCollectingCommand.Execute(null);
+    });
+
+    [Fact]
+    public Task ManualCollection_NonFinitePointsDoNotBreakTheCoverageUpdate() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        // 第 6 点触发一次覆盖度估算；其中一点无效时不能抛异常，也不能显示“数据质量良好”。
+        await CollectManualAsync(f, Enumerable.Range(0, 6).Select(i => i == 2 ? [double.NaN, 1, 1] : DistortedSample(i, 6)));
+        Assert.Equal(6, f.Ortho.CollectedSampleCount);
+        Assert.InRange(f.Ortho.SphericityCoverage, 1, 100);
+        Assert.Contains("1 个样本含 NaN 或无穷大", f.Ortho.ValidationStatusText);
+        f.Ortho.StopCollectingCommand.Execute(null);
+    });
 }

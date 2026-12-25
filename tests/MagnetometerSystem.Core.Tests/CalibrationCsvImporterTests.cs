@@ -103,4 +103,84 @@ public class CalibrationCsvImporterTests
         Assert.Empty(result.Second);
         Assert.Equal(0, result.SkippedLines);
     }
+
+    // ---- 缺列时保持列位置（Issue #35-05）----
+
+    [Theory]
+    [InlineData(',')]
+    [InlineData('\t')]
+    [InlineData(';')]
+    public void EmptyAxisSkipsTheRowInsteadOfTakingTheNextColumn(char separator)
+    {
+        string Row(string text) => text.Replace(',', separator);
+        var result = CalibrationCsvImporter.Parse(
+            [Row("X,Y,Z,Temp"), Row("1,,3,25"), Row("1,2,,25"), Row(",2,3,25"), Row("4,5,6,25"), Row("7,8,9,")], dual: false);
+
+        AssertSamples(result.First, [4, 5, 6], [7, 8, 9]);   // 温度缺失不影响三轴
+        Assert.Equal(3, result.SkippedLines);
+    }
+
+    [Fact]
+    public void DualRowsNeverFillAnAxisFromTheOtherProbeOrTemperature()
+    {
+        var result = CalibrationCsvImporter.Parse(
+            ["X1,Y1,Z1,X2,Y2,Z2,Temp", "1,2,,4,5,6,25", "1,2,3,4,,6,25", "7,8,9,10,11,12,25"], dual: true);
+
+        AssertSamples(result.First, [1, 2, 3], [7, 8, 9]);
+        AssertSamples(result.Second, [10, 11, 12]);
+        Assert.Equal(1, result.SkippedLines);
+    }
+
+    [Fact]
+    public void WithoutHeaderMissingAxesDoNotShiftLaterColumns()
+    {
+        // 没有时间戳列：第一列为空或无法解析是缺 X，不能当成时间戳跳过后用温度补 Z。
+        var plain = CalibrationCsvImporter.Parse(
+            ["1,2,3,25", "4,5,6,25", "1,,3,25", ",2,3,25", "--,2,3,25"], dual: false);
+        AssertSamples(plain.First, [1, 2, 3], [4, 5, 6]);
+        Assert.Equal(3, plain.SkippedLines);
+
+        var timestamped = CalibrationCsvImporter.Parse(
+            ["2026-01-01 08:00:00,1,2,3,25", "2026-01-01 08:00:01,,2,3,25", "2026-01-01 08:00:02,1,2,,25"], dual: false);
+        AssertSamples(timestamped.First, [1, 2, 3]);
+        Assert.Equal(2, timestamped.SkippedLines);
+
+        var dual = CalibrationCsvImporter.Parse(["1,2,3,4,5,6,25", "1,2,,4,5,6,25"], dual: true);
+        AssertSamples(dual.First, [1, 2, 3]);
+        AssertSamples(dual.Second, [4, 5, 6]);
+    }
+
+    [Fact]
+    public void RowsAreSplitOnlyByTheHeaderSeparator()
+    {
+        // 小数逗号不能被拆成两列，把 5 当成 Y。
+        var result = CalibrationCsvImporter.Parse(["X;Y;Z", "1,5;2,5;3,5", "1;2;3"], dual: false);
+
+        AssertSamples(result.First, [1, 2, 3]);
+        Assert.Equal(1, result.SkippedLines);
+    }
+
+    [Fact]
+    public void NonFiniteValuesCountAsMissing()
+    {
+        var result = CalibrationCsvImporter.Parse(["x,y,z", "NaN,2,3", "1,Infinity,3", "1,2,3"], dual: false);
+
+        AssertSamples(result.First, [1, 2, 3]);
+        Assert.Equal(2, result.SkippedLines);
+    }
+
+    // ---- 表头带单位（Issue #36-20）----
+
+    [Fact]
+    public void HeaderUnitsAreIgnoredWhenLocatingAxes()
+    {
+        var single = CalibrationCsvImporter.Parse(
+            ["Timestamp,\"Temp, board [°C]\",X [nT],Y [nT],Z [nT]", "2026-01-01 08:00:00.000,25,1,2,3"], dual: false);
+        AssertSamples(single.First, [1, 2, 3]);
+
+        var dual = CalibrationCsvImporter.Parse(
+            ["Timestamp,X1 [uT],X2 [uT],Y1 [uT],Y2 [uT],Z1 [uT],Z2 [uT]", "t,1,4,2,5,3,6"], dual: true);
+        AssertSamples(dual.First, [1, 2, 3]);
+        AssertSamples(dual.Second, [4, 5, 6]);
+    }
 }

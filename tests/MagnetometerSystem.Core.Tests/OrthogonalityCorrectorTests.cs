@@ -274,4 +274,46 @@ public class OrthogonalityCorrectorTests
         Assert.Equal(200.0, batch.CorrectedReadings[0].ChannelValues[4], 6);
         Assert.Equal(300.0, batch.CorrectedReadings[0].ChannelValues[5], 6);
     }
+
+    // ---- 已含处理值的历史读数（Issue #36-15）----
+
+    private static MagnetometerReading Processed(double[]? original) => new()
+    {
+        Id = 42, SessionId = "session", Timestamp = new DateTime(2026, 1, 2, 3, 4, 5), SensorType = SensorType.Generic,
+        ChannelValues = [9, 20, 30, 24], OriginalChannelValues = original, IsOrthogonalityCorrected = true,
+    };
+
+    [Fact]
+    public async Task ReapplyingACorrection_StartsFromTheOriginalValues()
+    {
+        var parameters = new OrthogonalityParams { Unit = "nT", Offset = [1, 0, 0] };
+        var source = Processed([10, 20, 30, 25]);
+
+        var corrected = _corrector.ApplyToReading(parameters, null, source, [0, 1, 2]);
+        Assert.Equal([9d, 20, 30, 25], corrected.ChannelValues);   // 未选中的通道同样取原始值
+        Assert.Equal([10d, 20, 30, 25], corrected.OriginalChannelValues);
+        Assert.Equal((42L, "session", source.Timestamp), (corrected.Id, corrected.SessionId, corrected.Timestamp));
+        Assert.Equal([9d, 20, 30, 24], source.ChannelValues);
+
+        var batch = await new OrthogonalityCorrectionSnapshot(parameters, null, [0, 1, 2]).ApplyBatchAsync(_corrector, [source]);
+        var saved = Assert.Single(batch);
+        Assert.Equal([9d, 20, 30, 25], saved.CorrectedValues);
+        Assert.Equal((42L, "session", source.Timestamp), (saved.OriginalReadingId, saved.SessionId, saved.Timestamp));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ProcessedReadingWithoutOriginal_IsRejectedInsteadOfCorrectedTwice(bool ortho, bool calibrated)
+    {
+        var parameters = new OrthogonalityParams { Unit = "nT", Offset = [1, 0, 0] };
+        var source = Processed(null);
+        (source.IsOrthogonalityCorrected, source.IsCalibrated) = (ortho, calibrated);
+
+        var error = Assert.Throws<ArgumentException>(() => _corrector.ApplyToReading(parameters, null, source, [0, 1, 2]));
+        Assert.Contains("缺少原始值", error.Message);
+        error = await Assert.ThrowsAsync<ArgumentException>(() =>
+            new OrthogonalityCorrectionSnapshot(parameters, null, [0, 1, 2]).ApplyBatchAsync(_corrector, [source]));
+        Assert.Contains("缺少原始值", error.Message);
+    }
 }
