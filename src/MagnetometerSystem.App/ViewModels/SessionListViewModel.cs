@@ -592,20 +592,7 @@ public partial class SessionListViewModel : ObservableObject
 
         try
         {
-            var options = new ExportOptions
-            {
-                IncludeHeader = ExportIncludeHeader,
-                IncludeCalibratedData = ExportSource != ExportDataSource.Raw,
-                IncludeUnits = ExportIncludeUnits,
-                Source = ExportSource,
-                CorrectionProfileId = _correctionVersionSessionId == session.Id ? SelectedCorrectionVersion?.Id : null,
-                StartTime = ExportStartTime,
-                EndTime = ExportEndTime,
-                DecimalPlaces = ExportDecimalPlaces,
-                ChannelIndices = string.IsNullOrWhiteSpace(ExportChannelIndices) ? null : ParseIndices(ExportChannelIndices)
-            };
-
-            await _dataExporter.ExportAsync(session.Id, dialog.FileName, options);
+            await ExportToFileAsync(session, dialog.FileName);
 
             MessageBox.Show($"导出完成: {dialog.FileName}", "成功", MessageBoxButton.OK, MessageBoxImage.Information);
         }
@@ -613,6 +600,24 @@ public partial class SessionListViewModel : ObservableObject
         {
             MessageBox.Show($"导出失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    /// <summary>按当前导出设置写出会话。</summary>
+    internal async Task ExportToFileAsync(SessionInfo session, string filePath)
+    {
+        var options = new ExportOptions
+        {
+            IncludeHeader = ExportIncludeHeader,
+            IncludeCalibratedData = ExportSource != ExportDataSource.Raw,
+            IncludeUnits = ExportIncludeUnits,
+            Source = ExportSource,
+            CorrectionProfileId = _correctionVersionSessionId == session.Id ? SelectedCorrectionVersion?.Id : null,
+            StartTime = ExportStartTime,
+            EndTime = ExportEndTime,
+            DecimalPlaces = ExportDecimalPlaces,
+            ChannelIndices = string.IsNullOrWhiteSpace(ExportChannelIndices) ? null : ParseIndices(ExportChannelIndices)
+        };
+        await _dataExporter.ExportAsync(session.Id, filePath, options);
     }
 
     [RelayCommand]
@@ -694,42 +699,16 @@ public partial class SessionListViewModel : ObservableObject
 
         try
         {
-            // 1. 加载原始读数
-            var readings = await _storageService.GetReadingsAsync(session.Id);
-            if (readings.Count == 0)
+            var count = await CorrectAndExportAsync(session, snapshot, csvDialog.FileName);
+            if (count == 0)
             {
                 MessageBox.Show("会话中没有数据。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-            // 3. 批量应用校正（双三轴时传第二组）
-            var progress = new Progress<int>(processed =>
-            {
-                CorrectionProgress = processed;
-            });
-
-            var correctedReadings = await snapshot.ApplyBatchAsync(_orthogonalityCorrector, readings, progress);
-            // 保存前的整批复制也离开界面线程；写库由存储服务分批进行。
-            await Task.Run(() => _storageService.SaveCorrectedReadingsAsync(correctedReadings));
-            if (SelectedSession?.Id == session.Id)
-            {
-                await RefreshCorrectionVersionsAsync();
-                if (_correctionVersionSessionId == session.Id)
-                    SelectedCorrectionVersion = AvailableCorrectionVersions.FirstOrDefault(v => v.Id == snapshot.VersionId);
-            }
-
-            // 5. 导出 CSV 到用户选定的路径
-            await _dataExporter.ExportAsync(session.Id, csvDialog.FileName, new ExportOptions
-            {
-                Source = ExportDataSource.Corrected,
-                CorrectionProfileId = snapshot.VersionId,
-                IncludeUnits = true,
-                IncludeCalibratedData = true
-            });
-
             CorrectionProgress = 100;
             MessageBox.Show(
-                $"校正完成！\n处理 {correctedReadings.Count} 条数据。\n" +
+                $"校正完成！\n处理 {count} 条数据。\n" +
                 $"• 数据库：已保存到 corrected_readings 表\n" +
                 $"• 文件：{csvDialog.FileName}",
                 "成功",
@@ -744,6 +723,34 @@ public partial class SessionListViewModel : ObservableObject
         {
             IsCorrecting = false;
         }
+    }
+
+    /// <summary>读取原始读数、应用校正、保存结果并导出 CSV；返回处理的条数，会话没有数据时为 0 且不写文件。</summary>
+    internal async Task<int> CorrectAndExportAsync(SessionInfo session, OrthogonalityCorrectionSnapshot snapshot, string csvPath)
+    {
+        var readings = await _storageService.GetReadingsAsync(session.Id);
+        if (readings.Count == 0) return 0;
+
+        // 批量应用校正（双三轴时含第二组）
+        var progress = new Progress<int>(processed => CorrectionProgress = processed);
+        var correctedReadings = await snapshot.ApplyBatchAsync(_orthogonalityCorrector, readings, progress);
+        // 保存前的整批复制也离开界面线程；写库由存储服务分批进行。
+        await Task.Run(() => _storageService.SaveCorrectedReadingsAsync(correctedReadings));
+        if (SelectedSession?.Id == session.Id)
+        {
+            await RefreshCorrectionVersionsAsync();
+            if (_correctionVersionSessionId == session.Id)
+                SelectedCorrectionVersion = AvailableCorrectionVersions.FirstOrDefault(v => v.Id == snapshot.VersionId);
+        }
+
+        await _dataExporter.ExportAsync(session.Id, csvPath, new ExportOptions
+        {
+            Source = ExportDataSource.Corrected,
+            CorrectionProfileId = snapshot.VersionId,
+            IncludeUnits = true,
+            IncludeCalibratedData = true
+        });
+        return correctedReadings.Count;
     }
 
     private static int[] ParseIndices(string value)

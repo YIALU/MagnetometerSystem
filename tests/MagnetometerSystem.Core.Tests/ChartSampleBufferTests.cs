@@ -174,4 +174,25 @@ public class ChartSampleBufferTests
         await writer;
         Assert.Equal(1000, buffer.Count);
     }
+
+    /// <summary>时区由测试指定：钟面时间会回退或跳过一小时，相对时间仍按实际经过的 1 秒。</summary>
+    [Theory]
+    [InlineData("America/New_York", "2026-11-01T05:59:59Z")] // 01:59:59 之后是 01:00:00
+    [InlineData("America/New_York", "2026-03-08T06:59:59Z")] // 01:59:59 之后是 03:00:00
+    [InlineData("Asia/Shanghai", "2026-11-01T05:59:59Z")]
+    public void ElapsedTimeFollowsUtcAcrossDaylightSavingChanges(string zoneId, string firstUtc)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        var first = DateTime.Parse(firstUtc, null, System.Globalization.DateTimeStyles.AdjustToUniversal);
+        var buffer = new ChartSampleBuffer();
+        buffer.Reset(1, ["Bx"], ["nT"]);
+
+        foreach (var utc in new[] { first, first.AddSeconds(1) })
+            buffer.Append(new MagnetometerReading
+            {
+                Timestamp = TimeZoneInfo.ConvertTimeFromUtc(utc, zone), TimestampUtc = utc, ChannelValues = [1],
+            }.DeepClone()); // 总线给每个订阅者的是副本
+
+        Assert.Equal([0d, 1], buffer.Capture(0).Times);
+    }
 }
