@@ -115,7 +115,8 @@ public class SessionInfo
     /// <summary>
     /// 列表中显示的条数。<see cref="TotalReadings"/> 只在结束时更新，没有结束信息时不能显示成“0 条”。
     /// </summary>
-    public string ReadingsText => IsDeletionPending ? "删除未完成"
+    public string ReadingsText => IsDeleting ? "正在删除"
+        : IsDeletionPending ? "删除未完成"
         : EndedAt != null ? $"{TotalReadings:N0} 条"
         : IsCollecting ? "采集中" : "未正常结束";
 

@@ -32,7 +32,7 @@ Before deleting a session, the confirmation shows the number of readings actuall
 
 The reading count in the session list is written when a session ends normally. A session that did not end properly shows 未正常结束 and one being recorded shows 采集中; neither means that it is empty. Choosing Delete first shows the number of readings actually stored, and nothing is deleted before you confirm.
 
-Large sessions are deleted in batches, so recording and saving continue meanwhile. If deletion fails, or the application exits or loses power part-way, the session name and count are marked 删除未完成 (deletion unfinished). Its remaining data is incomplete and cannot be replayed, analysed, or exported. Choose Delete again to continue from where it stopped.
+Large sessions are deleted in batches, so recording and saving continue meanwhile. A very large session takes from tens of seconds to a few minutes; the number of rows deleted so far is shown above the session list (corrected results are deleted first). You can keep working, but that session cannot be replayed, exported, or changed, and another session cannot be deleted at the same time. If deletion fails, or the application exits or loses power part-way, the session name and count are marked 删除未完成 (deletion unfinished). Its remaining data is incomplete and cannot be replayed, analysed, or exported. Choose Delete again to continue from where it stopped.
 
 A separate device-storage download workflow is not implemented. The ZDZ Read Stored Data preset cannot be sent; custom commands and free HEX transmission also lack download isolation. CSV export of locally saved sessions remains available. See [device-storage download boundaries](协议校验与单位.md#设备存储下载边界) (Chinese).
 

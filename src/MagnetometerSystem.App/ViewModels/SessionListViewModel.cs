@@ -570,13 +570,27 @@ public partial class SessionListViewModel : ObservableObject
                     $"确定要删除会话 '{session.Name}' 及其 {info.ActualReadings} 条数据吗？此操作不可恢复。", "确认删除"))
                 return;
 
-            await _storageService.DeleteSessionAsync(session.Id, info.ActualReadings);
-            await RefreshSessionsAsync();
+            DeletionStatus = $"正在删除 {session.Name}…可以继续采集和其他操作";
+            DeletingSessionId = session.Id;
+            try
+            {
+                var progress = new Progress<SessionDeletionProgress>(p =>
+                {
+                    if (DeletingSessionId == session.Id) // 迟到的进度不再显示
+                        DeletionStatus = $"正在删除 {session.Name}：{(p.CorrectedResults ? "改正结果" : "")}已删 {p.Deleted:N0} / 共 {p.Total:N0} 条，可以继续采集和其他操作";
+                });
+                await _storageService.DeleteSessionAsync(session.Id, info.ActualReadings, progress);
+            }
+            finally
+            {
+                await RefreshSessionsAsync(); // 失败时可能已删掉一部分并标为“删除未完成”
+                DeletingSessionId = null;
+                DeletionStatus = null;
+            }
         }
         catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "删除会话 {SessionId} 未完成", session.Id);
-            await RefreshSessionsAsync(); // 可能已删掉一部分并标为“删除未完成”
             _dialogs.Notify($"删除会话失败: {ex.Message}", "错误");
         }
     }

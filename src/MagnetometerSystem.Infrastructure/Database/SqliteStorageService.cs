@@ -273,6 +273,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             SessionInfo session = MapRowToSession(row);
             // 不在这里统计条数：大库中每个未结束的会话都要扫描整段索引，开始采集前的列表刷新也会变慢。
             session.IsCollecting = session.EndedAt == null && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
+            session.IsDeleting = session.IsDeletionPending && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
             sessions.Add(session);
         }
 
@@ -433,7 +434,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 hold.DeleteFileOnRelease = true; // 会话已不存在
                 return;
             }
-            try { await DeleteMarkedSessionAsync(sessionId); }
+            try { await DeleteMarkedSessionAsync(sessionId, progress); }
             catch (Exception ex)
             {
                 throw new IOException($"会话没有删完，已标为“{DeletionPendingText}”，剩余数据不完整、不能使用。请再次删除，会从中断处继续。原因：{ex.Message}", ex);
@@ -494,11 +495,16 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     /// 占锁较短时加大，避免慢速磁盘上每次提交的固定开销拖长总时间。
     /// 数据删完后才删除会话行，删除标记随之级联清除。
     /// </summary>
-    private async Task DeleteMarkedSessionAsync(string sessionId)
+    private async Task DeleteMarkedSessionAsync(string sessionId, IProgress<SessionDeletionProgress>? progress)
     {
         const int minBatch = 100, maxBatch = 20_000;
+        var reportInterval = TimeSpan.FromMilliseconds(200);
         foreach (var table in new[] { "corrected_readings", "readings" })
         {
+            var corrected = table == "corrected_readings";
+            long done = 0, total = progress == null ? 0 : await CountRowsAsync(table, sessionId);
+            if (total > 0) progress!.Report(new(corrected, 0, total));
+            var sinceReport = System.Diagnostics.Stopwatch.StartNew();
             var batch = 1_000; // 两张表的行大小不同，各自从小批开始
             int deleted, limit;
             do
@@ -508,6 +514,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 var held = await WriteInTurnAsync(async (conn, tx) => deleted = await conn.ExecuteAsync(
                     $"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE session_id = @sessionId LIMIT @limit)",
                     new { sessionId, limit }, tx));
+                done += deleted;
+                if (total > 0 && deleted > 0 && (done >= total || sinceReport.Elapsed >= reportInterval))
+                {
+                    progress!.Report(new(corrected, done, total));
+                    sinceReport.Restart();
+                }
                 if (held.TotalMilliseconds < 250) batch = Math.Min(limit * 2, maxBatch);
                 else if (held.TotalMilliseconds > 750) batch = Math.Max((int)(limit * 500 / held.TotalMilliseconds), minBatch);
             } while (deleted == limit);
@@ -515,10 +527,19 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         await WriteInTurnAsync((conn, tx) => conn.ExecuteAsync("DELETE FROM sessions WHERE id = @sessionId", new { sessionId }, tx));
     }
 
-    private static async Task ThrowIfDeletionPendingAsync(SqliteConnection conn, SqliteTransaction tx, string sessionId)
+    private async Task<long> CountRowsAsync(string table, string sessionId)
+    {
+        using var conn = new SqliteConnection(_dbInit.ConnectionString);
+        await conn.OpenAsync();
+        return await conn.ExecuteScalarAsync<long>($"SELECT COUNT(*) FROM {table} WHERE session_id = @sessionId", new { sessionId });
+    }
+
+    private async Task ThrowIfDeletionPendingAsync(SqliteConnection conn, SqliteTransaction tx, string sessionId)
     {
         if (await conn.ExecuteScalarAsync<long>("SELECT EXISTS(SELECT 1 FROM session_deletions WHERE session_id = @sessionId)", new { sessionId }, tx) != 0)
-            throw new InvalidOperationException($"该会话{DeletionPendingText}，剩余数据不完整，不能使用。请在数据页再次删除。");
+            throw new InvalidOperationException(DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, sessionId)
+                ? "该会话正在删除，剩余数据不完整，不能使用。"
+                : $"该会话{DeletionPendingText}，剩余数据不完整，不能使用。请在数据页再次删除。");
     }
 
     private DatabaseLocks.Hold HoldIdleSession(string sessionId)
