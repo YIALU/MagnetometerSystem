@@ -7,7 +7,15 @@ namespace MagnetometerSystem.Core.Protocol;
 
 public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
 {
-    private readonly ByteRingBuffer _ringBuffer = new(131072);
+    /// <summary>单行上限，不含行尾的分行字节。</summary>
+    private const int MaxLineLength = 131072;
+    /// <summary>调用方一直不取数时，未处理数据的上限；正常每次收包后都会取尽，只剩不足一行。</summary>
+    private const int MaxPendingBytes = 32 * MaxLineLength;
+    // 留出一次 TCP 读取（16 KiB）的余量：最长的行跨块时也不必扩容。
+    private readonly ByteRingBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
+    private readonly byte _lineEnd;
+    /// <summary>当前行已因超长（或缓冲溢出）丢弃开头：直到行尾的剩余字节都属于它，不能当成新的一行。</summary>
+    private bool _discardingLine;
     private readonly ProtocolConfig _config;
     private int _remainingHeaderLines;
     public long RejectedFrameCount { get; private set; }
@@ -19,6 +27,8 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         ArgumentNullException.ThrowIfNull(config);
         _config = ProtocolConfig.FromJson(config.ToJson())!;
         _config.Validate();
+        // CRLF 配置兼容只发送 LF 的旧设备；CR 单独分帧也可显式配置。
+        _lineEnd = _config.AsciiLineEnding == "\r" ? (byte)'\r' : (byte)'\n';
         Reset();
     }
 
@@ -28,13 +38,16 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         if (offset > data.Length - count) throw new ArgumentOutOfRangeException(nameof(count));
-        if (count > _ringBuffer.FreeSpace)
+        // 只在调用方不取数时才会到达上限：丢弃旧数据，内存占用不超过上限加一次收包。
+        if (_ringBuffer.Count > MaxPendingBytes)
         {
-            Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未成行的数据");
+            _discardingLine = _ringBuffer.Peek(_ringBuffer.Count - 1) != _lineEnd;
+            _remainingHeaderLines = 0;
+            Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未处理的数据");
             _ringBuffer.Clear();
-            Reject("接收缓冲区溢出，已丢弃不完整报文");
-            if (count > _ringBuffer.Capacity) { offset += count - _ringBuffer.Capacity; count = _ringBuffer.Capacity; }
+            Reject("接收缓冲区溢出，已丢弃未处理的数据");
         }
+        _ringBuffer.EnsureFreeSpace(count);
         _ringBuffer.Write(data, offset, count);
     }
 
@@ -43,8 +56,22 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         reading = null;
         while (true)
         {
-            // CRLF 配置兼容只发送 LF 的旧设备；CR 单独分帧也可显式配置。
-            int end = _ringBuffer.IndexOf(_config.AsciiLineEnding == "\r" ? (byte)'\r' : (byte)'\n');
+            int end = _ringBuffer.IndexOf(_lineEnd);
+            if (_discardingLine)
+            {
+                int rest = end < 0 ? _ringBuffer.Count : end + 1;
+                Records.Skipped(rest, "超长行的剩余部分，丢弃");
+                _ringBuffer.Skip(rest);
+                if (end < 0) return false;
+                _discardingLine = false;
+                continue;
+            }
+            // 行尾未到时按已收到的长度判断，与整行一次收到时的结论相同，因此结果不受拆块方式影响。
+            if ((end < 0 ? _ringBuffer.Count : end) > MaxLineLength)
+            {
+                RejectOversizedLine(end);
+                continue;
+            }
             if (end < 0) return false;
             var bytes = _ringBuffer.ReadBytes(end + 1);
             var line = Encoding.ASCII.GetString(bytes).Trim('\r', '\n', ' ');
@@ -114,10 +141,25 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     private static bool TryValue(string text, out double value) =>
         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && double.IsFinite(value);
     private void Reject(string message) { RejectedFrameCount++; LastError = message; }
+
+    /// <summary>超长行只计一次异常；行尾未到时先丢弃已收到的部分，其余部分到达后继续丢弃。</summary>
+    private void RejectOversizedLine(int end)
+    {
+        if (_remainingHeaderLines > 0) _remainingHeaderLines--;
+        int length = end < 0 ? _ringBuffer.Count : end + 1;
+        var preview = new byte[256];
+        for (int i = 0; i < preview.Length; i++) preview[i] = _ringBuffer.Peek(i);
+        var problem = $"单行超过 {MaxLineLength} 字节";
+        Reject($"ASCII 报文{problem}，整行已丢弃");
+        Records.Rejected(length, problem, preview, hex: false);
+        _ringBuffer.Skip(length);
+        _discardingLine = end < 0;
+    }
     private static string Clip(string text) => text.Length <= 16 ? text : text[..16] + "…";
     public void Reset()
     {
         _ringBuffer.Clear();
+        _discardingLine = false;
         _remainingHeaderLines = Math.Max(_config.AsciiSkipLines, _config.AsciiHasHeader ? 1 : 0);
     }
 }
