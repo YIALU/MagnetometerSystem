@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
@@ -82,6 +83,12 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private IReadOnlyList<LiveStatisticsRow> _statisticsRows = [];
     private DateTime _lastStatisticsRowsUpdate = DateTime.MinValue;
+    // 因为 0.5 s 间隔还没有显示的最新统计；之后没有新数据时由定时器补上。
+    private IReadOnlyList<LiveStatisticsRow>? _pendingStatisticsRows;
+
+    // 定时刷新只在有新内容时取数和重绘：缓冲的版本与上次画出的不同，或有人要求重画。
+    private long _shownVersion = -1;
+    private bool _redrawRequested;
 
 
     [ObservableProperty]
@@ -188,7 +195,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     // ---- 绘图 ----
     // 视图模型只算每帧要画的内容；ScottPlot 控件由视图持有，视图的绘图器（Views/Charting/ChartRenderer）订阅这些事件来画。
 
-    /// <summary>每次刷新算好的一帧。没有订阅者（视图未加载）时不计算曲线，只更新数值与统计。</summary>
+    /// <summary>每次刷新算好的一帧。没有订阅者（视图未加载或不可见）时不计算曲线，只更新数值与统计。</summary>
     public event Action<ChartFrame>? FrameReady;
 
     /// <summary>新一次采集开始：清空单图并换回默认的坐标轴标题。</summary>
@@ -229,6 +236,10 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         Interval.PropertyChanged += OnIntervalPropertyChanged;
         Offsets = new DisplayOffsetViewModel(ChannelConfigs, ComputedChannels, _samples, _computedEvaluator, _displayPipeline,
             CurrentDisplayedSamples, autoScaleY => { if (autoScaleY) AutoScaleY = true; RefreshPlot(); });
+
+        // 晚到的通道、恢复通道顺序、增删计算通道：单图没有其他刷新来源。
+        ChannelConfigs.CollectionChanged += OnCurveListChanged;
+        ComputedChannels.CollectionChanged += OnCurveListChanged;
 
         _dataBus.ProcessedReadingReceived += OnReadingReceived;
         _dataBus.AcquisitionStarted += OnAcquisitionStarted;
@@ -295,7 +306,9 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             // 关闭向导面板
             Wizard.Close();
 
+            _pendingStatisticsRows = null;
             ChartStarted?.Invoke();
+            RequestRedraw(); // 上面清空了单图；在此之前到达并画过的读数要重新画出
             _renderTimer.Start();
 
             // 恢复图表顺序
@@ -330,7 +343,18 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             });
     }
 
+    /// <summary>立即取数并重绘，不管有没有新数据。</summary>
     public void RefreshPlot() => OnRenderTick(null, EventArgs.Empty);
+
+    /// <summary>让下一次定时刷新重绘一次，即使没有新数据；暂停或断开时不重绘。</summary>
+    public void RequestRedraw() => _redrawRequested = true;
+
+    /// <summary>通道或计算通道增删、换序：定时刷新会合并重绘；暂停或断开时没有定时刷新，立即重绘。</summary>
+    private void OnCurveListChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_renderTimer.IsEnabled && !IsPaused) RequestRedraw();
+        else RefreshPlot();
+    }
 
     /// <summary>区间选择用的原始值：暂停时取冻结的画面（实时缓冲可能已覆盖画面上的点），否则取当前缓冲。</summary>
     private ChartRawSnapshot SnapshotShownRaw() => _pausedData is { } paused
@@ -347,7 +371,19 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
 
     private void OnRenderTick(object? sender, EventArgs e)
     {
-        if (IsPaused && sender is not null) return;
+        bool fromTimer = sender is not null;
+        if (fromTimer && IsPaused) return;
+        long version = _samples.Version; // 必须在取数之前读
+        if (fromTimer && !_redrawRequested && version == _shownVersion)
+        {
+            ShowPendingStatisticsRows();
+            return;
+        }
+        DrawFrame(version, fromTimer);
+    }
+
+    private void DrawFrame(long version, bool fromTimer)
+    {
         RefreshCount++;
         var (times, channelData, rawData, totalCount) = _pausedData ?? CapturePlotData();
         int channelCount = Layout.Count;
@@ -368,6 +404,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
                 FrameCount++;
                 noData(ChartFrame.NoData(IsMultiPlotMode));
             }
+            MarkShown(version);
             return;
         }
 
@@ -390,7 +427,15 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
                 ChannelConfigs, ComputedChannels));
         }
 
-        UpdateStatistics(times, rawData, startIdx, count);
+        UpdateStatistics(times, rawData, startIdx, count, fromTimer);
+        MarkShown(version);
+    }
+
+    /// <summary>画完才记下版本：中途出错时下一次定时刷新会再试。暂停时画的是冻结的数据，不算画过当前版本。</summary>
+    private void MarkShown(long version)
+    {
+        _redrawRequested = false;
+        if (_pausedData is null) _shownVersion = version;
     }
 
     /// <summary>当前时间窗口在缓冲中的起点（窗口为 0 表示全部）。</summary>
@@ -403,9 +448,10 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         return 0;
     }
 
-    private void UpdateStatistics(double[] times, double[][] channelData, int startIdx, int count)
+    private void UpdateStatistics(double[] times, double[][] channelData, int startIdx, int count, bool fromTimer)
     {
         var layout = Layout;
+        _pendingStatisticsRows = null;
         if (count <= 0 || layout.Count <= 0) { StatisticsText = ""; StatisticsRows = []; return; }
 
         var statConfig = StatisticsConfig;
@@ -413,13 +459,21 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             .Compute(times, channelData, layout.Count, layout.Names, startIdx, count, statConfig.WindowSeconds)
             .Select(s => new LiveStatisticsRow(s.Stats, layout.Units.ElementAtOrDefault(s.ChannelIndex) ?? "", s.Count))
             .ToList();
-        var now = DateTime.UtcNow;
-        if ((now - _lastStatisticsRowsUpdate).TotalMilliseconds >= 500 || rows.Count != StatisticsRows.Count)
-        {
-            _lastStatisticsRowsUpdate = now;
-            StatisticsRows = rows;
-        }
+        // 只限制定时刷新的更新频率；改设置、暂停、断开等直接触发的刷新之后可能不再有定时刷新，立即更新。
+        _pendingStatisticsRows = rows;
+        if (!fromTimer || rows.Count != StatisticsRows.Count) _lastStatisticsRowsUpdate = DateTime.MinValue;
+        ShowPendingStatisticsRows();
         StatisticsText = "原始数据  ·  " + string.Join("  |  ", rows.Select(r => r.Stats.Format(statConfig)));
+    }
+
+    /// <summary>距上次更新满 0.5 s 时显示最新统计。</summary>
+    private void ShowPendingStatisticsRows()
+    {
+        var now = DateTime.UtcNow;
+        if (_pendingStatisticsRows is not { } rows || (now - _lastStatisticsRowsUpdate).TotalMilliseconds < 500) return;
+        _lastStatisticsRowsUpdate = now;
+        _pendingStatisticsRows = null;
+        StatisticsRows = rows;
     }
 
     [RelayCommand]
@@ -457,6 +511,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         DataPointCount = 0;
         StatisticsText = "暂无数据";
         StatisticsRows = [];
+        _pendingStatisticsRows = null;
         Interval.ClearIntervalSelection();
         _pausedData = IsPaused ? CapturePlotData(includeAll: true) : null;
         foreach (var config in ChannelConfigs) config.LatestValue = "—";

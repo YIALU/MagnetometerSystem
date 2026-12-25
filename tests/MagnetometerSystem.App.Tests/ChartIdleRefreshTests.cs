@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.App.Views;
 using MagnetometerSystem.Core.Models;
@@ -271,9 +270,10 @@ public class ChartIdleRefreshTests(ITestOutputHelper output)
     });
 
     [Theory]
-    [InlineData(0)]   // “全部”：滚轮不改变时间窗口
-    [InlineData(30)]
-    public Task BuiltInPlotZoomIsStillCorrectedWhenThereIsNoNewData(double window) => WpfTestHost.RunAsync(async () =>
+    [InlineData(0, true)]   // “全部”：滚轮不改变时间窗口
+    [InlineData(30, true)]
+    [InlineData(30, false)] // 右键拖动缩放后松开
+    public Task BuiltInPlotZoomIsStillCorrectedWhenThereIsNoNewData(double window, bool wheel) => WpfTestHost.RunAsync(async () =>
     {
         using var chart = await ChartWindow.OpenAsync();
         chart.Vm.TimeWindowSeconds = window;
@@ -282,12 +282,13 @@ public class ChartIdleRefreshTests(ITestOutputHelper output)
         await Task.Delay(200);
         var limits = chart.Plot.Axes.GetLimits();
 
-        // ScottPlot 自带的缩放先处理滚轮，曲线范围仍由时间窗口决定。
-        var surface = FindVisualChild<SkiaSharp.Views.WPF.SKElement>(chart.Current.Renderer.SinglePlot)!;
-        chart.Wheel(surface, 120);
-        if (window == 0) Assert.NotEqual(limits.Left, chart.Plot.Axes.GetLimits().Left);
-        chart.Wheel(surface, -120);
-        chart.Wheel(surface, 120);
+        // ScottPlot 先按自带的缩放改坐标轴（屏幕外没有真实鼠标位置，直接交给它的输入处理器），曲线范围仍由时间窗口决定。
+        var control = chart.Current.Renderer.SinglePlot;
+        var data = chart.Plot.RenderManager.LastRender.DataRect;
+        control.UserInputProcessor.Process(new ScottPlot.Interactivity.UserActions.MouseWheelUp(data.Center));
+        Assert.NotEqual(limits.Left, chart.Plot.Axes.GetLimits().Left);
+        if (wheel) chart.Wheel(control, 120);
+        else control.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Right) { RoutedEvent = UIElement.MouseUpEvent });
         double left = window > 0 ? 60 - chart.Vm.TimeWindowSeconds : limits.Left;
         await WaitUntilAsync(() => Math.Abs(chart.Plot.Axes.GetLimits().Left - left) < 1e-6
             && Math.Abs(chart.Plot.Axes.GetLimits().Right - 60) < 1e-6, "滚轮后仍显示时间窗口的范围");
@@ -301,14 +302,6 @@ public class ChartIdleRefreshTests(ITestOutputHelper output)
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), "等待超时：" + what);
             await Task.Delay(10);
         }
-    }
-
-    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
-    {
-        if (parent is T match) return match;
-        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
-            if (FindVisualChild<T>(VisualTreeHelper.GetChild(parent, i)) is { } found) return found;
-        return null;
     }
 
     /// <summary>屏幕外窗口中的曲线视图，已开始两通道采集，刷新定时器照常运行。</summary>

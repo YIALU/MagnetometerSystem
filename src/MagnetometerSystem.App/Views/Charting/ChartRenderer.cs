@@ -19,6 +19,7 @@ public sealed class ChartRenderer : IDisposable
     private static readonly Color OverlayMuted = Color.FromHex("#66726E");
 
     private RealtimeChartViewModel? _vm;
+    private bool _drawing;
     private readonly List<WpfPlot> _multiPlots = new();
     // 单图的单位轴：第一个单位用左轴，其余各加一条右轴；下次绘制先去掉上次加的右轴。
     private readonly Dictionary<string, IYAxis> _unitAxes = new();
@@ -41,10 +42,30 @@ public sealed class ChartRenderer : IDisposable
     {
         Detach();
         _vm = vm;
-        vm.FrameReady += Render;
         vm.ChartStarted += OnChartStarted;
         vm.ChartCleared += OnChartCleared;
-        vm.OverlaysChanged += RefreshOverlays;
+        SetDrawing(true);
+    }
+
+    /// <summary>
+    /// 图不可见时停止画曲线和叠加层，视图模型也就不再计算它们；换源和清空仍然处理，恢复时不会留下旧曲线。
+    /// 恢复后由调用方刷新一次曲线。
+    /// </summary>
+    public void SetDrawing(bool drawing)
+    {
+        if (_vm is not { } vm || drawing == _drawing) return;
+        _drawing = drawing;
+        if (drawing)
+        {
+            vm.FrameReady += Render;
+            vm.OverlaysChanged += RefreshOverlays;
+            RefreshOverlays();
+        }
+        else
+        {
+            vm.FrameReady -= Render;
+            vm.OverlaysChanged -= RefreshOverlays;
+        }
     }
 
     /// <summary>不再画：解除订阅，丢掉多图和叠加层记录。</summary>
@@ -52,10 +73,9 @@ public sealed class ChartRenderer : IDisposable
     {
         if (_vm is { } vm)
         {
-            vm.FrameReady -= Render;
+            SetDrawing(false);
             vm.ChartStarted -= OnChartStarted;
             vm.ChartCleared -= OnChartCleared;
-            vm.OverlaysChanged -= RefreshOverlays;
             _vm = null;
         }
         _multiPlots.Clear();

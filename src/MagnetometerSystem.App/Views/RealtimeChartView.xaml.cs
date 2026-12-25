@@ -20,6 +20,7 @@ public partial class RealtimeChartView : UserControl
         _renderer = new ChartRenderer(WpfPlot1);
         AttachInteraction(WpfPlot1);
         Unloaded += OnUnloaded;
+        IsVisibleChanged += (_, _) => UpdateDrawing();
     }
 
     /// <summary>这个视图的绘图器（测试用）。</summary>
@@ -33,6 +34,9 @@ public partial class RealtimeChartView : UserControl
             DetachViewModel();
             _boundViewModel = vm;
             _renderer.Attach(vm);
+            _window = System.Windows.Window.GetWindow(this);
+            if (_window != null) _window.StateChanged += OnWindowStateChanged;
+            _renderer.SetDrawing(IsShown);
             ChartFontHelper.Apply(WpfPlot1.Plot);
             vm.PropertyChanged += OnViewModelPropertyChanged;
             vm.ChannelConfigs.CollectionChanged += OnChannelConfigsChanged;
@@ -54,6 +58,20 @@ public partial class RealtimeChartView : UserControl
 
     private void OnUnloaded(object sender, System.Windows.RoutedEventArgs e) => DetachViewModel();
 
+    // 切到别的页面或页面内折叠时 IsVisible 为 false；窗口最小化时它仍是 true，需要另看窗口状态。
+    private System.Windows.Window? _window;
+    private bool IsShown => IsVisible && _window?.WindowState != System.Windows.WindowState.Minimized;
+
+    private void OnWindowStateChanged(object? sender, EventArgs e) => UpdateDrawing();
+
+    /// <summary>看不见时不画；重新可见时立即画出最新内容，不等下一次定时刷新（暂停、断开时也没有定时刷新）。</summary>
+    private void UpdateDrawing()
+    {
+        if (_boundViewModel is not { } vm) return;
+        _renderer.SetDrawing(IsShown);
+        if (IsShown) vm.RefreshPlot();
+    }
+
     private void DetachViewModel()
     {
         if (_boundViewModel is not { } vm) return;
@@ -66,6 +84,8 @@ public partial class RealtimeChartView : UserControl
         foreach (var cfg in _subscribedComputed) cfg.PropertyChanged -= OnComputedPropertyChanged;
         _subscribedChannels.Clear();
         _subscribedComputed.Clear();
+        if (_window != null) _window.StateChanged -= OnWindowStateChanged;
+        _window = null;
         // 卸载后这些图不再显示：绘图器解除订阅并丢掉多图和叠加层记录，旧图及其数据不再被视图模型留住。
         _renderer.Detach();
         _boundViewModel = null;
@@ -251,6 +271,9 @@ public partial class RealtimeChartView : UserControl
         plot.PreviewMouseMove += OnPlotMouseMove;
         plot.PreviewMouseLeftButtonUp += OnPlotMouseUp;
         plot.MouseLeave += OnPlotMouseLeave;
+        // ScottPlot 自带的右键 / 中键 / 滚轮 / 键盘缩放平移会改坐标轴；没有新数据时也要重绘一次，恢复时间窗口和 Y 轴设定的范围。
+        plot.MouseUp += (_, _) => _boundViewModel?.RequestRedraw();
+        plot.KeyUp += (_, _) => _boundViewModel?.RequestRedraw();
     }
 
     private static double PlotSeconds(ScottPlot.WPF.WpfPlot plot, MouseEventArgs e) =>
@@ -271,6 +294,7 @@ public partial class RealtimeChartView : UserControl
         var seconds = PlotSeconds(plot, e);
         if (_dragOrigin is not null) vm.UpdatePlotSelection(seconds);
         vm.SetHoverTime(seconds);
+        if (e.RightButton == MouseButtonState.Pressed || e.MiddleButton == MouseButtonState.Pressed) vm.RequestRedraw();
     }
 
     private void OnPlotMouseUp(object sender, MouseButtonEventArgs e)
@@ -310,6 +334,7 @@ public partial class RealtimeChartView : UserControl
         {
             vm.ZoomTimeWindow(factor);
         }
+        vm.RequestRedraw(); // 时间窗口为“全部”等情况下上面不改设置，但 ScottPlot 已先按滚轮缩放过
 
         e.Handled = true;
     }

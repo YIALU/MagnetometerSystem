@@ -37,6 +37,7 @@ public sealed class ChartSampleBuffer
     private CircularBuffer<double>[] _raw = [];
     private DateTime _startUtc;
     private ChartChannelLayout _layout = ChartChannelLayout.Empty;
+    private long _version;
 
     public ChartSampleBuffer(int capacity = DefaultCapacity)
     {
@@ -48,6 +49,15 @@ public sealed class ChartSampleBuffer
     public ChartChannelLayout Layout
     {
         get { lock (_lock) return _layout; }
+    }
+
+    /// <summary>
+    /// 数据版本：每次追加、清空或重新开始都会增加。先读版本再复制数据，之后版本没变就说明没有新数据；
+    /// 两步之间到达的读数会让版本与记下的不同，不会被漏掉。
+    /// </summary>
+    public long Version
+    {
+        get { lock (_lock) return _version; }
     }
 
     /// <summary>缓冲中的点数。</summary>
@@ -103,6 +113,7 @@ public sealed class ChartSampleBuffer
                     Enumerable.Range(0, needed).Select(i => old.Units.ElementAtOrDefault(i) ?? "").ToArray());
             }
 
+            _version++;
             _times.Add(elapsed);
             var rawValues = reading.OriginalChannelValues ?? reading.ChannelValues;
             for (int i = 0; i < _display.Length; i++)
@@ -191,6 +202,7 @@ public sealed class ChartSampleBuffer
 
     private void ClearData()
     {
+        _version++;
         _times.Clear();
         for (int i = 0; i < _display.Length; i++)
         {

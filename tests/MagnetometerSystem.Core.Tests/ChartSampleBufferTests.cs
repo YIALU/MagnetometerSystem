@@ -116,6 +116,26 @@ public class ChartSampleBufferTests
     }
 
     [Fact]
+    public void VersionChangesWithEveryDataChangeAndNotWhenReading()
+    {
+        var buffer = new ChartSampleBuffer(capacity: 2);
+        var seen = new HashSet<long> { buffer.Version };
+        buffer.Reset(1, ["Bx"], ["nT"]);
+        Assert.True(seen.Add(buffer.Version));
+        // 缓冲满了以后点数不再变化，版本仍要变化。
+        for (int i = 0; i < 4; i++)
+        {
+            buffer.Append(Reading(i, [i]));
+            Assert.True(seen.Add(buffer.Version));
+        }
+        buffer.Capture(0);
+        buffer.SnapshotRaw();
+        Assert.False(seen.Add(buffer.Version));
+        buffer.Clear();
+        Assert.True(seen.Add(buffer.Version));
+    }
+
+    [Fact]
     public void SnapshotsCopyTheWholeBuffer()
     {
         var buffer = new ChartSampleBuffer();
