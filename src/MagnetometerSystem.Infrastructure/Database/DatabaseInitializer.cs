@@ -101,7 +101,49 @@ public class DatabaseInitializer
         if (hasProfileUnit == 0)
             await connection.ExecuteAsync("ALTER TABLE orthogonality_profiles ADD COLUMN unit TEXT NOT NULL DEFAULT '';");
 
+        await EnsureCorrectionIndexAsync(connection);
+
         _initialized = true;
+    }
+
+    private const string CorrectionIndexName = "idx_corrected_version_reading";
+
+    /// <summary>旧库补建索引前调用，用于在界面上说明正在做什么；在调用 <see cref="InitializeAsync"/> 的线程上触发。</summary>
+    public Action<string>? UpgradeStarting { get; set; }
+
+    /// <summary>索引推迟或建立失败的说明；无事发生时为 null。由启动流程写日志。</summary>
+    public string? UpgradeNotice { get; private set; }
+
+    /// <summary>
+    /// 改正结果的三列索引。空表直接建立；旧库已有数据时可能较慢，只在没有其他实例运行、没有会话在采集时补建，
+    /// 并离开调用线程。索引只影响速度，推迟或失败都不影响使用，下次启动再建；中途退出由 SQLite 回滚。
+    /// </summary>
+    private async Task EnsureCorrectionIndexAsync(SqliteConnection connection)
+    {
+        const string sql = $"CREATE INDEX IF NOT EXISTS {CorrectionIndexName} ON corrected_readings(session_id, correction_profile_id, original_reading_id);";
+        if (await connection.ExecuteScalarAsync<long>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=@CorrectionIndexName", new { CorrectionIndexName }) > 0) return;
+        try
+        {
+            if (await connection.ExecuteScalarAsync<long>("SELECT EXISTS(SELECT 1 FROM corrected_readings)") == 0)
+            {
+                await connection.ExecuteAsync(sql);
+                return;
+            }
+            using var hold = AnotherInstanceRunning ? null : DatabaseLocks.TryHoldUpgrade(_dbPath);
+            if (hold == null)
+            {
+                UpgradeNotice = "另有程序实例在运行，改正结果索引推迟到下次单独启动时建立";
+                return;
+            }
+            UpgradeStarting?.Invoke("正在升级数据库索引，历史改正结果较多时可能需要几分钟…");
+            await Task.Run(() => connection.ExecuteAsync(sql));
+            UpgradeNotice = "已为历史改正结果建立索引";
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException)
+        {
+            UpgradeNotice = $"建立改正结果索引失败，不影响使用，下次启动重试: {ex.Message}";
+        }
     }
 
     /// <summary>

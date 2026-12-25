@@ -68,6 +68,10 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private bool _isInitialized = false;
 
+    /// <summary>加载遮罩上的说明；数据库升级较慢时写明正在做什么。</summary>
+    [ObservableProperty]
+    private string _initializationStatus = "正在初始化…";
+
     /// <summary>
     /// 检查更新发现的可用新版本号（如 "0.4.0"），无更新时为 null。
     /// 驱动导航栏底部版本号旁的提示点。
