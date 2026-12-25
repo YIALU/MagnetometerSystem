@@ -263,7 +263,10 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
         await _storage.SaveCorrectedReadingsAsync(await snapshot.ApplyBatchAsync(new OrthogonalityCorrector(), history));
         Assert.Equal(600, await CountAsync("corrected_readings"));
         await AssertVersionCompleteAsync(history, snapshot.VersionId, 0); // 等于只扣一次偏移的处理值
-        var before = await ExportAsync(history, snapshot.VersionId);
+        async Task<(long, long, double, DateTime)[]> SavedAsync() =>
+            (await _storage.GetCorrectedReadingsAsync(id, snapshot.VersionId))
+                .Select(r => (r.Id, r.OriginalReadingId, r.CorrectedValues[0], r.CorrectedAt)).ToArray();
+        var before = await SavedAsync();
 
         // 追加一条缺原始值的读数：整批拒绝，已保存的版本不变，也不留下半成品。
         await _storage.SaveReadingsAsync([new MagnetometerReading
@@ -278,7 +281,7 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
             await snapshot.ApplyBatchAsync(new OrthogonalityCorrector(), withMissing)));
         Assert.Contains("缺少原始值", error.Message);
         Assert.Equal([snapshot.VersionId], await _storage.GetCorrectionVersionIdsAsync(id));
-        Assert.Equal(before, await ExportAsync(history, snapshot.VersionId));
+        Assert.Equal(before, await SavedAsync());
         Assert.Equal(600, await CountAsync("corrected_readings"));
         Assert.Equal(0, await CountAsync("correction_generations WHERE state <> 'ready'"));
     }
