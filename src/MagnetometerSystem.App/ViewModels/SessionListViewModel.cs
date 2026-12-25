@@ -79,6 +79,7 @@ public partial class SessionListViewModel : ObservableObject
 
     // ---- 选中项 ----
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RefreshCorrectionVersionsCommand))]
     private SessionInfo? _selectedSession;
 
     partial void OnSelectedSessionChanged(SessionInfo? value)
@@ -95,7 +96,9 @@ public partial class SessionListViewModel : ObservableObject
         _ = RefreshCorrectionVersionsAsync();
     }
 
-    [RelayCommand]
+    private bool CanRefreshCorrectionVersions() => CanUseSession(SelectedSession);
+
+    [RelayCommand(CanExecute = nameof(CanRefreshCorrectionVersions))]
     public async Task RefreshCorrectionVersionsAsync()
     {
         var request = ++_correctionVersionsLoad;
@@ -153,7 +156,10 @@ public partial class SessionListViewModel : ObservableObject
 
     // ---- 删除 ----
     /// <summary>本窗口正在删除的会话；一次只删除一个。</summary>
-    [ObservableProperty] private string? _deletingSessionId;
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RenameSessionCommand), nameof(EditNotesCommand), nameof(ExportSessionCommand),
+        nameof(PlaybackSessionCommand), nameof(ApplyBatchCorrectionCommand), nameof(RefreshCorrectionVersionsCommand))]
+    private string? _deletingSessionId;
 
     /// <summary>删除进度说明；没有在删除时为 null。</summary>
     [ObservableProperty] private string? _deletionStatus;
@@ -451,6 +457,30 @@ public partial class SessionListViewModel : ObservableObject
 
     // ---- 命令 ----
 
+    /// <summary>按列表中的状态，会话能否读取或修改；正在删除和删除未完成的会话只能删除。</summary>
+    internal bool CanUseSession(SessionInfo? session) =>
+        session is { IsDeletionPending: false } && session.Id != DeletingSessionId;
+
+    /// <summary>
+    /// 打开对话框或回放之前按数据库的当前状态再查一次：读取列表之后，另一个窗口可能已开始删除。
+    /// 不能使用时刷新列表，由详情说明原因，返回 false。
+    /// </summary>
+    internal async Task<bool> EnsureSessionUsableAsync(string sessionId)
+    {
+        try
+        {
+            var current = (await _storageService.GetSessionsAsync()).FirstOrDefault(s => s.Id == sessionId);
+            if (CanUseSession(current)) return true;
+        }
+        catch (Exception ex)
+        {
+            _dialogs.Notify($"读取会话状态失败: {ex.Message}", "错误");
+            return false;
+        }
+        await RefreshSessionsAsync();
+        return false;
+    }
+
     [RelayCommand]
     private async Task RefreshSessionsAsync()
     {
@@ -482,10 +512,10 @@ public partial class SessionListViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSession))]
     private async Task RenameSessionAsync(SessionInfo? session)
     {
-        if (session == null) return;
+        if (session == null || !await EnsureSessionUsableAsync(session.Id)) return;
 
         // 弹出简单的输入对话框
         var newName = _dialogs.PromptText("重命名会话", "请输入新的会话名称:", session.Name);
@@ -502,13 +532,14 @@ public partial class SessionListViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"重命名失败: {ex.Message}");
+            await RefreshSessionsAsync(); // 输入期间可能已开始删除，换成最新状态
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSession))]
     private async Task EditNotesAsync(SessionInfo? session)
     {
-        if (session == null) return;
+        if (session == null || !await EnsureSessionUsableAsync(session.Id)) return;
 
         var newNotes = _dialogs.PromptText("编辑备注", "请输入备注内容:", session.Notes ?? "");
         if (newNotes == null) return;
@@ -529,6 +560,7 @@ public partial class SessionListViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"编辑备注失败: {ex.Message}");
+            await RefreshSessionsAsync(); // 输入期间可能已开始删除，换成最新状态
         }
     }
 
@@ -595,10 +627,10 @@ public partial class SessionListViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSession))]
     private async Task ExportSessionAsync(SessionInfo? session)
     {
-        if (session == null) return;
+        if (session == null || !await EnsureSessionUsableAsync(session.Id)) return;
 
         var fileName = DefaultExportFileName(session);
 
@@ -635,7 +667,7 @@ public partial class SessionListViewModel : ObservableObject
         await Task.Run(() => _dataExporter.ExportAsync(session.Id, filePath, options));
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSession))]
     private void PlaybackSession(SessionInfo? session)
     {
         if (session == null) return;
@@ -663,10 +695,10 @@ public partial class SessionListViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSession))]
     private async Task ApplyBatchCorrectionAsync(SessionInfo? session)
     {
-        if (session == null || SelectedCorrectionProfile == null) return;
+        if (session == null || SelectedCorrectionProfile == null || !await EnsureSessionUsableAsync(session.Id)) return;
 
         var isDual = SelectedCorrectionProfileSecond != null;
         int[] firstChannels;
@@ -695,6 +727,8 @@ public partial class SessionListViewModel : ObservableObject
             "  2) 导出到你选择的 CSV 文件\n继续？",
             "批量校正", warning: false))
             return;
+
+        if (!await EnsureSessionUsableAsync(session.Id)) return; // 确认期间可能已开始删除
 
         // 让用户先选导出路径，避免跑完才发现用户取消
         if (_dialogs.PickSaveFile("选择校正结果 CSV 保存位置", "CSV 文件 (*.csv)|*.csv", ".csv",

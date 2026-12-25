@@ -569,12 +569,15 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     {
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
+        using var tx = conn.BeginTransaction();
+        await ThrowIfDeletionPendingAsync(conn, tx, sessionId); // 名称里的“删除未完成”不能被盖掉
 
         const string sql = """
             UPDATE sessions SET name = @Name, notes = @Notes WHERE id = @Id
             """;
 
-        await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes });
+        await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx);
+        tx.Commit();
     }
 
     #region 校正数据存储

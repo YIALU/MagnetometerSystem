@@ -1174,6 +1174,12 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     private async Task LoadFromSessionAsync()
     {
         if (_dialogs.PickSession(_storageService) is not { } session) return;
+        if (session.IsDeletionPending)
+        {
+            // 不切换数据来源，已有样本保留。
+            CollectionStatus = $"未加载会话 '{session.Name}'：" + (session.IsDeleting ? "正在删除，不能使用。" : "上次没有删完，剩余数据不完整，请在数据页再次点“删除”。");
+            return;
+        }
         await LoadSessionDataAsync(session);
     }
 
