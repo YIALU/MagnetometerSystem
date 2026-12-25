@@ -14,7 +14,7 @@ namespace MagnetometerSystem.Infrastructure.Database;
 /// 新读数以有序数组写入 JSON，保留重名通道和辅助通道；兼容读取旧版按名称存储的字典。
 /// 入队与提交分别计数，失败批次保留在内存并公开错误，等待明确重试。
 /// </summary>
-public class SqliteStorageService : IDataStorageService, IDisposable
+public partial class SqliteStorageService : IDataStorageService, IDisposable
 {
     private readonly DatabaseInitializer _dbInit;
     private readonly DataBus _dataBus;
@@ -47,6 +47,9 @@ public class SqliteStorageService : IDataStorageService, IDisposable
 
     private const int BatchSize = 500;
 
+    // 本实例正在采集的会话锁，直到会话成功结束才释放；进程异常退出时由操作系统释放。
+    private readonly Dictionary<string, DatabaseLocks.Hold> _activeSessions = new();
+
     public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus)
     {
         _dbInit = dbInit;
@@ -71,9 +74,6 @@ public class SqliteStorageService : IDataStorageService, IDisposable
         if (channelUnits.Length != channelNames.Length)
             throw new ArgumentException("会话通道单位数量必须与通道数一致。", nameof(sensorConfig));
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
-
         const string sql = """
             INSERT INTO sessions (id, name, started_at, sensor_type, sample_rate,
                 channel_count, channel_names, channel_units, device_info, connection_type)
@@ -81,7 +81,7 @@ public class SqliteStorageService : IDataStorageService, IDisposable
                 @ChannelCount, @ChannelNames, @ChannelUnits, @DeviceInfo, @ConnectionType)
             """;
 
-        await conn.ExecuteAsync(sql, new
+        var row = new
         {
             Id = sessionId,
             Name = name,
@@ -93,7 +93,21 @@ public class SqliteStorageService : IDataStorageService, IDisposable
             ChannelUnits = JsonSerializer.Serialize(channelUnits),
             DeviceInfo = sensorConfig.SerialNumber,
             ConnectionType = connectionConfig.Type.ToString(),
-        });
+        };
+
+        // 先持有会话锁再写入会话：其他实例看得到会话时，锁一定已被持有。
+        var hold = DatabaseLocks.HoldNewSession(_dbInit.DatabasePath, sessionId);
+        try
+        {
+            await ExecuteInTurnAsync(sql, row);
+        }
+        catch
+        {
+            hold.DeleteFileOnRelease = true;
+            hold.Dispose();
+            throw;
+        }
+        lock (_activeSessions) _activeSessions[sessionId] = hold;
 
         lock (_channelNamesLock)
         {
@@ -111,9 +125,7 @@ public class SqliteStorageService : IDataStorageService, IDisposable
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
 
-        var count = await conn.ExecuteScalarAsync<long>(
-            "SELECT COUNT(*) FROM readings WHERE session_id = @SessionId",
-            new { SessionId = sessionId });
+        var count = await CountReadingsAsync(conn, sessionId);
 
         const string sql = """
             UPDATE sessions
@@ -121,15 +133,38 @@ public class SqliteStorageService : IDataStorageService, IDisposable
             WHERE id = @Id
             """;
 
-        await conn.ExecuteAsync(sql, new
+        await ExecuteInTurnAsync(sql, new
         {
             Id = sessionId,
             EndedAt = DateTime.UtcNow.ToString("O"),
             TotalReadings = count,
         });
 
+        // 结束信息已提交才释放；失败时继续持有，其他实例仍不能删除。
+        lock (_activeSessions)
+        {
+            if (_activeSessions.Remove(sessionId, out var hold))
+            {
+                hold.DeleteFileOnRelease = true;
+                hold.Dispose();
+            }
+        }
+
         _dataBus.PublishSessionEnded(sessionId);
     }
+
+    /// <summary>与批量任务轮流执行一条写入。整个过程在后台线程，不会因界面线程繁忙而占着轮次。</summary>
+    private Task ExecuteInTurnAsync(string sql, object parameters) => Task.Run(async () =>
+    {
+        await _writeTurn.WaitAsync();
+        try
+        {
+            using var conn = new SqliteConnection(_dbInit.ConnectionString);
+            await conn.OpenAsync();
+            await conn.ExecuteAsync(sql, parameters);
+        }
+        finally { _writeTurn.Release(); }
+    });
 
     /// <inheritdoc />
     public Task SaveReadingsAsync(IEnumerable<MagnetometerReading> readings)
@@ -262,17 +297,8 @@ public class SqliteStorageService : IDataStorageService, IDisposable
         var parameters = new DynamicParameters();
         parameters.Add("SessionId", sessionId);
 
-        if (startTime.HasValue)
-        {
-            sql += " AND julianday(timestamp) >= julianday(@StartTime)";
-            parameters.Add("StartTime", startTime.Value.ToUniversalTime().ToString("O"));
-        }
-
-        if (endTime.HasValue)
-        {
-            sql += " AND julianday(timestamp) <= julianday(@EndTime)";
-            parameters.Add("EndTime", endTime.Value.ToUniversalTime().ToString("O"));
-        }
+        if (startTime.HasValue || endTime.HasValue)
+            sql += TimeRangeCondition(conn, parameters, startTime, endTime);
 
         sql += " ORDER BY julianday(timestamp), id";
 
@@ -306,12 +332,10 @@ public class SqliteStorageService : IDataStorageService, IDisposable
         Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
 
         // 键集分页：沿 (session_id, timestamp) 索引及隐含的 id 前进，每页只取 limit 行，不重复、不遗漏。
-        var sql = "SELECT id, session_id, timestamp, data FROM readings WHERE session_id = @SessionId"
-            + " AND julianday(timestamp) >= julianday(@StartTime) AND julianday(timestamp) <= julianday(@EndTime)";
         var parameters = new DynamicParameters();
         parameters.Add("SessionId", sessionId);
-        parameters.Add("StartTime", startTime.ToUniversalTime().ToString("O"));
-        parameters.Add("EndTime", endTime.ToUniversalTime().ToString("O"));
+        var sql = "SELECT id, session_id, timestamp, data FROM readings WHERE session_id = @SessionId"
+            + TimeRangeCondition(conn, parameters, startTime, endTime);
         if (after != null)
         {
             sql += " AND (timestamp, id) > (@AfterTimestamp, @AfterId)";
@@ -334,25 +358,118 @@ public class SqliteStorageService : IDataStorageService, IDisposable
     }
 
     /// <inheritdoc />
-    public async Task DeleteSessionAsync(string sessionId)
+    public Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string sessionId) => Task.Run(async () =>
     {
+        using var hold = DatabaseLocks.TryHoldSession(_dbInit.DatabasePath, sessionId);
+        // 只是查看：没有锁记录的会话不能因为这次检查而留下记录。
+        if (hold is { ExistedBefore: false }) hold.DeleteFileOnRelease = true;
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
-        await conn.ExecuteAsync("PRAGMA foreign_keys=ON;");
-        var legacyTable = await conn.ExecuteScalarAsync<string?>(
-            "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId });
-        if (legacyTable != null)
-            throw new NotSupportedException("旧版数据尚未迁移，不能删除保留的原始会话。");
+        var (exists, endedAt) = await ReadDeletableSessionAsync(conn, null, sessionId);
+        if (!exists) throw new ArgumentException($"会话不存在: {sessionId}");
+        var activity = hold == null ? SessionActivity.InUse
+            : endedAt != null ? SessionActivity.Ended
+            : hold.ExistedBefore ? SessionActivity.Interrupted
+            : SessionActivity.Unverified;
+        return new SessionDeletionInfo(activity, await CountReadingsAsync(conn, sessionId));
+    });
 
-        await conn.ExecuteAsync(
-            "DELETE FROM sessions WHERE id = @Id",
-            new { Id = sessionId });
+    /// <inheritdoc />
+    public Task<SessionDeletionInfo> RecoverSessionAsync(string sessionId) => Task.Run(async () =>
+    {
+        using var hold = HoldIdleSession(sessionId);
+        await _writeTurn.WaitAsync();
+        try
+        {
+            using var conn = new SqliteConnection(_dbInit.ConnectionString);
+            await conn.OpenAsync();
+            using var tx = conn.BeginTransaction();
+            var (exists, endedAt) = await ReadDeletableSessionAsync(conn, tx, sessionId);
+            if (!exists) throw new ArgumentException($"会话不存在: {sessionId}");
+            var count = await CountReadingsAsync(conn, sessionId, tx);
+            if (endedAt == null)
+            {
+                var startedAt = ParseUtc((await conn.ExecuteScalarAsync<string>(
+                    "SELECT started_at FROM sessions WHERE id = @sessionId", new { sessionId }, tx))!);
+                var last = await conn.ExecuteScalarAsync<string?>(
+                    "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId }, tx);
+                // 真实结束时刻已不可知，取最后一条读数；设备时间可能偏离电脑时间，限制在开始与现在之间。
+                var ended = last == null ? startedAt : ParseUtc(last);
+                if (ended > DateTime.UtcNow) ended = DateTime.UtcNow;
+                if (ended < startedAt) ended = startedAt;
+                await conn.ExecuteAsync(
+                    "UPDATE sessions SET ended_at = @endedAt, total_readings = @count WHERE id = @sessionId",
+                    new { sessionId, count, endedAt = ended.ToString("O") }, tx);
+            }
+            tx.Commit();
+            hold.DeleteFileOnRelease = true;
+            return new SessionDeletionInfo(SessionActivity.Ended, count);
+        }
+        finally { _writeTurn.Release(); }
+    });
+
+    /// <inheritdoc />
+    public async Task DeleteSessionAsync(string sessionId, long? expectedReadings = null)
+    {
+        await Task.Run(async () =>
+        {
+            using (var check = new SqliteConnection(_dbInit.ConnectionString))
+            {
+                await check.OpenAsync();
+                await ReadDeletableSessionAsync(check, null, sessionId); // 旧格式数据不论是否在采集都不能删除
+            }
+            // 锁从检查一直持有到删除提交；会话锁只在创建会话时取得，此后不会再有实例开始采集它。
+            using var hold = HoldIdleSession(sessionId);
+            await _writeTurn.WaitAsync();
+            try
+            {
+                using var conn = new SqliteConnection(_dbInit.ConnectionString);
+                await conn.OpenAsync();
+                using var tx = conn.BeginTransaction();
+                var (exists, endedAt) = await ReadDeletableSessionAsync(conn, tx, sessionId);
+                if (exists)
+                {
+                    if (endedAt == null)
+                        throw new InvalidOperationException("该会话没有正常结束，请先恢复并核对条数，再删除。");
+                    // 旧版本程序不持有会话锁：确认期间条数变化说明仍有实例在写入。
+                    if (expectedReadings is { } expected && await CountReadingsAsync(conn, sessionId, tx) is var actual && actual != expected)
+                        throw new InvalidOperationException(
+                            $"会话数据已从 {expected} 条变为 {actual} 条，可能正在被另一个程序窗口采集，未删除。请核对后重试。");
+                    await conn.ExecuteAsync("DELETE FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
+                    tx.Commit();
+                }
+                hold.DeleteFileOnRelease = true;
+            }
+            finally { _writeTurn.Release(); }
+        });
 
         lock (_channelNamesLock)
         {
             _channelNamesCache.Remove(sessionId);
         }
     }
+
+    private DatabaseLocks.Hold HoldIdleSession(string sessionId)
+    {
+        var hold = DatabaseLocks.TryHoldSession(_dbInit.DatabasePath, sessionId)
+            ?? throw new InvalidOperationException("该会话正在被采集，或无法确认是否在采集，不能删除。请先在采集它的程序窗口中断开连接。");
+        if (!hold.ExistedBefore) hold.DeleteFileOnRelease = true;
+        return hold;
+    }
+
+    private static async Task<(bool Exists, string? EndedAt)> ReadDeletableSessionAsync(SqliteConnection conn, SqliteTransaction? tx, string sessionId)
+    {
+        var row = await conn.QueryFirstOrDefaultAsync(
+            "SELECT ended_at, legacy_data_table FROM sessions WHERE id = @sessionId", new { sessionId }, tx);
+        if (row == null) return (false, null);
+        if (row.legacy_data_table != null)
+            throw new NotSupportedException("旧版数据尚未迁移，不能删除保留的原始会话。");
+        var endedAt = row.ended_at as string;
+        return (true, string.IsNullOrEmpty(endedAt) ? null : endedAt);
+    }
+
+    private static Task<long> CountReadingsAsync(SqliteConnection conn, string sessionId, SqliteTransaction? tx = null) =>
+        conn.ExecuteScalarAsync<long>("SELECT COUNT(*) FROM readings WHERE session_id = @sessionId", new { sessionId }, tx);
 
     /// <inheritdoc />
     public async Task UpdateSessionAsync(string sessionId, string name, string? notes)
@@ -370,58 +487,6 @@ public class SqliteStorageService : IDataStorageService, IDisposable
     #region 校正数据存储
 
     /// <inheritdoc />
-    public async Task SaveCorrectedReadingsAsync(IEnumerable<CorrectedReading> readings)
-    {
-        ArgumentNullException.ThrowIfNull(readings);
-        var readingsList = readings.Select(r => new CorrectedReading
-        {
-            Id = r.Id, OriginalReadingId = r.OriginalReadingId, SessionId = r.SessionId,
-            Timestamp = r.Timestamp, CorrectionProfileId = r.CorrectionProfileId,
-            CorrectedValues = (double[])r.CorrectedValues.Clone(),
-            CorrectedTotalField = r.CorrectedTotalField,
-            IsOrthogonalityCorrected = r.IsOrthogonalityCorrected, CorrectedAt = r.CorrectedAt
-        }).ToList();
-        if (readingsList.Count == 0) return;
-
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
-
-        var sessionNames = new Dictionary<string, string[]>();
-        foreach (var sessionId in readingsList.Select(r => r.SessionId).Distinct())
-            sessionNames[sessionId] = await GetChannelNamesAsync(conn, sessionId);
-        using var tx = conn.BeginTransaction();
-
-        const string sql = """
-            INSERT INTO corrected_readings
-                (original_reading_id, session_id, timestamp, correction_profile_id,
-                 data, corrected_at)
-            VALUES
-                (@OriginalReadingId, @SessionId, @Timestamp, @CorrectionProfileId,
-                 @Data, @CorrectedAt)
-            """;
-
-        foreach (var reading in readingsList)
-        {
-            var channelNames = sessionNames[reading.SessionId];
-            var original = await conn.ExecuteScalarAsync<string?>(
-                "SELECT data FROM readings WHERE id = @Id AND session_id = @SessionId",
-                new { Id = reading.OriginalReadingId, reading.SessionId }, tx);
-            if (original == null)
-                throw new ArgumentException("改正结果必须引用同一会话中已保存的原始读数。");
-            var originalValues = ParseDataJson(original, channelNames).values;
-            if (reading.CorrectedValues.Length != originalValues.Length)
-                throw new ArgumentException("改正结果必须保留原始数据的全部通道。");
-            var param = MapCorrectedReadingToParam(reading, channelNames);
-            await conn.ExecuteAsync(
-                "DELETE FROM corrected_readings WHERE original_reading_id=@OriginalReadingId AND session_id=@SessionId AND correction_profile_id=@CorrectionProfileId",
-                new { reading.OriginalReadingId, reading.SessionId, reading.CorrectionProfileId }, tx);
-            await conn.ExecuteAsync(sql, param, tx);
-        }
-
-        tx.Commit();
-    }
-
-    /// <inheritdoc />
     public async Task<IReadOnlyList<CorrectedReading>> GetCorrectedReadingsAsync(
         string sessionId, string? correctionProfileId = null)
     {
@@ -433,20 +498,24 @@ public class SqliteStorageService : IDataStorageService, IDisposable
             "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId });
         Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
 
-        var sql = """
+        // 同一快照内先解析可见版本再读取，避免读取途中版本切换。
+        using var tx = conn.BeginTransaction(deferred: true);
+        var generations = (await GetVisibleGenerationsAsync(conn, tx, sessionId, correctionProfileId))
+            .ToDictionary(g => g.StorageId, g => g.VersionId);
+        if (generations.Count == 0) return [];
+
+        const string sql = """
             SELECT id, original_reading_id, session_id, timestamp, correction_profile_id,
                    data, corrected_at
-            FROM corrected_readings WHERE session_id = @SessionId
+            FROM corrected_readings WHERE session_id = @SessionId AND correction_profile_id IN @StorageIds
+            ORDER BY timestamp ASC
             """;
-        if (correctionProfileId != null)
-            sql += " AND correction_profile_id = @ProfileId";
-        sql += " ORDER BY timestamp ASC";
 
-        var rows = await conn.QueryAsync(sql, new { SessionId = sessionId, ProfileId = correctionProfileId });
+        var rows = await conn.QueryAsync(sql, new { SessionId = sessionId, StorageIds = generations.Keys }, tx);
         var result = new List<CorrectedReading>();
         foreach (var row in rows)
         {
-            result.Add(MapRowToCorrectedReading(row, channelNames, sensorType));
+            result.Add(MapRowToCorrectedReading(row, generations[(string)row.correction_profile_id], channelNames, sensorType));
         }
         return result;
     }
@@ -456,35 +525,14 @@ public class SqliteStorageService : IDataStorageService, IDisposable
     {
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
-        var ids = await conn.QueryAsync<string>(
-            "SELECT DISTINCT correction_profile_id FROM corrected_readings WHERE session_id = @SessionId ORDER BY correction_profile_id",
-            new { SessionId = sessionId });
-        return ids.ToArray();
+        using var tx = conn.BeginTransaction(deferred: true);
+        return (await GetVisibleGenerationsAsync(conn, tx, sessionId))
+            .Select(g => g.VersionId).Order(StringComparer.Ordinal).ToArray();
     }
 
     /// <inheritdoc />
-    public async Task DeleteCorrectedReadingsAsync(string sessionId, string? correctionProfileId = null)
-    {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
-
-        var sql = "DELETE FROM corrected_readings WHERE session_id = @SessionId";
-        if (correctionProfileId != null)
-            sql += " AND correction_profile_id = @ProfileId";
-
-        await conn.ExecuteAsync(sql, new { SessionId = sessionId, ProfileId = correctionProfileId });
-    }
-
-    /// <inheritdoc />
-    public async Task<bool> HasCorrectedReadingsAsync(string sessionId)
-    {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
-        var count = await conn.ExecuteScalarAsync<int>(
-            "SELECT COUNT(*) FROM corrected_readings WHERE session_id = @SessionId LIMIT 1",
-            new { SessionId = sessionId });
-        return count > 0;
-    }
+    public async Task<bool> HasCorrectedReadingsAsync(string sessionId) =>
+        (await GetCorrectionVersionIdsAsync(sessionId)).Count > 0;
 
     #endregion
 
@@ -565,6 +613,14 @@ public class SqliteStorageService : IDataStorageService, IDisposable
 
     private async Task WriteBatchOnceAsync(IReadOnlyList<MagnetometerReading> batch)
     {
+        // 与批量任务轮流写入；等待轮次不占用数据库忙重试次数。
+        await _writeTurn.WaitAsync();
+        try { await WriteBatchInTurnAsync(batch); }
+        finally { _writeTurn.Release(); }
+    }
+
+    private async Task WriteBatchInTurnAsync(IReadOnlyList<MagnetometerReading> batch)
+    {
         using var conn = new SqliteConnection(_dbInit.ConnectionString);
         await conn.OpenAsync();
 
@@ -601,7 +657,7 @@ public class SqliteStorageService : IDataStorageService, IDisposable
 
     #region 映射方法
 
-    private async Task<string[]> GetChannelNamesAsync(SqliteConnection conn, string sessionId)
+    private async Task<string[]> GetChannelNamesAsync(SqliteConnection conn, string sessionId, SqliteTransaction? tx = null)
     {
         lock (_channelNamesLock)
         {
@@ -611,7 +667,7 @@ public class SqliteStorageService : IDataStorageService, IDisposable
 
         var json = await conn.ExecuteScalarAsync<string?>(
             "SELECT channel_names FROM sessions WHERE id = @Id",
-            new { Id = sessionId });
+            new { Id = sessionId }, tx);
 
         if (json == null)
             throw new ArgumentException($"会话不存在或缺少通道定义: {sessionId}");
@@ -755,20 +811,20 @@ public class SqliteStorageService : IDataStorageService, IDisposable
         };
     }
 
-    private static object MapCorrectedReadingToParam(CorrectedReading reading, string[] channelNames)
+    private static object MapCorrectedReadingToParam(CorrectedReading reading, string storageId, string[] channelNames)
     {
         return new
         {
             reading.OriginalReadingId,
             reading.SessionId,
             Timestamp = reading.Timestamp.ToUniversalTime().ToString("O"),
-            reading.CorrectionProfileId,
+            CorrectionProfileId = storageId,
             Data = BuildDataJson(reading.CorrectedValues, null, channelNames, false, reading.IsOrthogonalityCorrected),
             CorrectedAt = reading.CorrectedAt.ToUniversalTime().ToString("O"),
         };
     }
 
-    private static CorrectedReading MapRowToCorrectedReading(dynamic row, string[] channelNames, SensorType sensorType)
+    private static CorrectedReading MapRowToCorrectedReading(dynamic row, string versionId, string[] channelNames, SensorType sensorType)
     {
         var dataJson = (string)row.data;
         var (values, _, _, isOrtho) = ParseDataJson(dataJson, channelNames);
@@ -786,7 +842,7 @@ public class SqliteStorageService : IDataStorageService, IDisposable
             OriginalReadingId = (long)row.original_reading_id,
             SessionId = (string)row.session_id,
             Timestamp = ParseUtcAsLocal((string)row.timestamp),
-            CorrectionProfileId = (string)row.correction_profile_id,
+            CorrectionProfileId = versionId,
             CorrectedValues = values,
             CorrectedTotalField = totalField,
             IsOrthogonalityCorrected = isOrtho,
@@ -799,6 +855,31 @@ public class SqliteStorageService : IDataStorageService, IDisposable
     /// DB 仍统一保持 UTC 存储；仅显示/读取时转本地，避免时区歧义。
     /// </summary>
     private static DateTime ParseUtcAsLocal(string iso) => ParseUtc(iso).ToLocalTime();
+
+    /// <summary>
+    /// 精确到存储精度（1 tick）的闭区间条件。当前格式为固定宽度的 UTC 文本，直接按文本比较即为时间先后；
+    /// 早期版本写入的带偏移或无时区标记的时间戳换算成 UTC 再比较。julianday 只到毫秒，不能用于边界。
+    /// </summary>
+    private static string TimeRangeCondition(SqliteConnection conn, DynamicParameters parameters, DateTime? startTime, DateTime? endTime)
+    {
+        var start = startTime?.ToUniversalTime() ?? DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+        var end = endTime?.ToUniversalTime() ?? DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+        parameters.Add("StartTime", start.ToString("O"));
+        parameters.Add("EndTime", end.ToString("O"));
+        parameters.Add("StartTicks", start.Ticks);
+        parameters.Add("EndTicks", end.Ticks);
+        // 作为参数传入：写在 SQL 里时 Dapper 会把 ?T? 当成位置参数。
+        parameters.Add("UtcFormat", "????-??-??T??:??:??.???????Z");
+        conn.CreateFunction("utc_ticks", (string? text) => TryParseUtc(text)?.Ticks, isDeterministic: true);
+        return " AND CASE WHEN timestamp GLOB @UtcFormat THEN timestamp BETWEEN @StartTime AND @EndTime"
+            + " ELSE utc_ticks(timestamp) BETWEEN @StartTicks AND @EndTicks END";
+    }
+
+    private static DateTime? TryParseUtc(string? iso)
+    {
+        try { return iso == null ? null : ParseUtc(iso); }
+        catch (FormatException) { return null; }
+    }
 
     /// <summary>存储的时间戳按 UTC 解析（无时区标记时视为 UTC），不经过本地时间。</summary>
     private static DateTime ParseUtc(string iso)
@@ -822,6 +903,12 @@ public class SqliteStorageService : IDataStorageService, IDisposable
             _writeChannel.Writer.Complete();
         }
         _consumerTask.GetAwaiter().GetResult();
+        // 未结束的会话保留锁文件，下次可识别为“未正常结束”。
+        lock (_activeSessions)
+        {
+            foreach (var hold in _activeSessions.Values) hold.Dispose();
+            _activeSessions.Clear();
+        }
     }
 
     #endregion

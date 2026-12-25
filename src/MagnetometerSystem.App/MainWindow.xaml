@@ -271,7 +271,7 @@
         <!-- 初始化加载遮罩 -->
         <Grid Visibility="{Binding IsInitialized, Converter={StaticResource InverseBoolToVisibilityConverter}}"
               Background="#88000000" Panel.ZIndex="100">
-            <TextBlock Text="正在初始化…" Foreground="White" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <TextBlock Text="{Binding InitializationStatus}" Foreground="White" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Grid>
         <!-- 退出时等待保存的遮罩 -->
         <Grid x:Name="ExitProgressOverlay" Visibility="Collapsed" Background="{DynamicResource PanelBrush}" Opacity="0.96" Panel.ZIndex="101">
