@@ -203,6 +203,12 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     /// <summary>是否还有绘图器订阅（诊断与测试用）：视图卸载后应为 false，视图模型不再留住旧图。</summary>
     internal bool HasChartRenderer => FrameReady != null || ChartStarted != null || ChartCleared != null || OverlaysChanged != null;
 
+    /// <summary>从曲线缓冲取数的次数（诊断与测试用）。</summary>
+    internal int RefreshCount { get; private set; }
+
+    /// <summary>算出并交给绘图器重绘的帧数（诊断与测试用）。</summary>
+    internal int FrameCount { get; private set; }
+
     // ---- 计算通道向导 ----
 
     /// <summary>总场与梯度向导，确认后添加到 <see cref="ComputedChannels"/>。</summary>
@@ -342,6 +348,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     private void OnRenderTick(object? sender, EventArgs e)
     {
         if (IsPaused && sender is not null) return;
+        RefreshCount++;
         var (times, channelData, rawData, totalCount) = _pausedData ?? CapturePlotData();
         int channelCount = Layout.Count;
         if (channelData.Length < channelCount)
@@ -356,7 +363,11 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         _lastFrame = (times, rawData);
         if (times.Length == 0)
         {
-            FrameReady?.Invoke(ChartFrame.NoData(IsMultiPlotMode));
+            if (FrameReady is { } noData)
+            {
+                FrameCount++;
+                noData(ChartFrame.NoData(IsMultiPlotMode));
+            }
             return;
         }
 
@@ -372,6 +383,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
 
         if (FrameReady is { } frameReady)
         {
+            FrameCount++;
             frameReady(_frameBuilder.Build(new ChartWindowData(times, channelData, startIdx, count, Layout.Count),
                 new ChartAxes(xMin, xMax, AutoScroll, AutoScaleY, YMin, YMax, ShowGrid),
                 new ChartDisplaySettings(IsMultiPlotMode, DisplayFilter, DownsampleTargetCount, StatisticsConfig.ShowOnChart),

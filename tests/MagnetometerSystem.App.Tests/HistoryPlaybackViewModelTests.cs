@@ -66,6 +66,44 @@ public class HistoryPlaybackViewModelTests
             }
         });
 
+    /// <summary>不显式刷新，只靠曲线自己的定时器：每次定位和播放结束后，画面都停在对应的读数上。</summary>
+    [Fact]
+    public Task SeekingAndPlayingUpdateTheChartThroughItsOwnTimer() =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var fixture = await PlaybackFixture.CreateAsync();
+            using var vm = fixture.CreateViewModel();
+            using var chart = new RealtimeChartViewModel(fixture.Bus);
+            var view = new RealtimeChartView { DataContext = chart };
+            var window = new Window
+            {
+                Content = view, Width = 900, Height = 600,
+                Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false,
+            };
+            double[] Shown() => view.Renderer.SinglePlot.Plot.GetPlottables().OfType<ScottPlot.Plottables.Scatter>()
+                .FirstOrDefault(line => line.LegendText.StartsWith("Bx"))?.Data.GetScatterPoints().Select(p => p.Y).ToArray() ?? [];
+            async Task Expect(params double[] values)
+            {
+                for (var clock = Stopwatch.StartNew(); !Shown().SequenceEqual(values); await Task.Delay(10))
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"应显示 {string.Join(",", values)}，实际 {string.Join(",", Shown())}");
+            }
+            try
+            {
+                window.Show();
+                await WpfTestHost.PumpAsync();
+                await vm.LoadSessionByIdAsync(fixture.SessionId);
+                foreach (var (progress, value) in new[] { (1.0, 3.0), (0.0, 1.0), (0.5, 2.0), (0.0, 1.0) })
+                {
+                    vm.SeekTo(progress);
+                    await Expect(value);
+                    await Task.Delay(100);
+                }
+                await vm.PlayCommand.ExecuteAsync(null);
+                await Expect(1, 2, 3);
+            }
+            finally { window.Close(); }
+        });
+
     [Fact]
     public Task LoadAndSeek_PreserveProtocolChannelsAndUnits_WithoutPublishingRawOrWritingDatabase() =>
         WpfTestHost.RunAsync(async () =>
