@@ -268,7 +268,9 @@
                                  Text="{Binding ReferenceFieldStrength, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"/>
                         <TextBlock Text="{Binding ReferenceUnitText}" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="8,0,0,0"/>
                     </StackPanel>
-                    <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,0" Text="留空时按样本自动估算；数值须使用拟合数据的单位（50,000 nT = 50 uT）。"/>
+                    <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,0" Text="留空时按样本自动估算；数值须使用拟合数据的单位（50,000 nT = 50 uT）。单位待定时填写的数值在单位确定后需要重新填写。"/>
+                    <TextBlock Text="{Binding ReferenceFieldNotice}" TextWrapping="Wrap" FontSize="12" Margin="0,6,0,0" Foreground="{DynamicResource WarnBrush}"
+                               Visibility="{Binding ReferenceFieldNotice, Converter={StaticResource NullToCollapsed}}"/>
                 </StackPanel>
 
                 <!-- ==================== 第 2 步：采集数据 ==================== -->
@@ -673,6 +675,8 @@
                                     Command="{Binding RunCalculationCommand}" IsEnabled="{Binding IsCalculating, Converter={StaticResource InverseBool}}"/>
                             <TextBlock Text="{Binding CalculationStatus}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0"/>
                         </DockPanel>
+                        <TextBlock Text="{Binding ReferenceFieldNotice}" TextWrapping="Wrap" FontSize="12" Margin="0,6,0,0" Foreground="{DynamicResource WarnBrush}"
+                                   Visibility="{Binding ReferenceFieldNotice, Converter={StaticResource NullToCollapsed}}"/>
                         <ProgressBar Height="3" IsIndeterminate="{Binding IsCalculating}" Foreground="{DynamicResource AccentBrush}" BorderThickness="0"
                                      Visibility="{Binding IsCalculating, Converter={StaticResource BoolToVis}}"/>
 

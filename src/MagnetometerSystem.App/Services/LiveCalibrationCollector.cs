@@ -1,4 +1,5 @@
 using MagnetometerSystem.Core.Calibration;
+using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 
@@ -29,7 +30,8 @@ public sealed record ManualPointResult(double[] Sample, int Count, int Buffered,
 /// <summary>
 /// 实时拟合采集：订阅读数，按开始时冻结的通道取样本，加入样本集并在同一临界区写原始 CSV 的对应行；
 /// 手动模式保留最近 10 条读数，记录点时取均值，并发布链路条上的手动采集状态。每个样本绑定到当前点号；
-/// 记录、撤销、换点之后清空这些读数，下一点不会混入上一姿态的读数。
+/// 记录、撤销、换点以及连接断开之后清空这些读数，下一点不会混入上一姿态或上一次连接的读数。
+/// 断开不结束采集：已有样本保留，同样的通道布局重新连接后继续；原始 CSV 用注释行分开各次连接的数据。
 /// 读数在接收线程到达：这里只入队，经注入的 postToUi 排队通知界面，从不同步等待界面线程（接收端在自己的锁内回调）。
 /// 锁顺序固定为“采集器 → 样本集 / 原始 CSV”，后两者不回调采集器。采集状态与链路条状态在同一把锁内改变，
 /// 停止或换了一批之后，在途的读数回调不能混入样本，也不能把链路条改回“采集中”；排队中的界面通知到达时也会丢弃。
@@ -54,6 +56,8 @@ public sealed class LiveCalibrationCollector : IDisposable
     private int _expectedPoint;          // 按顺序记录时的下一点，不一致时在原始 CSV 注明点号
     private string _manualStatus = "";   // 链路条上的指导提示，由界面更新
     private TimeSpan _lastReadingAt;
+    private IDeviceConnection? _watched; // 正在监听状态的连接：TCP 自动重连时连接对象不变，只有状态事件
+    private bool _linkDown;              // 断开之后还没有收到新读数
 
     /// <param name="dataBus">读数来源，以及链路条上的手动采集状态。</param>
     /// <param name="samples">样本集：采集只向开始时那一批追加。</param>
@@ -113,8 +117,11 @@ public sealed class LiveCalibrationCollector : IDisposable
             _expectedPoint = 0;
             _manualStatus = "";
             _lastReadingAt = Clock();
+            _linkDown = false;
+            Watch(_dataBus.CurrentConnection);
             if (plan.Manual) _dataBus.ManualOrthoState.Update(true, 0, _recorder.FilePath, "等待数据缓冲...", false);
         }
+        _dataBus.ConnectionChanged += OnConnectionChanged;
         _dataBus.ReadingReceived += OnReadingReceived;
     }
 
@@ -122,9 +129,11 @@ public sealed class LiveCalibrationCollector : IDisposable
     public void Stop()
     {
         _dataBus.ReadingReceived -= OnReadingReceived;
+        _dataBus.ConnectionChanged -= OnConnectionChanged;
         lock (_gate)
         {
             _plan = null;
+            Watch(null);
             _dataBus.ManualOrthoState.Update(false, 0, null, "", false);
         }
         FlushPendingSamples();
@@ -134,14 +143,62 @@ public sealed class LiveCalibrationCollector : IDisposable
     public void Dispose()
     {
         _dataBus.ReadingReceived -= OnReadingReceived;
+        _dataBus.ConnectionChanged -= OnConnectionChanged;
         lock (_gate)
         {
             _plan = null;
+            Watch(null);
             _recentReadings.Clear();
             _pendingUiSamples.Clear();
             _dataBus.ManualOrthoState.Update(false, 0, null, "", false);
         }
     }
+
+    /// <summary>监听这个连接的状态，不再监听之前的。调用方持有锁。</summary>
+    private void Watch(IDeviceConnection? connection)
+    {
+        if (_watched != null) _watched.ConnectionStateChanged -= OnConnectionStateChanged;
+        _watched = connection;
+        if (connection != null) connection.ConnectionStateChanged += OnConnectionStateChanged;
+    }
+
+    /// <summary>断开或换了连接：之前缓冲的读数都不属于新的连接。</summary>
+    private void OnConnectionChanged(IDeviceConnection? connection)
+    {
+        lock (_gate)
+        {
+            if (_plan == null) return;
+            MarkLinkDown();
+            Watch(connection);
+        }
+    }
+
+    private void OnConnectionStateChanged(object? sender, bool connected)
+    {
+        lock (_gate)
+        {
+            if (!connected && _plan != null && ReferenceEquals(sender, _watched)) MarkLinkDown();
+        }
+    }
+
+    /// <summary>丢弃断开之前缓冲的读数，收满新读数前不能记录；已有样本不变。调用方持有锁。</summary>
+    private void MarkLinkDown()
+    {
+        _recentReadings.Clear();
+        if (!_linkDown)
+        {
+            _linkDown = true;
+            _recorder.AppendComment($"连接已断开：{DescribeWatched()}");
+        }
+        if (_plan is { Manual: true }) PublishManualState();
+    }
+
+    private string DescribeWatched() => _watched?.Config switch
+    {
+        null => "未知连接",
+        { Type: ConnectionType.Tcp } tcp => $"TCP {tcp.IpAddress}:{tcp.Port}",
+        var serial => $"串口 {serial.PortName}",
+    };
 
     /// <summary>接收线程上的读数回调。测试直接调用它，模拟退订前已经开始、停止采集后才执行完的回调。</summary>
     internal void OnReadingReceived(MagnetometerReading reading)
@@ -167,6 +224,12 @@ public sealed class LiveCalibrationCollector : IDisposable
         lock (_gate)
         {
             if (!ReferenceEquals(_plan, plan)) return;
+            if (_linkDown)
+            {
+                if (_watched == null) return;   // 已断开，这条读数属于上一次连接
+                _linkDown = false;
+                _recorder.AppendComment($"已重新连接：{DescribeWatched()}，以下数据行来自这次连接");
+            }
             // 任何模式都先维护“最近 10 条”队列
             if (_recentReadings.Count >= RecentBufferSize) _recentReadings.Dequeue();
             _recentReadings.Enqueue(reading);
@@ -210,6 +273,8 @@ public sealed class LiveCalibrationCollector : IDisposable
             int buffered = _recentReadings.Count;
             if (_currentPoint is not { } current)
                 return Rejected($"{ManualPoses.Count} 点都已记录；要重录某一点，先在格子里选中它", buffered);
+            if (_linkDown)
+                return Rejected($"设备已断开，已记录的点保留；重新连接并收满 {RecentBufferSize} 条新读数后再记录", buffered);
             if (buffered == 0)
                 return Rejected("上一次记录或换点之后还没有收到读数：确认设备已连接并在输出数据", buffered);
             // 每个点承诺为 RecentBufferSize 条新读数的均值；不足时不记录（页面按钮、链路条按钮和快捷键一致）。
@@ -346,7 +411,8 @@ public sealed class LiveCalibrationCollector : IDisposable
     {
         int buffered = _recentReadings.Count;
         bool enough = _currentPoint != null && buffered >= RecentBufferSize;
-        var status = _manualStatus.Length > 0 ? _manualStatus
+        var status = _linkDown ? "设备已断开，重新连接后继续"
+            : _manualStatus.Length > 0 ? _manualStatus
             : buffered < RecentBufferSize ? $"缓冲中 ({buffered}/{RecentBufferSize})" : $"已收到 {RecentBufferSize} 条新读数";
         _dataBus.ManualOrthoState.Update(true, _samples.Count, _recorder.FilePath, status, enough);
     }

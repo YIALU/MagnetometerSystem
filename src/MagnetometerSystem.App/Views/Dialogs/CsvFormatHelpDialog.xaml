@@ -21,14 +21,14 @@
                            FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" Margin="0,0,0,4"/>
                 <Border Background="{DynamicResource Panel2Brush}" Padding="10" CornerRadius="3" Margin="0,0,0,12">
                     <TextBlock FontFamily="Consolas" FontSize="12">
-                        Timestamp,X,Y,Z<LineBreak/>
+                        Timestamp,X [nT],Y [nT],Z [nT]<LineBreak/>
                         2026-04-22 14:30:45.123,-12.345,23.456,-34.567<LineBreak/>
                         2026-04-22 14:30:45.223,-12.401,23.498,-34.612<LineBreak/>
                         ...
                     </TextBlock>
                 </Border>
                 <TextBlock TextWrapping="Wrap" Margin="0,0,0,16">
-                    自动识别 header 与时间戳列。<LineBreak/>
+                    自动识别 header 与时间戳列；列名后可以带单位，单位须与所选“CSV 数值单位”一致。<LineBreak/>
                     • 三轴：取列 <Run FontFamily="Consolas">X / Y / Z</Run>（也支持 <Run FontFamily="Consolas">Bx/By/Bz</Run>、<Run FontFamily="Consolas">CH0/CH1/CH2</Run>）<LineBreak/>
                     • 双三轴：取 <Run FontFamily="Consolas">X1/Y1/Z1/X2/Y2/Z2</Run>（或 <Run FontFamily="Consolas">CH0..CH5</Run>）
                 </TextBlock>
@@ -55,7 +55,8 @@
                         • 分隔符：逗号 / 制表符 / 分号 任一<LineBreak/>
                         • 小数点：必须用英文 <Run FontFamily="Consolas">.</Run>（不支持中文逗号）<LineBreak/>
                         • 空行自动跳过<LineBreak/>
-                        • 列数不足、解析失败的行会被记入跳过计数
+                        • 空字段保留列位置；缺少任一必需轴或解析失败的行会跳过，并提示行号和列号<LineBreak/>
+                        • 校正采集的原始记录（*_raw.csv）不能导入：跳过、重录、撤销和清空只写在 # 注释里。请从“已保存会话”加载，或从数据页导出会话后导入
                     </TextBlock>
                 </Border>
             </StackPanel>

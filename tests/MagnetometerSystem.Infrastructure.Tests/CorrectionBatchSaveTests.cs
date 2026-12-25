@@ -1,4 +1,5 @@
 using Dapper;
+using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Database;
@@ -235,6 +236,54 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
         await _storage.DeleteCorrectedReadingsAsync(history[0].SessionId);
         Assert.False(await _storage.HasCorrectedReadingsAsync(history[0].SessionId));
         Assert.Equal(0, await CountAsync("correction_generations"));
+    }
+
+    [Fact]
+    public async Task ProcessedHistory_RegeneratesFromOriginals_AndMissingOriginalKeepsSavedVersion()
+    {
+        var id = await _storage.StartSessionAsync("已处理的历史", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 3,
+            ChannelNamesOverride = ["X", "Y", "Z"], ChannelUnitsOverride = ["nT", "nT", "nT"]
+        }, new ConnectionConfig());
+        // 保存的处理值已扣过一次偏移；条数超过一批，确认每一批都从原始值重算。
+        await _storage.SaveReadingsAsync(Enumerable.Range(0, 600).Select(i => new MagnetometerReading
+        {
+            SessionId = id, Timestamp = T0.AddMilliseconds(i), SensorType = SensorType.Generic,
+            ChannelValues = [i - 1, 20, 30], OriginalChannelValues = [i, 20, 30], IsOrthogonalityCorrected = true
+        }));
+        await _storage.WaitForPendingWritesAsync();
+        var history = await _storage.GetReadingsAsync(id);
+        var snapshot = new OrthogonalityCorrectionSnapshot(
+            new OrthogonalityParams { Id = "p", Unit = "nT", Offset = [1, 0, 0] }, null, [0, 1, 2]);
+
+        // 旧版软件重复扣除偏移的结果用的是同一版本标识，重新生成后应整代替换。
+        await _storage.SaveCorrectedReadingsAsync(history.Select(r =>
+            CorrectedReading.FromOriginal(r, [r.ChannelValues[0] - 1, 20, 30], snapshot.VersionId)));
+        await _storage.SaveCorrectedReadingsAsync(await snapshot.ApplyBatchAsync(new OrthogonalityCorrector(), history));
+        Assert.Equal(600, await CountAsync("corrected_readings"));
+        await AssertVersionCompleteAsync(history, snapshot.VersionId, 0); // 等于只扣一次偏移的处理值
+        async Task<(long, long, double, DateTime)[]> SavedAsync() =>
+            (await _storage.GetCorrectedReadingsAsync(id, snapshot.VersionId))
+                .Select(r => (r.Id, r.OriginalReadingId, r.CorrectedValues[0], r.CorrectedAt)).ToArray();
+        var before = await SavedAsync();
+
+        // 追加一条缺原始值的读数：整批拒绝，已保存的版本不变，也不留下半成品。
+        await _storage.SaveReadingsAsync([new MagnetometerReading
+        {
+            SessionId = id, Timestamp = T0.AddSeconds(1), SensorType = SensorType.Generic,
+            ChannelValues = [599, 20, 30], IsOrthogonalityCorrected = true
+        }]);
+        await _storage.EndSessionAsync(id);
+        var withMissing = await _storage.GetReadingsAsync(id);
+        Assert.True(OrthogonalityCorrector.IsMissingOriginal(withMissing[^1]));
+        var error = await Assert.ThrowsAsync<ArgumentException>(async () => await _storage.SaveCorrectedReadingsAsync(
+            await snapshot.ApplyBatchAsync(new OrthogonalityCorrector(), withMissing)));
+        Assert.Contains("缺少原始值", error.Message);
+        Assert.Equal([snapshot.VersionId], await _storage.GetCorrectionVersionIdsAsync(id));
+        Assert.Equal(before, await SavedAsync());
+        Assert.Equal(600, await CountAsync("corrected_readings"));
+        Assert.Equal(0, await CountAsync("correction_generations WHERE state <> 'ready'"));
     }
 
     private Task InterruptAfterAsync(long originalId) => ExecuteAsync($"""

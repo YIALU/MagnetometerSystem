@@ -563,6 +563,11 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
             StatusMessage = "请选择校正参数，或关闭正交度校正。";
             return false;
         }
+        if (_readings.Any(OrthogonalityCorrector.IsMissingOriginal))
+        {
+            StatusMessage = "此会话的" + OrthogonalityCorrector.MissingOriginalMessage + "请关闭回放校正，按已保存的数值回放。";
+            return false;
+        }
         try
         {
             var first = ReadMagneticChannelIndices(FirstChannelIndices, SelectedOrthogonalityProfile);

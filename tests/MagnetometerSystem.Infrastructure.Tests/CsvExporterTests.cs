@@ -265,4 +265,27 @@ public class CsvExporterTests : IAsyncLifetime
     {
         public void Report(T value) => report(value);
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DefaultExport_CanBeImportedForCalibration(bool units)
+    {
+        // 自定义通道名带逗号，排在三轴前面：导回时列不能错位，数值不能丢精度。
+        var sessionId = await _storageService.StartSessionAsync("round trip", new SensorConfig
+        {
+            Type = SensorType.Generic, SampleRate = 10, ChannelCountOverride = 4,
+            ChannelNamesOverride = ["Temp, board", "X", "Y", "Z"], ChannelUnitsOverride = ["°C", "nT", "nT", "nT"],
+        }, new ConnectionConfig());
+        await _storageService.SaveReadingsAsync([
+            new MagnetometerReading { SessionId = sessionId, Timestamp = DateTime.UtcNow, ChannelValues = [25, 0.1 + 0.2, -1e-7, 49999.123456789] },
+            new MagnetometerReading { SessionId = sessionId, Timestamp = DateTime.UtcNow.AddSeconds(1), ChannelValues = [26, 4, 5, 6] }]);
+        await _storageService.WaitForPendingWritesAsync();
+
+        await _exporter.ExportAsync(sessionId, _csvPath, new ExportOptions { IncludeHeader = true, IncludeUnits = units });
+        var imported = MagnetometerSystem.Core.Calibration.CalibrationCsvImporter.Parse(await File.ReadAllLinesAsync(_csvPath), dual: false);
+
+        Assert.Equal([[0.1 + 0.2, -1e-7, 49999.123456789], [4d, 5, 6]], imported.First);
+        Assert.Equal(0, imported.SkippedLines);
+    }
 }

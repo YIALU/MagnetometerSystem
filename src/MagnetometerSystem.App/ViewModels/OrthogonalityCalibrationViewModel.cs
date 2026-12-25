@@ -72,9 +72,47 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     partial void OnFittingUnitChanged(string? oldValue, string newValue)
     {
         if (CollectedUnit.Length == 0 && OrthogonalityParams.CanonicalUnit(oldValue) != OrthogonalityParams.CanonicalUnit(newValue))
-            ReferenceFieldStrength = null;
-        OnPropertyChanged(nameof(ReferenceUnit)); OnPropertyChanged(nameof(ReferenceUnitText));
+        {
+            DropReferenceField(oldValue);
+            if (ReferenceFieldNotice is { } notice) CollectionStatus = notice;
+        }
+        OnReferenceUnitChanged();
     }
+
+    // 单位确定或改变时清掉的参考场强及其原来的单位，重新填写后清除。旧数值不换算、不套用，但要让用户知道。
+    private string? _droppedReference;
+
+    /// <summary>参考场强因单位确定或改变而清空时的提示；没有清空过或已重新填写时为 null。</summary>
+    public string? ReferenceFieldNotice => _droppedReference == null ? null
+        : $"单位{(ReferenceUnit.Length > 0 ? $"已确定为 {ReferenceUnit}" : "已改变")}，之前填写的参考场强 {_droppedReference}没有沿用。"
+          + "请按新单位在第 1 步重新填写；留空则按样本估算。";
+
+    /// <summary>单位即将由 <paramref name="previousUnit"/> 变为别的单位：清空参考场强并记下原来的数值。</summary>
+    private void DropReferenceField(string? previousUnit)
+    {
+        if (ReferenceFieldStrength is not { } value) return;
+        var unit = OrthogonalityParams.CanonicalUnit(previousUnit);
+        ReferenceFieldStrength = null;
+        _droppedReference = value.ToString("G15", CultureInfo.InvariantCulture) + (unit.Length > 0 ? $" {unit} " : "（填写时单位未定）");
+    }
+
+    partial void OnReferenceFieldStrengthChanged(double? value)
+    {
+        if (value == null || _droppedReference == null) return;
+        _droppedReference = null;
+        OnPropertyChanged(nameof(ReferenceFieldNotice));
+    }
+
+    private void OnReferenceUnitChanged()
+    {
+        OnPropertyChanged(nameof(ReferenceUnit));
+        OnPropertyChanged(nameof(ReferenceUnitText));
+        OnPropertyChanged(nameof(ReferenceFieldNotice));
+    }
+
+    /// <summary>换一批样本后的状态文字：参考场强被清空而还没有重新填写时一并说明。</summary>
+    private string WithReferenceNotice(string status) =>
+        ReferenceFieldNotice is { } notice ? $"{status.TrimEnd('。')}。{notice}" : status;
 
     /// <summary>
     /// 换一批拟合数据：样本、单位、通道数与来源一起替换，清掉上一批的结果，返回这一批的代号；旧批次的回调与计算不再生效。
@@ -84,7 +122,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     private long ReplaceBatch(IEnumerable<double[]> first, IEnumerable<double[]> second, string unit, int channelCount,
         int[]? map, string sourceKey, bool manualPoints = false)
     {
-        if (OrthogonalityParams.CanonicalUnit(ReferenceUnit) != unit) ReferenceFieldStrength = null;
+        if (OrthogonalityParams.CanonicalUnit(ReferenceUnit) != unit) DropReferenceField(ReferenceUnit);
         var generation = _samples.Replace(first, second, unit, channelCount, sourceKey, map, manualPoints);
         FittingUnit = unit;
         CalculationResult = null;
@@ -93,7 +131,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         SavedProfile = null;
         SavedSecondProfile = null;
         OnPropertyChanged(nameof(CollectedUnit));
-        OnPropertyChanged(nameof(ReferenceUnit)); OnPropertyChanged(nameof(ReferenceUnitText));
+        OnReferenceUnitChanged();
         Guide.RefreshPoints();
         return generation;
     }
@@ -231,7 +269,11 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         RunOnUi(() =>
         {
             IsDeviceConnected = connection != null;
-            // 采集中途换了连接由读数回调发现并停止；这里只更新可选通道。
+            // 断开不结束采集：已有样本保留，同样的通道布局重新连接后继续（通道布局变了由读数回调发现并停止）。
+            if (IsCollecting)
+                CollectionStatus = connection == null
+                    ? "设备已断开：已采集的样本保留，重新连接后继续。如果要换设备，请先结束采集，重新开始一批。"
+                    : IsManualMode ? $"已重新连接：收满 {LiveCalibrationCollector.RecentBufferSize} 条新读数后可以继续记录。" : "已重新连接，继续采集。";
             if (DataSource == CalibrationDataSource.Live && !IsCollecting) RefreshFittingChannels();
         });
     }
@@ -485,10 +527,10 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         LiveValuesText = "—";
         CollectionSummary = $"实时数据 · {(plan.Manual ? "手动 48 点" : "连续采集")} · "
             + $"{string.Join("；", plan.Labels.Chunk(3).Select(group => string.Join(" / ", group)))}（{CollectedUnit}）";
-        CollectionStatus = SelectedMode == CalibrationCollectionMode.Manual48
+        CollectionStatus = WithReferenceNotice(SelectedMode == CalibrationCollectionMode.Manual48
             ? "手动模式：按示意图摆好并停稳，点「记录当前点」（这里或顶部链路条都可以）。建议采满 48 个方位，计算至少需要 "
               + $"{OrthogonalityCalculator.ManualMinSampleCount} 个有效样本。"
-            : "采集中（连续模式）：缓慢旋转传感器，尽量覆盖所有方位。";
+            : "采集中（连续模式）：缓慢旋转传感器，尽量覆盖所有方位。");
         IsCollecting = true;
 
         DataValidation = null;
@@ -755,16 +797,35 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             bool dual = SelectedSensorType == SensorType.DualTriaxialFluxgate;
             var imported = CalibrationCsvImporter.Parse(File.ReadAllLines(path), dual);
 
+            if (imported.Error != null)
+            {
+                CollectionStatus = $"导入失败：{imported.Error}";
+                return;
+            }
             if (imported.First.Count == 0)
             {
-                CollectionStatus = "导入失败：文件中未找到有效的三轴数据。点击 [格式说明] 查看支持的格式。";
+                CollectionStatus = "导入失败：文件中未找到有效的三轴数据。" + DescribeRows(imported.SkippedDetails, imported.SkippedLines)
+                    + "点击 [格式说明] 查看支持的格式。";
+                return;
+            }
+            // 表头写明了单位时必须与所选单位一致；不换算，也不替用户改选。
+            if (imported.Unit.Length > 0 && imported.Unit != importUnit)
+            {
+                CollectionStatus = $"导入失败：文件表头的单位是 {imported.Unit}，所选“CSV 数值单位”是 {importUnit}。不会自动换算，请核对后改选 {imported.Unit} 再导入。";
                 return;
             }
 
             ReplaceSamples(imported.First, imported.Second, importUnit, dual ? 6 : 3, null, FileSourceKey);
 
             string skipInfo = imported.SkippedLines > 0 ? $"（跳过 {imported.SkippedLines} 行）" : "";
-            CollectionStatus = $"已从文件导入 {imported.First.Count} 个样本{skipInfo}";
+            var details = DescribeRows(imported.SkippedDetails, imported.SkippedLines);
+            if (dual && imported.Second.Count < imported.First.Count)
+                details += $"第二组只有 {imported.Second.Count} 个样本：" + DescribeRows(imported.SecondGroupDetails, imported.First.Count - imported.Second.Count);
+            if (imported.IsCorrectedExport)
+                details += "注意：这是改正后的导出，不是原始读数；用它拟合出的参数不能用于改正原始读数。";
+            var status = $"已从文件导入 {imported.First.Count} 个样本{skipInfo}"
+                + (imported.Unit.Length > 0 ? $"，单位与表头一致（{imported.Unit}）" : "");
+            CollectionStatus = WithReferenceNotice(details.Length > 0 ? $"{status}。{details}" : status);
 
             UpdateCoverageEstimate();
             RunDataValidation();
@@ -775,6 +836,10 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             CollectionStatus = $"导入失败：{ex.Message}";
         }
     }
+
+    /// <summary>列出前几个有问题的行；没有时为空。</summary>
+    private static string DescribeRows(IReadOnlyList<string> details, int total) => details.Count == 0 ? ""
+        : string.Join("；", details) + (total > details.Count ? $"；等共 {total} 行" : "") + "。";
 
     /// <summary>
     /// 用导入的样本替换当前样本（文件或会话来源），连同来源与所用通道一起记下：导入文件没有通道映射，
@@ -1160,7 +1225,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             }
 
             ReplaceSamples(importedData, importedDataSecond, sourceUnit, requiredCols, map, CurrentFittingSourceKey());
-            CollectionStatus = $"已从会话 '{session.Name}' 加载 {importedData.Count} 个样本（{sourceUnit}，{string.Join("、", map.Select(i => session.ChannelNames[i]))}）";
+            CollectionStatus = WithReferenceNotice($"已从会话 '{session.Name}' 加载 {importedData.Count} 个样本（{sourceUnit}，{string.Join("、", map.Select(i => session.ChannelNames[i]))}）");
 
             UpdateCoverageEstimate();
             RunDataValidation();
