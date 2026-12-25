@@ -109,6 +109,9 @@ public class SessionInfo
     public ConnectionType ConnectionType { get; set; }
     public string? Notes { get; set; }
     public long TotalReadings { get; set; }
+
+    /// <summary>列表中显示的条数。</summary>
+    public string ReadingsText => $"{TotalReadings:N0} 条";
 }
 
 /// <summary>会话是否可能正在被采集，用于删除前判断。</summary>

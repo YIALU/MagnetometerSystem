@@ -197,4 +197,65 @@ public class CalibrationCsvImporterTests
         AssertSamples(dual.First, [1, 2, 3]);
         AssertSamples(dual.Second, [4, 5, 6]);
     }
+
+    // ---- 没有表头、分号分隔、逗号作小数点 ----
+
+    [Fact]
+    public void SemicolonFileWithDecimalCommas_IsReadCorrectly()
+    {
+        var single = CalibrationCsvImporter.Parse(["1,5;-2,5;3,25E2", "4;5;6", "--;7,5;8,5", "7,5;;8,5"], dual: false);
+        Assert.Null(single.Error);
+        AssertSamples(single.First, [1.5, -2.5, 325], [4, 5, 6]);
+        Assert.Equal(2, single.SkippedLines);
+
+        var dual = CalibrationCsvImporter.Parse(["1,5;2,5;3,5;4,5;5,5;6,5"], dual: true);
+        AssertSamples(dual.First, [1.5, 2.5, 3.5]);
+        AssertSamples(dual.Second, [4.5, 5.5, 6.5]);
+
+        var quoted = CalibrationCsvImporter.Parse(["\"1,5\";\"2,5\";\"3,5\""], dual: false);
+        AssertSamples(quoted.First, [1.5, 2.5, 3.5]);
+    }
+
+    [Theory]
+    [InlineData("07.10.2026 08:00:00")]
+    [InlineData("2026-10-07 08:00:00,123")]
+    [InlineData("2026-10-07T08:00:00")]
+    public void SemicolonFileWithDecimalCommas_KeepsTimestampAndExtraColumnsInPlace(string time)
+    {
+        var result = CalibrationCsvImporter.Parse([$"{time};48123,456;2,5;3,5;25,1", $"{time};4,5;5,5;6,5;25,2"], dual: false);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [48123.456, 2.5, 3.5], [4.5, 5.5, 6.5]);
+    }
+
+    [Theory]
+    [InlineData("1,234;2,345;3,456")]                 // 小数点还是千位分隔符
+    [InlineData("1.234,5;2,5;3,5")]                   // 同时有点和逗号
+    [InlineData("1,5;2.5;3")]                         // 两种小数点
+    [InlineData("1,5;2,5")]                           // 按分号只有两列，按逗号有四列
+    [InlineData("1,5;2,5;3,5|1,2,3")]                 // 有的行没有分号
+    [InlineData("1,5;2,5;3,5|1,2,3;4,5,6")]           // 同一文件里两种写法
+    public void SemicolonAndCommaThatCannotBeTold_AreRejectedWithAReason(string text)
+    {
+        var result = CalibrationCsvImporter.Parse(text.Split('|'), dual: false);
+        Assert.Empty(result.First);
+        Assert.Contains("小数点", result.Error);
+        Assert.Contains("表头", result.Error);
+    }
+
+    [Fact]
+    public void DecimalCommaFileWithTooFewColumnsForDual_IsRejectedInsteadOfSplitIntoSix()
+    {
+        var result = CalibrationCsvImporter.Parse(["1,5;2,5;3,5"], dual: true);
+        Assert.Empty(result.First);
+        Assert.NotNull(result.Error);
+    }
+
+    [Fact]
+    public void SemicolonsBetweenCommaSeparatedGroups_StillSplitOnBoth()
+    {
+        var grouped = CalibrationCsvImporter.Parse(["1,2,3;4,5,6"], dual: true);
+        AssertSamples(grouped.First, [1, 2, 3]);
+        AssertSamples(grouped.Second, [4, 5, 6]);
+        AssertSamples(CalibrationCsvImporter.Parse(["2026-10-07 08:00:00;1,2,3"], dual: false).First, [1, 2, 3]);
+    }
 }

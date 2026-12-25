@@ -59,6 +59,29 @@ public class SessionDeletionWorkflowTests
     });
 
     [Fact]
+    public Task FailedDeletion_IsShownAsUnfinished_AndCanBeContinuedFromTheList() => RunAsync(async f =>
+    {
+        var id = await f.StartOtherAsync(3_000);
+        await f.Other.EndSessionAsync(id);
+        f.Execute("CREATE TRIGGER fail_delete BEFORE DELETE ON readings WHEN OLD.data LIKE '%[2500]%' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+        f.Dialogs.ConfirmAnswer = true;
+
+        await f.DeleteAsync(id);
+        Assert.Contains("再次删除", Assert.Single(f.Dialogs.Notifications).Message);
+        var shown = f.Sessions.Sessions.Single(s => s.Id == id); // 失败后列表已刷新
+        Assert.Equal("删除未完成", shown.ReadingsText);
+        var analysis = new AnalysisViewModel(f.Storage);
+        await analysis.RefreshSessionsCommand.ExecuteAsync(null);
+        Assert.DoesNotContain(analysis.Sessions, s => s.Id == id);
+
+        f.Execute("DROP TRIGGER fail_delete");
+        await f.Sessions.DeleteSessionCommand.ExecuteAsync(shown);
+        Assert.Empty(await f.Storage.GetSessionsAsync());
+        Assert.Empty(f.Sessions.Sessions);
+        Assert.Single(f.Dialogs.Notifications);
+    });
+
+    [Fact]
     public Task LiveAcquisitionThroughSessionPage_ContinuesDuringLargeCorrectionSave() => RunAsync(async f =>
     {
         var history = await f.StartOtherAsync(12_000);
@@ -107,6 +130,7 @@ public class SessionDeletionWorkflowTests
         {
             Type = SensorType.Generic, SampleRate = 100, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
         };
+        public required string DatabasePath { get; init; }
         public required DataBus Bus { get; init; }
         public required SqliteStorageService Storage { get; init; }
         public required SqliteStorageService Other { get; init; }
@@ -122,10 +146,19 @@ public class SessionDeletionWorkflowTests
             var dialogs = new FakeDialogService();
             return new Fixture
             {
-                Bus = bus, Storage = storage, Other = new SqliteStorageService(database, new DataBus()), Dialogs = dialogs,
+                DatabasePath = path, Bus = bus, Storage = storage, Other = new SqliteStorageService(database, new DataBus()), Dialogs = dialogs,
                 Sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(),
                     new SqliteCalibrationRepository(database), dialogs)
             };
+        }
+
+        public void Execute(string sql)
+        {
+            using var connection = new SqliteConnection($"Data Source={DatabasePath}");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            command.ExecuteNonQuery();
         }
 
         public async Task<string> StartOtherAsync(int count)
