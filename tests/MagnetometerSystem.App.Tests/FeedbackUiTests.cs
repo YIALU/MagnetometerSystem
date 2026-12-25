@@ -312,6 +312,33 @@ public sealed class FeedbackUiTests
         finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
     });
 
+    [Fact]
+    public Task RefreshIsDisabledUntilTheFirstPreviewReadCompletes() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-preview-slow-" + Guid.NewGuid(), "draft.json");
+        var logs = new PendingLogSource(); var vm = new FeedbackViewModel(new Client(), new(path), logs);
+        var dialog = new FeedbackDialog(vm) { Left = -10000, Top = -10000, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+        try
+        {
+            dialog.Show(); await WpfTestHost.PumpAsync();
+            var link = (System.Windows.Documents.Hyperlink)dialog.FindName("PreviewLogsLink");
+            link.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent)); await WpfTestHost.PumpAsync();
+            var preview = Assert.Single(dialog.OwnedWindows.Cast<Window>());
+            var refresh = Assert.Single(LogicalDescendants(preview).OfType<Button>());
+            Assert.False(refresh.IsEnabled);
+            logs.Pending.SetResult("第一次读取"); await WpfTestHost.PumpAsync();
+            Assert.Equal("第一次读取", Assert.Single(LogicalDescendants(preview).OfType<TextBox>()).Text);
+            Assert.True(refresh.IsEnabled);
+        }
+        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    });
+
+    private sealed class PendingLogSource : IFeedbackLogSource
+    {
+        public TaskCompletionSource<string?> Pending { get; } = new();
+        public Task<string?> CollectAsync(CancellationToken ct = default) => Pending.Task;
+    }
+
     private static IEnumerable<DependencyObject> LogicalDescendants(DependencyObject root)
     {
         foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())

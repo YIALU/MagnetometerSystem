@@ -43,21 +43,19 @@ public partial class FeedbackDialog : Window
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             BorderThickness = new Thickness(0), Padding = new Thickness(8)
         };
+        var refresh = new Button { Content = "刷新日志", Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Right };
         async Task ShowAsync(Func<Task<string?>> read)
         {
+            // 读取期间不能再刷新：先开始的读取若后完成，会用旧内容盖住将要发送的新快照。
+            refresh.IsEnabled = false;
             string? text;
             try { text = await read(); }
             catch { text = null; }
             box.Text = string.IsNullOrEmpty(text) ? "没有找到可附带的日志。" : text;
             box.ScrollToEnd();
-        }
-        var refresh = new Button { Content = "刷新日志", Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Right };
-        refresh.Click += async (_, _) =>
-        {
-            refresh.IsEnabled = false;
-            await ShowAsync(_vm.RefreshLogsAsync);
             refresh.IsEnabled = true;
-        };
+        }
+        refresh.Click += async (_, _) => await ShowAsync(_vm.RefreshLogsAsync);
         var hint = new TextBlock
         {
             Text = "提交时发送的就是下面这份内容，之后新增的日志不会加入；需要最新日志时点“刷新日志”。",
