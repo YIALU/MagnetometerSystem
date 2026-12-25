@@ -490,26 +490,27 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     }
 
     /// <summary>
-    /// 分批删除，批次之间让出写锁。每批行数按上一批的实际占锁时间调整，磁盘慢或行很大时也不会让实时保存等太久。
+    /// 分批删除，批次之间让出写锁。每批行数按上一批的实际占锁时间调整：实时保存单次最多等 2 秒，每批控制在 1 秒以内；
+    /// 占锁较短时加大，避免慢速磁盘上每次提交的固定开销拖长总时间。
     /// 数据删完后才删除会话行，删除标记随之级联清除。
     /// </summary>
     private async Task DeleteMarkedSessionAsync(string sessionId)
     {
-        const int firstBatch = 500, minBatch = 50, maxBatch = 10_000;
-        const double targetMs = 100;
-        double limit = firstBatch;
+        const int minBatch = 100, maxBatch = 20_000;
         foreach (var table in new[] { "corrected_readings", "readings" })
         {
-            int deleted, batch;
+            var batch = 1_000; // 两张表的行大小不同，各自从小批开始
+            int deleted, limit;
             do
             {
                 deleted = 0;
-                batch = (int)limit;
+                limit = batch;
                 var held = await WriteInTurnAsync(async (conn, tx) => deleted = await conn.ExecuteAsync(
-                    $"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE session_id = @sessionId LIMIT @batch)",
-                    new { sessionId, batch }, tx));
-                limit = Math.Clamp(batch * Math.Clamp(targetMs / Math.Max(1, held.TotalMilliseconds), 0.1, 2), minBatch, maxBatch);
-            } while (deleted == batch);
+                    $"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE session_id = @sessionId LIMIT @limit)",
+                    new { sessionId, limit }, tx));
+                if (held.TotalMilliseconds < 250) batch = Math.Min(limit * 2, maxBatch);
+                else if (held.TotalMilliseconds > 750) batch = Math.Max((int)(limit * 500 / held.TotalMilliseconds), minBatch);
+            } while (deleted == limit);
         }
         await WriteInTurnAsync((conn, tx) => conn.ExecuteAsync("DELETE FROM sessions WHERE id = @sessionId", new { sessionId }, tx));
     }
