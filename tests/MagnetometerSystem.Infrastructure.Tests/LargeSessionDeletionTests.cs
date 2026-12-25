@@ -10,6 +10,7 @@ using Microsoft.Data.Sqlite;
 namespace MagnetometerSystem.Infrastructure.Tests;
 
 /// <summary>删除大会话：不长时间占用写锁；中途失败不留下看起来完整的会话，再次删除能继续。</summary>
+[Collection(ExclusiveTests.Name)]
 public sealed class LargeSessionDeletionTests : IAsyncLifetime
 {
     private const string PendingMark = "删除未完成";

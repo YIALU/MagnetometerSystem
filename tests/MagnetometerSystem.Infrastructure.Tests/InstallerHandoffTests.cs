@@ -6,6 +6,7 @@ using MagnetometerSystem.Infrastructure.Update;
 namespace MagnetometerSystem.Infrastructure.Tests;
 
 [SupportedOSPlatform("windows")]
+[Collection(ExclusiveTests.Name)]
 public class InstallerHandoffTests
 {
     [WindowsFact]
@@ -61,8 +62,8 @@ public class InstallerHandoffTests
 
     private static async Task WaitForAsync(Func<bool> condition, Process? child = null)
     {
-        // Cold Windows PowerShell startup on a shared CI runner can exceed ten
-        // seconds. Wait for actual readiness, with early exit diagnostics.
+        // Wait for actual readiness, with early exit diagnostics. The class runs outside the
+        // parallel phase, so the limit covers process startup rather than disk contention.
         var elapsed = Stopwatch.StartNew();
         while (!condition() && elapsed.Elapsed < TimeSpan.FromSeconds(30))
         {

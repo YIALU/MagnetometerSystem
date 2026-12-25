@@ -9,6 +9,7 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 /// 仓库里没有应用项目，通过全部检查后会停在 dotnet publish，不会真正打包。
 /// </summary>
 [SupportedOSPlatform("windows")]
+[Collection(ExclusiveTests.Name)]
 public sealed class BuildScriptVersionTests : IDisposable
 {
     private const string PassedAllChecks = "dotnet publish 失败";
