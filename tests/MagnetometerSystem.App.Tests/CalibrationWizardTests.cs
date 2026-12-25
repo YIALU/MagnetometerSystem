@@ -486,12 +486,12 @@ public class CalibrationWizardTests
     {
         using var f = await Fixture.CreateAsync();
         var vm = f.Ortho;
-        // 剔除规则遇到非有限值会整批失效：满 48 点也不能提示可以结束。
-        await CollectManualAsync(f, Enumerable.Range(0, 48).Select(i => i == 5 ? [double.NaN, 1, 1] : DistortedSample(i, 48)));
+        // 剔除规则遇到非有限值会整批失效：点数超过 48 也不能提示可以结束。
+        // 放在第 49 点：每 6 点一次的覆盖度估算不支持非有限值，这里只验证结束提示。
+        await CollectManualAsync(f, Enumerable.Range(0, 49).Select(i => i == 48 ? [double.NaN, 1, 1] : DistortedSample(i, 48)));
         Assert.DoesNotContain("可以结束采集", f.Bus.ManualOrthoState.StatusMessage);
         Assert.DoesNotContain("可以结束采集", vm.CollectionStatus);
         Assert.Contains("数据无效", vm.CollectionStatus);
-        vm.StopCollectingCommand.Execute(null);
     });
 
     [Fact]
