@@ -371,8 +371,34 @@
                                         </TextBlock>
                                     </DockPanel>
 
-                                    <!-- 48 点格子：6 个面 × 8 个方向，点格子可换点或重录 -->
-                                    <StackPanel Margin="0,0,0,10" Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="{Binding LiveValuesText}" FontFamily="{DynamicResource MonoFont}" FontSize="12.5" Margin="0,0,0,10"
+                                               Foreground="{DynamicResource Ink2Brush}" TextTrimming="CharacterEllipsis"
+                                               Visibility="{Binding IsCollecting, Converter={StaticResource BoolToVis}}"/>
+
+                                    <!-- 未开始 -->
+                                    <Button Content="开始采集" Style="{StaticResource PrimaryButton}" Height="36" Command="{Binding StartCollectingCommand}"
+                                            Visibility="{Binding IsCollecting, Converter={StaticResource InverseBoolToVis}}"/>
+
+                                    <!-- 采集中 -->
+                                    <StackPanel Visibility="{Binding IsCollecting, Converter={StaticResource BoolToVis}}">
+                                        <StackPanel Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
+                                            <!-- 与链路条按钮相同：上一次记录或换点之后收满 10 条新读数即可记录，不受指导提示限制 -->
+                                            <Button Content="记录当前点" Style="{StaticResource PrimaryButton}" Height="40" FontSize="14"
+                                                    IsEnabled="{Binding ManualState.HasEnoughBuffer}" Command="{Binding RecordCurrentPointCommand}"/>
+                                            <DockPanel Margin="0,8,0,0">
+                                                <Button DockPanel.Dock="Right" Content="结束采集" Style="{StaticResource SmallButton}" Command="{Binding StopCollectingCommand}"/>
+                                                <Button Content="撤销上一点" Style="{StaticResource SmallButton}" Command="{Binding UndoLastPointCommand}" Margin="0,0,6,0"/>
+                                                <Button Content="跳过此点" Style="{StaticResource SmallButton}" Command="{Binding Guide.SkipPointCommand}" Margin="0,0,6,0"
+                                                        ToolTip="转到下一个未记录的点；跳过的点仍算未记录"/>
+                                                <Button Content="清空重来" Style="{StaticResource SmallButton}" Command="{Binding ClearManualPointsCommand}" HorizontalAlignment="Left"/>
+                                            </DockPanel>
+                                        </StackPanel>
+                                        <Button Content="结束采集" Height="36" Command="{Binding StopCollectingCommand}"
+                                                Visibility="{Binding IsContinuousMode, Converter={StaticResource BoolToVis}}"/>
+                                    </StackPanel>
+
+                                    <!-- 48 点格子：6 个面 × 8 个方向，点格子可换点或重录；放在按钮下方，窗口较矮时按钮仍可见 -->
+                                    <StackPanel Margin="0,14,0,0" Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
                                         <DockPanel Margin="0,0,0,2">
                                             <Border DockPanel.Dock="Left" Width="62"/>
                                             <ItemsControl ItemsSource="{Binding Guide.Headings}" Focusable="False">
@@ -409,32 +435,6 @@
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
                                         <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0" Text="{Binding Guide.MissingText}"/>
-                                    </StackPanel>
-
-                                    <TextBlock Text="{Binding LiveValuesText}" FontFamily="{DynamicResource MonoFont}" FontSize="12.5" Margin="0,0,0,10"
-                                               Foreground="{DynamicResource Ink2Brush}" TextTrimming="CharacterEllipsis"
-                                               Visibility="{Binding IsCollecting, Converter={StaticResource BoolToVis}}"/>
-
-                                    <!-- 未开始 -->
-                                    <Button Content="开始采集" Style="{StaticResource PrimaryButton}" Height="36" Command="{Binding StartCollectingCommand}"
-                                            Visibility="{Binding IsCollecting, Converter={StaticResource InverseBoolToVis}}"/>
-
-                                    <!-- 采集中 -->
-                                    <StackPanel Visibility="{Binding IsCollecting, Converter={StaticResource BoolToVis}}">
-                                        <StackPanel Visibility="{Binding IsManualMode, Converter={StaticResource BoolToVis}}">
-                                            <!-- 与链路条按钮相同：上一次记录或换点之后收满 10 条新读数即可记录，不受指导提示限制 -->
-                                            <Button Content="记录当前点" Style="{StaticResource PrimaryButton}" Height="40" FontSize="14"
-                                                    IsEnabled="{Binding ManualState.HasEnoughBuffer}" Command="{Binding RecordCurrentPointCommand}"/>
-                                            <DockPanel Margin="0,8,0,0">
-                                                <Button DockPanel.Dock="Right" Content="结束采集" Style="{StaticResource SmallButton}" Command="{Binding StopCollectingCommand}"/>
-                                                <Button Content="撤销上一点" Style="{StaticResource SmallButton}" Command="{Binding UndoLastPointCommand}" Margin="0,0,6,0"/>
-                                                <Button Content="跳过此点" Style="{StaticResource SmallButton}" Command="{Binding Guide.SkipPointCommand}" Margin="0,0,6,0"
-                                                        ToolTip="转到下一个未记录的点；跳过的点仍算未记录"/>
-                                                <Button Content="清空重来" Style="{StaticResource SmallButton}" Command="{Binding ClearManualPointsCommand}" HorizontalAlignment="Left"/>
-                                            </DockPanel>
-                                        </StackPanel>
-                                        <Button Content="结束采集" Height="36" Command="{Binding StopCollectingCommand}"
-                                                Visibility="{Binding IsContinuousMode, Converter={StaticResource BoolToVis}}"/>
                                     </StackPanel>
 
                                     <!-- 原始数据文件：开始采集时创建，逐点追加；停止后保留，便于查看或交给他人 -->

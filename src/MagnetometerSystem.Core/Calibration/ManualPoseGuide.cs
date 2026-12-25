@@ -106,8 +106,7 @@ public sealed class ManualPoseGuide
         // 重录刚记录的那一点时可以不动；其余情况下方向没有变化就是还停在上一个姿态。
         var last = others.Where(r => r.Point == input.LastPoint).Select(r => ((int Point, Vector3 Direction)?)r).FirstOrDefault();
         if (last is { } previous && ManualPoses.FaceOf(previous.Point) != face && Angle(previous.Direction, latest) < MinMoveDegrees)
-            return new(ManualGuideStage.ChangeFace,
-                $"请换到“{ManualPoses.Faces[face].Name}”：{ManualPoses.DescribeFaceChange(ManualPoses.FaceOf(previous.Point), face)}");
+            return new(ManualGuideStage.ChangeFace, $"请先换到“{ManualPoses.Faces[face].Name}”这一面");
 
         // 磁场的仰角不随水平转动改变，各面都应相同；明显不同只能说明姿态或轴设定可能不对，不能据此认出是哪个面。
         if (others.Length > 0)

@@ -107,8 +107,8 @@ public class ManualPoseGuideTests
         Assert.Equal("放倒，侧标转到上面", ManualPoses.DescribeFaceChange(1, 2));
         Assert.Equal("滚 90°，侧标到右边", ManualPoses.DescribeFaceChange(2, 3));
         // 换了顺序：“再滚 90°”只在从上一行过来时成立，否则直接说明目标姿态。
-        Assert.Equal("横放，顺着头看，侧标在左", ManualPoses.DescribeFaceChange(0, 5));
-        Assert.Equal("横放，顺着头看，侧标在右", ManualPoses.DescribeFaceChange(null, 3));
+        Assert.Equal("摆成“侧标朝左”", ManualPoses.DescribeFaceChange(0, 5));
+        Assert.Equal("摆成“侧标朝右”", ManualPoses.DescribeFaceChange(null, 3));
     }
 
     [Fact]

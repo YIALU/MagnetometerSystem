@@ -211,7 +211,7 @@ public sealed class LiveCalibrationCollector : IDisposable
             if (_currentPoint is not { } current)
                 return Rejected($"{ManualPoses.Count} 点都已记录；要重录某一点，先在格子里选中它", buffered);
             if (buffered == 0)
-                return Rejected("还没有收到新读数：确认设备已连接并在输出数据", buffered);
+                return Rejected("上一次记录或换点之后还没有收到读数：确认设备已连接并在输出数据", buffered);
             // 每个点承诺为 RecentBufferSize 条新读数的均值；不足时不记录（页面按钮、链路条按钮和快捷键一致）。
             if (buffered < RecentBufferSize)
                 return Rejected($"缓冲中（{buffered}/{RecentBufferSize}），收满 {RecentBufferSize} 条新读数后再记录", buffered);

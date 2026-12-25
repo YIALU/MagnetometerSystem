@@ -382,6 +382,7 @@ public class ManualCalibrationGuideTests
         try
         {
             window.Show();
+            await SaveAsync($"manual48-{shape}-start.png");
             SetAxes(vm);
             await f.StartAsync(vm);
             for (int point = 0; point < target; point++)
@@ -397,6 +398,14 @@ public class ManualCalibrationGuideTests
             Assert.True(drawing.ActualWidth >= 180 && drawing.ActualHeight >= 160, $"示意图 {drawing.ActualWidth}×{drawing.ActualHeight}");
             var cells = Descendants<Button>(window).Where(b => b.DataContext is ManualPointSlot && b.IsVisible).ToArray();
             Assert.Equal(48, cells.Length);
+            // 不滚动就能看到提示、示意图和「记录当前点」。
+            var record = Assert.Single(Descendants<Button>(window), b => b.IsVisible && Equals(b.Content, "记录当前点"));
+            var viewport = Descendants<ScrollViewer>(window).First(v => v.IsAncestorOf(record));
+            foreach (FrameworkElement element in new FrameworkElement[] { record, drawing })
+            {
+                var bottom = element.TranslatePoint(new Point(0, element.ActualHeight), viewport).Y;
+                Assert.True(bottom <= 520, $"{element.GetType().Name} 底边在 {bottom:0}，窗口较矮时会被挤出可视区");
+            }
             await SaveAsync($"manual48-{shape}-turn.png");
 
             f.Hold(vm, Pose(target));

@@ -65,12 +65,12 @@ public static class ManualPoses
 
     /// <summary>
     /// 从 <paramref name="from"/> 面（还没有记录过时为 null）换到 <paramref name="to"/> 面怎么做；同一面返回 null。
-    /// “再滚 90°”之类的动作只在从上一行过来时成立，其他顺序直接说明目标姿态。
+    /// “再滚 90°”之类的动作只在从上一行过来时成立，其他顺序只说目标面。
     /// </summary>
     public static string? DescribeFaceChange(int? from, int to)
     {
         if (from == to) return null;
-        return to == (from ?? -1) + 1 ? Faces[to].Change : Faces[to].How;
+        return to == (from ?? -1) + 1 ? Faces[to].Change : $"摆成“{Faces[to].Name}”";
     }
 
     /// <summary><paramref name="after"/> 之后（到末尾后从头继续）第一个未记录的点；全部已记录时返回 null。</summary>
