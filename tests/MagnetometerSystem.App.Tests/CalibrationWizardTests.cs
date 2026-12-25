@@ -315,6 +315,185 @@ public class CalibrationWizardTests
         ], body.Skip(1).Select(WithoutTimestamp));
     });
 
+    /// <summary>手动记录一批点：每点送满 10 条同一方位的读数再记录。</summary>
+    private static async Task CollectManualAsync(Fixture f, IEnumerable<double[]> points)
+    {
+        var vm = f.Ortho;
+        var channels = vm.IsDualSensor ? 6 : 3;
+        vm.CurrentStep = 2;
+        vm.SelectedMode = CalibrationCollectionMode.Manual48;
+        await f.PrepareLiveAsync(channels);
+        vm.StartCollectingCommand.Execute(null);
+        Assert.True(vm.IsCollecting, vm.CollectionStatus);
+        foreach (var point in points)
+        {
+            for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading(point));
+            vm.RecordCurrentPointCommand.Execute(null);
+        }
+    }
+
+    private static double[] UpperHemisphere(int i, int count)
+    {
+        double z = 1 - (i + .5) / count, r = Math.Sqrt(1 - z * z), phi = i * Math.PI * (3 - Math.Sqrt(5));
+        return [50000 * r * Math.Cos(phi), 50000 * r * Math.Sin(phi), 50000 * z];
+    }
+
+    [Fact]
+    public Task Manual48_Calculates_AndKeepsItsMinimumAfterSwitchingMode() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        await CollectManualAsync(f, Enumerable.Range(0, 48).Select(i => DistortedSample(i, 48)));
+        Assert.Equal("已达 48 点，可以结束采集", f.Bus.ManualOrthoState.StatusMessage);
+        Assert.Contains("可以结束采集", vm.CollectionStatus);
+        vm.StopCollectingCommand.Execute(null);
+        Assert.Contains("43 个有效样本", vm.StepGateText);
+        Assert.DoesNotContain("200", vm.ValidationStatusText);
+        Assert.DoesNotContain("方位覆盖不足", vm.ValidationStatusText);
+
+        // 采完后切换界面选项：门槛与提示仍按这一批的采集方式。
+        vm.SelectedMode = CalibrationCollectionMode.Continuous;
+        vm.NextStepCommand.Execute(null);
+        Assert.DoesNotContain("200", vm.ValidationStatusText);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.True(vm.CalculationResult?.Success, vm.CalculationStatus);
+        Assert.Equal(48, vm.CalculationResult!.Quality.SampleCount);
+        Assert.InRange(vm.CalculationResult.Parameters.Offset[0], 119, 121);
+        Assert.True(vm.CanGoNext);
+
+        // 换入文件后恢复 100，即使界面又选回手动。
+        vm.SelectedMode = CalibrationCollectionMode.Manual48;
+        Directory.CreateDirectory(f.RawDir);
+        foreach (var count in new[] { 99, 100 })
+        {
+            var path = Path.Combine(f.RawDir, $"file{count}.csv");
+            File.WriteAllLines(path, Enumerable.Range(0, count).Select(i =>
+                string.Join(",", DistortedSample(i, count).Select(v => v.ToString("R", CultureInfo.InvariantCulture)))));
+            vm.ImportCsvFile(path);
+            Assert.Equal(count, vm.CollectedSampleCount);
+            Assert.Contains("建议至少 200 个", vm.ValidationStatusText);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            AssertDefaultMinimum(vm, count);
+        }
+    });
+
+    private static void AssertDefaultMinimum(OrthogonalityCalibrationViewModel vm, int count)
+    {
+        if (count >= 100) { Assert.True(vm.CalculationResult?.Success, vm.CalculationStatus); return; }
+        Assert.Null(vm.CalculationResult);
+        Assert.Contains("当前 99 个", vm.CalculationStatus);
+        Assert.Contains("需要 100 个", vm.CalculationStatus);
+        Assert.Contains("还差 1 个", vm.CalculationStatus);
+    }
+
+    [Theory]
+    [InlineData(99)]
+    [InlineData(100)]
+    public Task ContinuousAndSession_KeepOneHundredMinimum(int count) => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.CurrentStep = 2;
+        await f.PrepareLiveAsync(3);
+        vm.StartCollectingCommand.Execute(null);
+        for (int i = 0; i < count; i++) f.Bus.PublishReading(Reading(DistortedSample(i, count)));
+        await WaitForAsync(() => vm.CollectedSampleCount == count);
+        vm.StopCollectingCommand.Execute(null);
+        Assert.Contains("建议至少 200 个", vm.ValidationStatusText);
+        vm.SelectedMode = CalibrationCollectionMode.Manual48; // 连续采完再选手动，不能放宽门槛
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        AssertDefaultMinimum(vm, count);
+
+        // 经真实 SQLite 保存并加载的会话。
+        var id = await f.Storage.StartSessionAsync("已保存会话", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 3, ChannelNamesOverride = ["X", "Y", "Z"], ChannelUnitsOverride = ["nT", "nT", "nT"],
+        }, new ConnectionConfig());
+        await f.Storage.SaveReadingsAsync(Enumerable.Range(0, count).Select(i => new MagnetometerReading
+        {
+            SessionId = id, Timestamp = DateTime.UtcNow.AddMilliseconds(i), ChannelValues = DistortedSample(i, count),
+        }).ToArray());
+        await f.Storage.EndSessionAsync(id);
+        var session = Assert.Single((await f.Storage.GetSessionsAsync()).Where(s => s.Id == id));
+        await vm.LoadSessionDataAsync(session);
+        Assert.Equal(count, vm.CollectedSampleCount);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        AssertDefaultMinimum(vm, count);
+    });
+
+    [Fact]
+    public Task DualManual_OnlySecondGroupShort_NamesTheGroup() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        // 45 点：第一组全部有效；第二组有 3 个异常点，剔除后只剩 42 个。
+        await CollectManualAsync(f, Enumerable.Range(0, 45).Select(i =>
+        {
+            var second = DistortedSample(i, 45, i % 15 == 7 ? 62000 : 50000);
+            return DistortedSample(i, 45).Concat(second).ToArray();
+        }));
+        vm.StopCollectingCommand.Execute(null);
+        Assert.Contains("第二组有效样本不足", vm.CollectionStatus);
+        Assert.DoesNotContain("第一组", vm.CollectionStatus);
+
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.True(vm.CalculationResult?.Success, vm.CalculationStatus);
+        Assert.Null(vm.SecondCalculationResult);
+        Assert.Contains("第二组计算失败", vm.CalculationStatus);
+        Assert.Contains("当前 42 个", vm.CalculationStatus);
+        Assert.Contains("需要 43 个", vm.CalculationStatus);
+        Assert.Contains("已剔除 3 个", vm.CalculationStatus);
+        Assert.DoesNotContain("第一组计算失败", vm.CalculationStatus);
+
+        // 第二组没有样本（例如导入的文件缺列）时也说明差多少。
+        vm.ReplaceSamples(Enumerable.Range(0, 100).Select(i => DistortedSample(i, 100)).ToList(), [], "nT", 6);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.Contains("第二组计算失败", vm.CalculationStatus);
+        Assert.Contains("还差 100 个", vm.CalculationStatus);
+        // 仅第一组不足。
+        vm.ReplaceSamples(Enumerable.Range(0, 99).Select(i => DistortedSample(i, 99)).ToList(),
+            Enumerable.Range(0, 100).Select(i => DistortedSample(i, 100)).ToList(), "nT", 6);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.Contains("第一组计算失败", vm.CalculationStatus);
+        Assert.DoesNotContain("第二组计算失败", vm.CalculationStatus);
+    });
+
+    [Fact]
+    public Task DualManual_OnlySecondGroupConcentrated_WarnsButStillCalculates() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        await CollectManualAsync(f, Enumerable.Range(0, 48).Select(i =>
+            DistortedSample(i, 48).Concat(UpperHemisphere(i, 48)).ToArray()));
+        vm.StopCollectingCommand.Execute(null);
+        Assert.True(vm.HasValidationWarnings);
+        Assert.StartsWith("第二组方位覆盖不足", vm.ValidationStatusText);
+        Assert.DoesNotContain("第一组", vm.ValidationStatusText);
+
+        vm.NextStepCommand.Execute(null);
+        Assert.Equal(3, vm.CurrentStep);
+        Assert.StartsWith("第二组方位覆盖不足", vm.ValidationStatusText);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.True(vm.CalculationResult?.Success, vm.CalculationStatus);
+        Assert.True(vm.SecondCalculationResult?.Success, vm.CalculationStatus);
+        Assert.Equal("计算完成", vm.CalculationStatus);
+    });
+
+    [Fact]
+    public Task Manual48_WithNonFinitePoint_DoesNotSayCollectionCanEnd() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        // 剔除规则遇到非有限值会整批失效：点数超过 48 也不能提示可以结束。
+        // 放在第 49 点：每 6 点一次的覆盖度估算不支持非有限值，这里只验证结束提示。
+        await CollectManualAsync(f, Enumerable.Range(0, 49).Select(i => i == 48 ? [double.NaN, 1, 1] : DistortedSample(i, 48)));
+        Assert.DoesNotContain("可以结束采集", f.Bus.ManualOrthoState.StatusMessage);
+        Assert.DoesNotContain("可以结束采集", vm.CollectionStatus);
+        Assert.Contains("数据无效", vm.CollectionStatus);
+    });
+
     [Fact]
     public Task RawFile_ExistingNameIsNotOverwritten_AndWriteFailureIsShownWithoutStoppingCollection() => WpfTestHost.RunAsync(async () =>
     {

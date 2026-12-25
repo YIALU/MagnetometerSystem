@@ -13,7 +13,9 @@ public interface IOrthogonalityService
     /// <param name="rawData">N x 3 矩阵（每行为 Bx, By, Bz）</param>
     /// <param name="referenceFieldStrength">参考场强（与输入相同单位），null 则自动估计</param>
     /// <param name="unit">输入数据单位；未声明时结果单位保持未知。</param>
-    OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null);
+    /// <param name="minSampleCount">剔除异常点后至少需要的有效样本数；手动 48 点批次用 <see cref="OrthogonalityCalculator.ManualMinSampleCount"/>。</param>
+    OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null,
+        int minSampleCount = OrthogonalityCalculator.DefaultMinSampleCount);
 
     /// <summary>
     /// 对单个三轴读数应用正交度校正
