@@ -87,6 +87,24 @@ public class DataBus
     /// <summary>采集停止</summary>
     public event Action? AcquisitionStopped;
 
+    private volatile bool _isLiveAcquisitionActive;
+
+    /// <summary>
+    /// 实时采集从准备开始到收尾完成（尾批保存、会话结束）之间为 true。断开后 <see cref="CurrentConnection"/> 先变为空，
+    /// 此时尾批可能还在写入或等待重试；历史回放要等本属性变为 false 才能开始。
+    /// </summary>
+    public bool IsLiveAcquisitionActive => _isLiveAcquisitionActive;
+
+    /// <summary><see cref="IsLiveAcquisitionActive"/> 变化后触发，可能在后台线程。</summary>
+    public event Action? LiveAcquisitionActiveChanged;
+
+    private void SetLiveAcquisitionActive(bool active)
+    {
+        if (_isLiveAcquisitionActive == active) return;
+        _isLiveAcquisitionActive = active;
+        LiveAcquisitionActiveChanged?.Invoke();
+    }
+
     /// <summary>采集关键消费者失败；同步通知生产端停止接收，再异步清理连接及尾批。</summary>
     public event Action<Exception>? AcquisitionFaulted;
 
@@ -207,6 +225,7 @@ public class DataBus
             _acceptAcquisitionReadings = false;
             _acquisitionAcceptanceFault = null;
         }
+        SetLiveAcquisitionActive(true);
         _acquisitionChannelUnits = Array.AsReadOnly(config.ChannelUnits.ToArray());
         _acquisitionChannelNames = Array.AsReadOnly(config.ChannelNames.ToArray());
         AcquisitionConnectionConfig = connectionConfig;
@@ -235,7 +254,10 @@ public class DataBus
         CloseAcquisitionAcceptance();
         _acquisitionChannelUnits = Array.AsReadOnly(Array.Empty<string>());
         _acquisitionChannelNames = Array.AsReadOnly(Array.Empty<string>());
-        AcquisitionStopped?.Invoke();
+        // 曲线正由历史回放使用时（例如连接准备失败，回放没有让出），实时采集的停止不能停掉回放的显示。
+        if (!IsPlaybackMode) AcquisitionStopped?.Invoke();
+        // 停止通知发出之后才允许回放开始，两者不会交错。
+        SetLiveAcquisitionActive(false);
     }
 
     public async Task PublishAcquisitionStoppingAsync()

@@ -3,7 +3,8 @@ namespace MagnetometerSystem.Core.Helpers;
 /// <summary>
 /// 简易公式求值器（Shunting-yard 算法）
 /// 支持变量：CH0~CH7、Total
-/// 支持运算：+ - * / sqrt abs pow
+/// 支持运算：+ - * / sqrt abs pow；一元负号可用于数字、变量、括号和函数，优先级高于乘除（2*-CH0、-CH0*CH1）。
+/// 不支持 ^，乘方用 pow：-pow(CH0,2) 先乘方再取负，pow(-CH0,2) 先取负再乘方。
 /// 示例公式：CH0 / CH1、sqrt(CH0*CH0 + CH1*CH1 + CH2*CH2)
 /// </summary>
 public class FormulaEvaluator
@@ -50,6 +51,11 @@ public class FormulaEvaluator
                     {
                         return double.NaN;
                     }
+                    break;
+
+                case TokenType.Negate:
+                    if (stack.Count < 1) return double.NaN;
+                    stack.Push(-stack.Pop());
                     break;
 
                 case TokenType.Operator:
@@ -119,7 +125,7 @@ public class FormulaEvaluator
 
     #region Tokenizer & Parser
 
-    private enum TokenType { Number, Variable, Operator, Function, LeftParen, RightParen, Comma }
+    private enum TokenType { Number, Variable, Operator, Negate, Function, LeftParen, RightParen, Comma }
 
     private record Token(TokenType Type, string Name = "", double Value = 0);
 
@@ -139,10 +145,11 @@ public class FormulaEvaluator
 
             if (c == '+' || c == '-' || c == '*' || c == '/')
             {
-                // 处理负号（一元负号）
-                if (c == '-' && (tokens.Count == 0 || tokens[^1].Type == TokenType.LeftParen || tokens[^1].Type == TokenType.Operator))
+                // 一元负号：出现在开头、左括号、逗号或另一个运算符之后
+                if (c == '-' && (tokens.Count == 0 || tokens[^1].Type is TokenType.LeftParen or TokenType.Operator
+                    or TokenType.Negate or TokenType.Comma))
                 {
-                    // 一元负号，读取数字
+                    // 后面紧跟数字时直接读成负数，否则作为取负运算
                     i++;
                     int start = i;
                     while (i < formula.Length && (char.IsDigit(formula[i]) || formula[i] == '.'))
@@ -152,6 +159,7 @@ public class FormulaEvaluator
                     {
                         tokens.Add(new Token(TokenType.Number, Value: -negVal));
                     }
+                    else tokens.Add(new Token(TokenType.Negate));
                     continue;
                 }
 
@@ -220,6 +228,7 @@ public class FormulaEvaluator
                     break;
 
                 case TokenType.Function:
+                case TokenType.Negate: // 前缀运算：等操作数输出后再弹出
                     opStack.Push(token);
                     break;
 
@@ -230,8 +239,9 @@ public class FormulaEvaluator
 
                 case TokenType.Operator:
                     while (opStack.Count > 0
-                           && opStack.Peek().Type == TokenType.Operator
-                           && Precedence(opStack.Peek().Name) >= Precedence(token.Name))
+                           && (opStack.Peek().Type == TokenType.Negate
+                               || opStack.Peek().Type == TokenType.Operator
+                               && Precedence(opStack.Peek().Name) >= Precedence(token.Name)))
                     {
                         output.Add(opStack.Pop());
                     }

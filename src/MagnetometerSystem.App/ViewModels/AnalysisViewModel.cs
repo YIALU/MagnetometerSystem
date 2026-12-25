@@ -28,7 +28,11 @@ public sealed class AnalysisResultRow
     public required double[] Values { get; init; }
     public string Name => Channel.Name;
     public string Unit => Channel.Unit;
-    public string WarningText => string.Join(" ", Result.Warnings);
+    /// <summary>本次读取中只有处理值、缺少原始值的读数条数；大于 0 时结果不全是原始值。</summary>
+    public int ProcessedOnlyCount { get; init; }
+    public string ValueLabel => ProcessedOnlyCount == 0 ? "原始值" : ProcessedOnlyCount == Values.Length ? "处理值" : "原始值与处理值";
+    public string WarningText => string.Join(" ", ProcessedOnlyCount > 0
+        ? Result.Warnings.Prepend(AnalysisViewModel.DescribeProcessedOnly(ProcessedOnlyCount)) : Result.Warnings);
 }
 
 /// <summary>
@@ -137,7 +141,7 @@ public partial class AnalysisViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(CanRun))]
     private async Task RunAsync()
     {
-        if (SelectedSession is not { EndedAt: { } sessionEnd } session) return;
+        if (SelectedSession is not { EndedAt: not null } session) return;
         var channels = Channels.Where(c => c.IsSelected).ToArray();
         if (channels.Length == 0) { Report("请至少选择一个通道。", true); return; }
         if (!TryReadOffset(RangeStartText, out var startOffset) || !TryReadOffset(RangeEndText, out var endOffset))
@@ -163,9 +167,10 @@ public partial class AnalysisViewModel : ObservableObject
         try
         {
             // 起止按 UTC 计算：偏移秒数是实际经过时间，跨夏令时切换时不能按本地钟面相加。
+            // 留空的一端不设限：读数可能用设备时间，早于或晚于主机记录的会话起止。
             var startUtc = session.StartedAtUtc;
-            from = startOffset is { } a ? startUtc.AddSeconds(a) : startUtc;
-            to = endOffset is { } b ? startUtc.AddSeconds(b) : session.EndedAtUtc ?? sessionEnd.ToUniversalTime();
+            from = startOffset is { } a ? startUtc.AddSeconds(a) : DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+            to = endOffset is { } b ? startUtc.AddSeconds(b) : DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
         }
         catch (ArgumentOutOfRangeException)
         {
@@ -183,7 +188,10 @@ public partial class AnalysisViewModel : ObservableObject
         try
         {
             var maxPoints = Math.Max(1, MaxAnalysisValues / (1 + channels.Length));
-            var (times, columns) = await LoadAsync(session.Id, from, to, channels.Select(c => c.Index).ToArray(), maxPoints, token);
+            var indices = channels.Select(c => c.Index).ToArray();
+            // Microsoft.Data.Sqlite 的异步方法实际同步执行，整个读取循环放到后台，界面才能处理取消。
+            var (times, columns, processedOnly) = await Task.Run(() => LoadAsync(session.Id, from, to, indices, maxPoints, token), token);
+            token.ThrowIfCancellationRequested();
             if (times.Count > maxPoints)
             {
                 Report($"所选时间段超过 {maxPoints:N0} 个时间点（{channels.Length} 个通道时的上限），请缩短时间段或减少通道后再分析。", true);
@@ -195,21 +203,26 @@ public partial class AnalysisViewModel : ObservableObject
                 return;
             }
             Report($"正在计算 {channels.Length} 个通道…", false);
-            // 各通道共用同一组相对时间。
-            var seconds = times.Select(t => (t - times[0]).TotalSeconds).ToArray();
-            var rows = await Task.Run(() => channels.Select((c, k) =>
+            var rows = await Task.Run(() =>
             {
-                token.ThrowIfCancellationRequested();
-                var result = DriftNoiseAnalyzer.Analyze(times, columns[k], options, token);
-                return new AnalysisResultRow { Channel = c, Result = result, Seconds = seconds, Values = columns[k] };
-            }).ToArray(), token);
+                // 各通道共用同一组相对时间。
+                var seconds = times.Select(t => (t - times[0]).TotalSeconds).ToArray();
+                return channels.Select((c, k) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    var result = DriftNoiseAnalyzer.Analyze(times, columns[k], options, token);
+                    return new AnalysisResultRow { Channel = c, Result = result, Seconds = seconds, Values = columns[k], ProcessedOnlyCount = processedOnly };
+                }).ToArray();
+            }, token);
+            // 计算刚完成时点了取消：不发布结果。
+            token.ThrowIfCancellationRequested();
             foreach (var row in rows) Results.Add(row);
             FocusedResult = Results.FirstOrDefault();
-            AnalysisSettingsText = $"会话：{session.Name}；时间段：{from.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff} — {to.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}；"
-                + $"数据：原始值（协议解析后、校正前）；噪声窗口 {options.NoiseWindowSeconds:0.###} s，"
+            AnalysisSettingsText = $"会话：{session.Name}；时间段：{(startOffset == null ? times[0] : from).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff} — {(endOffset == null ? times[^1] : to).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}；"
+                + $"数据：原始值（协议解析后、校正前）{(processedOnly > 0 ? "，" + DescribeProcessedOnly(processedOnly) : "；")}噪声窗口 {options.NoiseWindowSeconds:0.###} s，"
                 + (options.DetrendNoiseWindows ? "窗口内去线性趋势" : "窗口内仅去均值")
                 + $"；漂移分段 {options.DriftSegmentSeconds:0.###} s";
-            Report($"已分析 {times.Count:N0} 个时间点，{rows.Length} 个通道。", false);
+            Report($"已分析 {times.Count:N0} 个时间点，{rows.Length} 个通道。{(processedOnly > 0 ? "注意：" + DescribeProcessedOnly(processedOnly) : "")}", false);
         }
         catch (OperationCanceledException) { Report("已取消分析。", false); }
         catch (Exception ex) { Report($"分析失败：{ex.Message}", true); }
@@ -221,15 +234,19 @@ public partial class AnalysisViewModel : ObservableObject
         }
     }
 
+    internal static string DescribeProcessedOnly(int count) => $"其中 {count:N0} 条读数缺少原始值，使用的是处理后的数值。";
+
     /// <summary>
     /// 按固定行数分页读取并只保留所选通道的原始值（键集分页，每条只读一次）。
     /// 点数超过 <paramref name="maxPoints"/> 时立即停止读取，返回的时间点数会大于上限，由调用方提示。
+    /// 只有处理值、缺少原始值的读数使用处理值，并返回条数供标明。在后台线程调用，每页之间检查取消。
     /// </summary>
-    private async Task<(List<DateTime> Times, double[][] Columns)> LoadAsync(
+    private async Task<(List<DateTime> Times, double[][] Columns, int ProcessedOnly)> LoadAsync(
         string sessionId, DateTime from, DateTime to, int[] indices, long maxPoints, CancellationToken token)
     {
         var times = new List<DateTime>();
         var columns = indices.Select(_ => new List<double>()).ToArray();
+        int processedOnly = 0;
         ReadingPageCursor? cursor = null;
         do
         {
@@ -239,17 +256,18 @@ public partial class AnalysisViewModel : ObservableObject
             for (int n = 0; n < page.Readings.Count; n++)
             {
                 var r = page.Readings[n];
+                if (r.OriginalChannelValues == null && (r.IsCalibrated || r.IsOrthogonalityCorrected)) processedOnly++;
                 var raw = r.OriginalChannelValues ?? r.ChannelValues;
                 // 用存储中的 UTC 时刻：本地时间跨夏令时会产生虚假的缺失或时间回退。
                 times.Add(page.UtcTimestamps[n]);
                 for (int k = 0; k < indices.Length; k++)
                     columns[k].Add(indices[k] < raw.Length ? raw[indices[k]] : double.NaN);
             }
-            if (times.Count > maxPoints) return (times, []);
+            if (times.Count > maxPoints) return (times, [], processedOnly);
             cursor = page.Next;
         }
         while (cursor != null);
-        return (times, columns.Select(c => c.ToArray()).ToArray());
+        return (times, columns.Select(c => c.ToArray()).ToArray(), processedOnly);
     }
 
     private bool CanCancel() => IsBusy;

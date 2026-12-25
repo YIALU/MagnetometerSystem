@@ -97,7 +97,7 @@
                             </ScrollViewer>
                         </Border>
 
-                        <TextBlock Text="时间段（相对会话开始的秒数，留空 = 全部）" Style="{StaticResource FieldLabel}"/>
+                        <TextBlock Text="时间段（相对会话开始的秒数，留空 = 该端不限）" Style="{StaticResource FieldLabel}"/>
                         <Grid Margin="0,0,0,14">
                             <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
                             <TextBox Style="{StaticResource MonoTextBox}" Text="{Binding RangeStartText, UpdateSourceTrigger=PropertyChanged}" ToolTip="起点，秒"/>
@@ -143,7 +143,7 @@
                 <DockPanel>
                     <Border DockPanel.Dock="Top" Style="{StaticResource PanelHeader}">
                         <DockPanel VerticalAlignment="Center">
-                            <TextBlock DockPanel.Dock="Right" Style="{StaticResource Hint}" Text="使用原始读数（协议解析后、校正前）；点击一行查看曲线。" VerticalAlignment="Center"/>
+                            <TextBlock DockPanel.Dock="Right" Style="{StaticResource Hint}" Text="使用原始读数（协议解析后、校正前），缺少原始值时会标明；点击一行查看曲线。" VerticalAlignment="Center"/>
                             <TextBlock Text="结果" Style="{StaticResource PanelTitle}"/>
                         </DockPanel>
                     </Border>

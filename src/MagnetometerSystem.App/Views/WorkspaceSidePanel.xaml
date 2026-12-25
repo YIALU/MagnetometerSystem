@@ -298,6 +298,8 @@
                         <Button Content="导出这一段" Command="{Binding ExportIntervalCommand}" Margin="0,0,6,0"/>
                         <Button Content="清除" Style="{StaticResource GhostButton}" Command="{Binding ClearIntervalSelectionCommand}"/>
                     </StackPanel>
+                    <TextBlock Text="曲线已换成新的数据。下面的统计和导出仍是选择时的那一批，要看当前曲线请重新选择。" Foreground="{DynamicResource WarnBrush}"
+                               TextWrapping="Wrap" Margin="0,0,0,8" Visibility="{Binding IsFromPreviousSource, Converter={StaticResource BoolToVis}}"/>
                     <StackPanel Visibility="{Binding IntervalStatistics, Converter={StaticResource NullToCollapsed}}">
                         <TextBlock Margin="0,0,0,6" Foreground="{DynamicResource Ink2Brush}">
                             <Run Text="{Binding IntervalStatistics.SampleCount, Mode=OneWay, StringFormat={}{0:N0} 点}"/><Run Text="，时长 "/><Run Text="{Binding CurrentInterval.Duration, Mode=OneWay, StringFormat={}{0:0.###} s}"/>

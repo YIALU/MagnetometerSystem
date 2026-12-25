@@ -73,9 +73,11 @@ public class IntervalSourceTests
 
         Assert.Equal("A", chart.Interval.IntervalStatistics!.ChannelStats[0].ChannelName);
         Assert.Equal(["ElapsedSeconds,\"A (uT)\"", "0,10", "1,10"], await ExportAsync(chart.Interval));
+        Assert.True(chart.Interval.IsFromPreviousSource);
         Assert.Null(chart.Overlay.Interval); // 阴影属于上一批数据，不能画在新曲线上。
 
         Select(chart.Interval, "0", "1");
+        Assert.False(chart.Interval.IsFromPreviousSource);
         Assert.NotNull(chart.Overlay.Interval);
         Assert.Equal(["ElapsedSeconds,\"B (nT)\"", "0,80", "1,80"], await ExportAsync(chart.Interval));
         bus.PublishAcquisitionStopped(); await WpfTestHost.PumpAsync();

@@ -98,8 +98,10 @@
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
                                     <TextBlock Text="显示点数上限" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                     <TextBox Width="70" Text="{Binding DownsampleTargetCount, UpdateSourceTrigger=LostFocus}"
-                                             ToolTip="每条曲线最多绘制的点数（LTTB 降采样，0 表示不降采样）；只影响显示"/>
+                                             ToolTip="每条曲线最多绘制的点数（LTTB 降采样）：0 表示不限，否则至少为 2；只影响显示，不影响保存"/>
                                 </StackPanel>
+                                <TextBlock Text="{Binding DownsampleNotice}" Foreground="{DynamicResource WarnBrush}" FontSize="12" TextWrapping="Wrap" MaxWidth="220"
+                                           HorizontalAlignment="Left" Margin="0,-4,0,10" Visibility="{Binding DownsampleNotice, Converter={StaticResource NullToCollapsed}}"/>
                                 <Button Content="清空曲线" Style="{StaticResource DangerButton}" Command="{Binding ClearChartCommand}" HorizontalAlignment="Left"
                                         ToolTip="只清空显示缓冲，不影响已保存的数据"/>
                                 <TextBlock Style="{StaticResource Hint}" Margin="0,10,0,0" Text="滚轮缩放时间轴；Ctrl + 滚轮缩放 Y 轴（手动范围时）。"/>

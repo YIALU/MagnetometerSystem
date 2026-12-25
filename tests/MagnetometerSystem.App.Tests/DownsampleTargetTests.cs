@@ -33,6 +33,7 @@ public class DownsampleTargetTests
 
         Assert.Null(Record.Exception(chart.RefreshPlot));
         Assert.Equal(5, chart.DownsampleTargetCount); // 恢复为原来的有效值
+        Assert.Contains("不小于 2", chart.DownsampleNotice);
         Assert.Equal(5, Assert.Single(frame!.Curves).Xs.Length);
         Publish(10);
         chart.RefreshPlot();
@@ -40,6 +41,7 @@ public class DownsampleTargetTests
         Assert.Contains("10", chart.StatisticsText);
 
         chart.DownsampleTargetCount = 2;
+        Assert.Null(chart.DownsampleNotice);
         chart.RefreshPlot();
         Assert.Equal([0d, 10], frame!.Curves[0].Xs);
         chart.DownsampleTargetCount = 0; // 不限

@@ -1145,6 +1145,9 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
                 CollectionStatus = $"会话 '{session.Name}' 中没有数据";
                 return;
             }
+            var processedOnly = readings.Count(r => r.OriginalChannelValues == null && (r.IsCalibrated || r.IsOrthogonalityCorrected));
+            if (processedOnly > 0)
+                throw new ArgumentException($"会话 '{session.Name}' 有 {processedOnly:N0} 条读数只有处理后的数值、缺少原始值，不能用于拟合（会叠加之前的校正）。未加载，原有样本保留。");
 
             var importedData = new List<double[]>();
             var importedDataSecond = new List<double[]>();

@@ -617,7 +617,8 @@ public partial class SessionListViewModel : ObservableObject
             DecimalPlaces = ExportDecimalPlaces,
             ChannelIndices = string.IsNullOrWhiteSpace(ExportChannelIndices) ? null : ParseIndices(ExportChannelIndices)
         };
-        await _dataExporter.ExportAsync(session.Id, filePath, options);
+        // 设置在界面线程取好；SQLite 读取和写文件都放到后台。
+        await Task.Run(() => _dataExporter.ExportAsync(session.Id, filePath, options));
     }
 
     [RelayCommand]
@@ -728,7 +729,8 @@ public partial class SessionListViewModel : ObservableObject
     /// <summary>读取原始读数、应用校正、保存结果并导出 CSV；返回处理的条数，会话没有数据时为 0 且不写文件。</summary>
     internal async Task<int> CorrectAndExportAsync(SessionInfo session, OrthogonalityCorrectionSnapshot snapshot, string csvPath)
     {
-        var readings = await _storageService.GetReadingsAsync(session.Id);
+        // SQLite 的异步方法实际同步执行，读取和导出都放到后台。
+        var readings = await Task.Run(() => _storageService.GetReadingsAsync(session.Id));
         if (readings.Count == 0) return 0;
 
         // 批量应用校正（双三轴时含第二组）
@@ -743,13 +745,13 @@ public partial class SessionListViewModel : ObservableObject
                 SelectedCorrectionVersion = AvailableCorrectionVersions.FirstOrDefault(v => v.Id == snapshot.VersionId);
         }
 
-        await _dataExporter.ExportAsync(session.Id, csvPath, new ExportOptions
+        await Task.Run(() => _dataExporter.ExportAsync(session.Id, csvPath, new ExportOptions
         {
             Source = ExportDataSource.Corrected,
             CorrectionProfileId = snapshot.VersionId,
             IncludeUnits = true,
             IncludeCalibratedData = true
-        });
+        }));
         return correctedReadings.Count;
     }
 

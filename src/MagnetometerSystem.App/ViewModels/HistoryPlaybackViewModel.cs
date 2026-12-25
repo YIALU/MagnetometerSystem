@@ -127,6 +127,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         _calibrationRepository = calibrationRepository;
         _dataBus.ConnectionChanged += OnConnectionChanged;
         _dataBus.AcquisitionStarting += OnLiveAcquisitionStartingAsync;
+        _dataBus.LiveAcquisitionActiveChanged += OnLiveAcquisitionActiveChanged;
     }
 
     private bool _isLoaded;
@@ -216,7 +217,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         try
         {
             var readings = await _storageService.GetReadingsAsync(session.Id);
-            _readings = readings.OrderBy(r => r.Timestamp).ToArray();
+            _readings = readings.OrderBy(r => r.TimestampUtc).ToArray();
             LoadedSession = session;
 
             TotalReadings = _readings.Length;
@@ -225,7 +226,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
 
             if (_readings.Length > 0)
             {
-                var duration = _readings[^1].Timestamp - _readings[0].Timestamp;
+                var duration = _readings[^1].TimestampUtc - _readings[0].TimestampUtc;
                 TotalDuration = FormatTimeSpan(duration);
                 CurrentTime = _readings[0].Timestamp.ToString("HH:mm:ss.fff");
                 ElapsedTime = FormatTimeSpan(TimeSpan.Zero);
@@ -241,6 +242,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
             StatusMessage = _readings.Length == 0
                 ? "此会话没有可回放的读数。"
                 : $"已加载 {session.Name}，{TotalReadings:N0} 条。回放不写入采集数据库。";
+            if (_readings.Length > 0) IsWaitingForLiveSave(); // 播放按钮此时不可用，说明原因
         }
         catch (Exception ex)
         {
@@ -267,6 +269,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
             StatusMessage = "请先断开实时连接，再播放历史数据。";
             return Task.CompletedTask;
         }
+        if (IsWaitingForLiveSave()) return Task.CompletedTask;
         if (!ValidateCorrection()) return Task.CompletedTask;
 
         if (State == PlaybackState.Ready || State == PlaybackState.Completed)
@@ -292,7 +295,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
     }
 
     private bool CanPlay() =>
-        _readings.Length > 0 && _dataBus.CurrentConnection == null &&
+        _readings.Length > 0 && _dataBus.CurrentConnection == null && !_dataBus.IsLiveAcquisitionActive &&
         State != PlaybackState.Playing && State != PlaybackState.Loading;
 
     [RelayCommand(CanExecute = nameof(CanPause))]
@@ -347,7 +350,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
     {
         SeekTo(progress);
         if (_wasPlayingBeforeSeek && _ownsPlayback && State == PlaybackState.Paused &&
-            _dataBus.CurrentConnection == null && ValidateCorrection())
+            _dataBus.CurrentConnection == null && !_dataBus.IsLiveAcquisitionActive && ValidateCorrection())
         {
             // 恢复播放
             StartTimer();
@@ -366,6 +369,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
             StatusMessage = "实时连接期间不能将历史数据送入当前曲线。";
             return;
         }
+        if (IsWaitingForLiveSave()) return;
         if (!ValidateCorrection()) return;
 
         _playbackTimer?.Stop();
@@ -377,7 +381,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         CurrentIndex = targetIndex;
         Progress = progress;
         CurrentTime = _readings[targetIndex].Timestamp.ToString("HH:mm:ss.fff");
-        var elapsed = _readings[targetIndex].Timestamp - _readings[0].Timestamp;
+        var elapsed = _readings[targetIndex].TimestampUtc - _readings[0].TimestampUtc;
         ElapsedTime = FormatTimeSpan(elapsed);
         _positionAtTimerStart = elapsed;
         BeginPlaybackDisplay();
@@ -424,7 +428,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         }
         var position = CurrentPlaybackPosition();
         while (CurrentIndex < _readings.Length &&
-               _readings[CurrentIndex].Timestamp - _readings[0].Timestamp <= position)
+               _readings[CurrentIndex].TimestampUtc - _readings[0].TimestampUtc <= position)
         {
             try
             {
@@ -446,14 +450,14 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         {
             var displayedIndex = Math.Max(0, CurrentIndex - 1);
             CurrentTime = _readings[displayedIndex].Timestamp.ToString("HH:mm:ss.fff");
-            var elapsed = _readings[displayedIndex].Timestamp - _readings[0].Timestamp;
+            var elapsed = _readings[displayedIndex].TimestampUtc - _readings[0].TimestampUtc;
             ElapsedTime = FormatTimeSpan(elapsed);
         }
         else
         {
             // 刚好播完最后一批
             CurrentTime = _readings[^1].Timestamp.ToString("HH:mm:ss.fff");
-            var elapsed = _readings[^1].Timestamp - _readings[0].Timestamp;
+            var elapsed = _readings[^1].TimestampUtc - _readings[0].TimestampUtc;
             ElapsedTime = FormatTimeSpan(elapsed);
             Progress = 1.0;
 
@@ -537,7 +541,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
 
     private TimeSpan CurrentPlaybackPosition()
     {
-        var duration = _readings.Length == 0 ? TimeSpan.Zero : _readings[^1].Timestamp - _readings[0].Timestamp;
+        var duration = _readings.Length == 0 ? TimeSpan.Zero : _readings[^1].TimestampUtc - _readings[0].TimestampUtc;
         var speed = double.IsFinite(PlaybackSpeed) && PlaybackSpeed > 0 ? PlaybackSpeed : 1;
         var milliseconds = _positionAtTimerStart.TotalMilliseconds + _playbackClock.Elapsed.TotalMilliseconds * speed;
         // Preserve the exact final timestamp even when a double conversion would lose a tick.
@@ -606,6 +610,23 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>已断开但上一次采集还没有收尾（尾批在写入或等待重试）：说明原因并拒绝开始回放。</summary>
+    private bool IsWaitingForLiveSave()
+    {
+        if (!_dataBus.IsLiveAcquisitionActive) return false;
+        StatusMessage = LiveSaveMessage;
+        return true;
+    }
+
+    private const string LiveSaveMessage = "实时采集还没有保存完，完成后才能回放。如果保存失败，请先点“重试保存”。";
+
+    private void OnLiveAcquisitionActiveChanged() => RunOnUi(() =>
+    {
+        PlayCommand.NotifyCanExecuteChanged();
+        if (!_dataBus.IsLiveAcquisitionActive && StatusMessage == LiveSaveMessage)
+            StatusMessage = "实时采集已保存完成，可以回放。";
+    });
+
     private void OnConnectionChanged(IDeviceConnection? connection)
     {
         RunOnUi(() =>
@@ -640,6 +661,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         EndPlaybackDisplay(notifyChart: false);
         _dataBus.ConnectionChanged -= OnConnectionChanged;
         _dataBus.AcquisitionStarting -= OnLiveAcquisitionStartingAsync;
+        _dataBus.LiveAcquisitionActiveChanged -= OnLiveAcquisitionActiveChanged;
     }
 
     private static string FormatTimeSpan(TimeSpan ts)

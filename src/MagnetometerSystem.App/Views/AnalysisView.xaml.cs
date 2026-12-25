@@ -77,7 +77,7 @@ public partial class AnalysisView : UserControl
             {
                 var series = plot.Add.ScatterLine(xs, ys);
                 series.Color = accent.WithAlpha(.85); series.LineWidth = 1f;
-                series.LegendText = "原始值" + (row.Values.Length > MaxPlotPoints ? "（显示降采样）" : "");
+                series.LegendText = row.ValueLabel + (row.Values.Length > MaxPlotPoints ? "（显示降采样）" : "");
             }
             if (double.IsFinite(r.DriftPerHour) && xs.Length > 1)
             {

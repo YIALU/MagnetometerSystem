@@ -104,9 +104,25 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private StatisticsConfig _statisticsConfig = new();
 
-    /// <summary>降采样目标点数（0 = 禁用降采样）</summary>
+    /// <summary>降采样目标点数：0 = 不限，否则至少为 2；其他值在这里拒绝并恢复为上一个有效值。</summary>
     [ObservableProperty]
     private int _downsampleTargetCount = 2000;
+
+    /// <summary>输入的点数上限无效时的说明；没有时为 null。</summary>
+    [ObservableProperty]
+    private string? _downsampleNotice;
+
+    private bool _restoringDownsampleTarget;
+
+    partial void OnDownsampleTargetCountChanged(int oldValue, int newValue)
+    {
+        if (_restoringDownsampleTarget) return;
+        if (newValue is 0 or >= 2) { DownsampleNotice = null; return; }
+        _restoringDownsampleTarget = true;
+        DownsampleTargetCount = oldValue;
+        _restoringDownsampleTarget = false;
+        DownsampleNotice = $"显示点数上限须为 0（不限）或不小于 2，已恢复为 {oldValue}。";
+    }
 
     // ---- 区间分析 ----
 
@@ -203,7 +219,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         _preferencesService = preferencesService;
         _frameBuilder = new ChartFrameBuilder(_displayPipeline, _computedEvaluator);
         Wizard = new ComputedChannelWizardViewModel(ComputedChannels, ProtocolChannelSources);
-        Interval = new IntervalAnalysisViewModel(_samples.SnapshotRaw, dialogs ?? new WpfDialogService());
+        Interval = new IntervalAnalysisViewModel(SnapshotShownRaw, dialogs ?? new WpfDialogService());
         Interval.PropertyChanged += OnIntervalPropertyChanged;
         Offsets = new DisplayOffsetViewModel(ChannelConfigs, ComputedChannels, _samples, _computedEvaluator, _displayPipeline,
             CurrentDisplayedSamples, autoScaleY => { if (autoScaleY) AutoScaleY = true; RefreshPlot(); });
@@ -238,6 +254,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         {
             DataPointCount = 0;
             IsPaused = false;
+            Interval.OnSourceChanged();
 
             // 初始化通道显示配置：仅当通道数量或名称发生变化时才重建，否则保留现有 Visible 等用户配置
             var layout = Layout;
@@ -308,6 +325,11 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     }
 
     public void RefreshPlot() => OnRenderTick(null, EventArgs.Empty);
+
+    /// <summary>区间选择用的原始值：暂停时取冻结的画面（实时缓冲可能已覆盖画面上的点），否则取当前缓冲。</summary>
+    private ChartRawSnapshot SnapshotShownRaw() => _pausedData is { } paused
+        ? new ChartRawSnapshot(paused.Times, paused.Raw, paused.Layout.Names, paused.Layout.Units)
+        : _samples.SnapshotRaw();
 
     private ChartSampleSnapshot CapturePlotData(bool includeAll = false)
     {
@@ -524,7 +546,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
 
     /// <summary>当前的叠加层：区间阴影、拖动预览（拖过一段距离后才有）和十字准线（有数据时才有）。</summary>
     public ChartOverlay Overlay => new(
-        Interval.CurrentInterval is { } interval ? (interval.StartTime, interval.EndTime) : null,
+        Interval is { CurrentInterval: { } interval, IsFromPreviousSource: false } ? (interval.StartTime, interval.EndTime) : null,
         _dragStart is { } a && _dragEnd is { } b && a != b ? (Math.Min(a, b), Math.Max(a, b)) : null,
         _hoverTime is { } t && _lastFrame is { Times.Length: > 0 } ? t : null);
 
@@ -603,7 +625,8 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     /// <summary>区间选定或清除时重绘阴影。</summary>
     private void OnIntervalPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(IntervalAnalysisViewModel.CurrentInterval)) RefreshOverlays();
+        if (e.PropertyName is nameof(IntervalAnalysisViewModel.CurrentInterval)
+            or nameof(IntervalAnalysisViewModel.IsFromPreviousSource)) RefreshOverlays();
     }
 
     /// <summary>只替换叠加层并重绘，不重新取数。</summary>
