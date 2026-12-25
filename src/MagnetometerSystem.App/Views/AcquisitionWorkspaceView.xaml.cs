@@ -12,6 +12,11 @@ public partial class AcquisitionWorkspaceView : UserControl
     private INotifyCollectionChanged? _rawLines;
     private double _dockHeight = 230;
 
+    // 诊断与测试用：各列表为跟到最新一条而滚动的次数。
+    internal int TrafficScrollCount { get; private set; }
+    internal int RawScrollCount { get; private set; }
+    internal int RecordScrollCount { get; private set; }
+
     public AcquisitionWorkspaceView()
     {
         InitializeComponent();
@@ -45,7 +50,10 @@ public partial class AcquisitionWorkspaceView : UserControl
     private void OnRecordsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Replace && RecordList.Items.Count > 0 && RecordList.IsVisible)
+        {
             RecordList.ScrollIntoView(RecordList.Items[^1]);
+            RecordScrollCount++;
+        }
     }
 
     private void OnLayoutChanged(object? sender, PropertyChangedEventArgs e)
@@ -90,12 +98,18 @@ public partial class AcquisitionWorkspaceView : UserControl
         // 大批量刷新以 Reset 整体替换，同样跟到最新一条。
         if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Reset && _vm?.DeviceCommandVM.PauseAutoScroll != true
             && TrafficLog.Items.Count > 0 && TrafficLog.IsVisible)
+        {
             TrafficLog.ScrollIntoView(TrafficLog.Items[^1]);
+            TrafficScrollCount++;
+        }
     }
 
     private void OnRawLinesChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (e.Action == NotifyCollectionChangedAction.Add && RawList.Items.Count > 0 && RawList.IsVisible)
+        {
             RawList.ScrollIntoView(RawList.Items[^1]);
+            RawScrollCount++;
+        }
     }
 }
