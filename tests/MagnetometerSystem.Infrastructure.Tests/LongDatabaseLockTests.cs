@@ -171,6 +171,7 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
     {
         await StartAsync();
         var now = DateTime.UtcNow;
+        await ExecuteAsync("UPDATE sessions SET started_at = '2026-01-01T00:00:00.0000000Z'"); // 结束时间不早于开始，让会话早就开始
         await _storage.SaveReadingsAsync([new MagnetometerReading
             { SessionId = _session, Timestamp = now.AddSeconds(reading), SensorType = SensorType.Generic, ChannelValues = [0] }]);
         await _storage.EndSessionAsync(_session, stopped is { } s ? now.AddSeconds(s) : null);

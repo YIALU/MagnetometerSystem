@@ -6,6 +6,7 @@ using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.App.Views;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Tests;
 using ScottPlot.Plottables;
 
 using Xunit.Abstractions;
@@ -94,6 +95,27 @@ public class ChartIdleRefreshTests(ITestOutputHelper output)
         chart.Publish(1);
         await WaitUntilAsync(() => chart.LastX == 1, "最后一批画出");
         await WaitUntilAsync(() => chart.Vm.StatisticsRows[0].Count == 2, "统计表包含最后一批");
+    });
+
+    [Theory]
+    [InlineData(ClockJumps.None)]
+    [InlineData(ClockJumps.SmallSync)]
+    [InlineData(ClockJumps.Back)]
+    [InlineData(ClockJumps.Forward)]
+    public Task StatisticsTableKeepsItsPaceWhenTheClockIsChanged(int jumpSeconds) => WpfTestHost.RunAsync(async () =>
+    {
+        using var chart = await ChartWindow.OpenAsync();
+        var clock = new ManualClock();
+        chart.Vm.Time = clock;
+        chart.Publish(0);
+        await WaitUntilAsync(() => chart.Vm.StatisticsRows.Count == 2, "首批统计");
+        clock.Jump(TimeSpan.FromSeconds(jumpSeconds));
+        chart.Publish(1);
+        await WaitUntilAsync(() => chart.LastX == 1, "第二批画出");
+        await Task.Delay(200);
+        Assert.Equal(1, chart.Vm.StatisticsRows[0].Count); // 计时还没有到 0.5 秒
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        await WaitUntilAsync(() => chart.Vm.StatisticsRows[0].Count == 2, "满 0.5 秒后更新");
     });
 
     public enum Hiding { 折叠, 最小化, 换页 }

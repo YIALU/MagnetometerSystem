@@ -29,12 +29,14 @@
                     <StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Visible"/>
                         <Style.Triggers><DataTrigger Binding="{Binding CanAttachLogs}" Value="False"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
                     </Style></StackPanel.Style>
-                    <CheckBox x:Name="IncludeLogsInput" Content="附带最近 3 天的程序日志（帮助定位问题）" IsChecked="{Binding IncludeLogs}" IsEnabled="{Binding CanEdit}" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="IncludeLogsInput" Content="附带本次运行和最近 3 天的程序日志（帮助定位问题）" IsChecked="{Binding IncludeLogs}" IsEnabled="{Binding CanEdit}" VerticalAlignment="Center"/>
                     <TextBlock Margin="12,0,0,0" VerticalAlignment="Center"><Hyperlink x:Name="PreviewLogsLink" Click="PreviewLogs_Click">查看日志内容</Hyperlink></TextBlock>
                 </StackPanel>
                 <TextBlock Margin="0,12,0,0" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" FontSize="12"
                            Text="您填写的使用场景、描述和软件版本会公开显示在项目反馈页面，请勿填写密码或其他敏感信息。姓名和联系方式为选填，仅用于维护者与您联系，不会公开。附带的日志已去掉 Windows 用户名和计算机名，只保存在反馈服务器上供维护者排查，不会公开。"/>
                 <TextBlock x:Name="StatusText" Text="{Binding Status}" TextWrapping="Wrap" Margin="0,12,0,0" Foreground="{DynamicResource AccentBrush}"/>
+                <Button x:Name="TimeSettingsButton" Content="打开时间设置" Padding="10,4" Margin="0,8,0,0"
+                    HorizontalAlignment="Left" Visibility="{Binding IsCertificateDateError, Converter={StaticResource BoolToVis}}" Click="TimeSettings_Click"/>
                 <TextBlock Margin="0,8,0,0">
                     <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Visible"/>
                         <Style.Triggers><DataTrigger Binding="{Binding IssueUrl}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
@@ -45,7 +47,7 @@
         <!-- 放在滚动区外、提交按钮上方：窗口再小也能看到将发送哪一份日志 -->
         <DockPanel Grid.Row="1" Margin="0,12,0,0" Visibility="{Binding IncludeLogs, Converter={StaticResource BoolToVis}}">
             <Button x:Name="RefreshLogsButton" DockPanel.Dock="Right" Content="刷新日志" Style="{StaticResource SmallButton}" Command="{Binding RefreshLogSnapshotCommand}"
-                    Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="重新读取最近 3 天的程序日志，替换将要发送的内容"/>
+                    Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="重新读取本次运行和最近 3 天的程序日志，替换将要发送的内容"/>
             <TextBlock x:Name="LogSnapshotStatus" Text="{Binding LogSnapshotText}" TextWrapping="Wrap" FontSize="12" VerticalAlignment="Center">
                 <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
                     <Style.Triggers><DataTrigger Binding="{Binding IsLogSnapshotFromEarlierWindow}" Value="True">

@@ -60,6 +60,31 @@ public sealed class FeedbackUiTests
     });
 
     [Fact]
+    public Task CertificateDateFailureExplainsBothCausesAndOffersTimeSettings() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), "feedback-certificate-" + Guid.NewGuid(), "draft.json");
+        var client = new Client { Error = ClockFailureTests.CertificateDate() }; var vm = new FeedbackViewModel(client, new(path));
+        var dialog = new FeedbackDialog(vm) { Left = -10000, Top = -10000, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
+        try
+        {
+            dialog.Show(); await WpfTestHost.PumpAsync();
+            var button = (Button)dialog.FindName("TimeSettingsButton");
+            Assert.False(button.IsVisible);
+            vm.Scenario = "采集"; vm.Description = "问题";
+            await vm.SubmitCommand.ExecuteAsync(null); await WpfTestHost.PumpAsync();
+            ClockFailureTests.AssertExplained(vm.Status);
+            Assert.Contains("没有提交，内容已保留", vm.Status);
+            Assert.True(File.Exists(path)); Assert.True(vm.CanEdit);
+            ClockFailureTests.AssertOpensTimeSettings(button);
+
+            client.Error = new HttpRequestException("lost response"); // 换成别的原因后不再这样说
+            await vm.SubmitCommand.ExecuteAsync(null); await WpfTestHost.PumpAsync();
+            Assert.Contains("暂时未能确认提交结果", vm.Status); Assert.False(button.IsVisible);
+        }
+        finally { await CloseAndDeleteAsync(dialog, path); }
+    });
+
+    [Fact]
     public Task RequiredFieldsRejectEmptySubmissionWithoutCallingNetwork() => WpfTestHost.RunAsync(async () =>
     {
         var path = Path.Combine(Path.GetTempPath(), "feedback-validation-" + Guid.NewGuid(), "draft.json");
@@ -473,8 +498,8 @@ public sealed class FeedbackUiTests
     }
     private sealed class Client : IFeedbackClient
     {
-        public FeedbackSubmission? Last { get; private set; } public bool Fail { get; set; }
+        public FeedbackSubmission? Last { get; private set; } public bool Fail { get; set; } public Exception? Error { get; set; }
         public Task<FeedbackReceipt> SubmitAsync(FeedbackSubmission submission, CancellationToken ct = default)
-        { Last = submission; return Fail ? Task.FromException<FeedbackReceipt>(new HttpRequestException("lost response")) : Task.FromResult(new FeedbackReceipt(submission.FeedbackId, "pending")); }
+        { Last = submission; return Error is { } error ? Task.FromException<FeedbackReceipt>(error) : Fail ? Task.FromException<FeedbackReceipt>(new HttpRequestException("lost response")) : Task.FromResult(new FeedbackReceipt(submission.FeedbackId, "pending")); }
     }
 }

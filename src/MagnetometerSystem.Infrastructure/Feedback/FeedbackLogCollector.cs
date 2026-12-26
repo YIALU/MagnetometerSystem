@@ -5,7 +5,7 @@ using MagnetometerSystem.Core.Feedback;
 namespace MagnetometerSystem.Infrastructure.Feedback;
 
 /// <summary>
-/// 收集最近几天的程序日志随反馈发送。从最新的文件往前取，总量不超过
+/// 收集本次运行和最近几天的程序日志随反馈发送。从最新的文件往前取，总量不超过
 /// <see cref="FeedbackLogPayload.MaxTextBytes"/>，超出时保留最新部分。
 /// 发送前去掉 Windows 用户名（含用户目录路径）和计算机名；局域网 IP 等连接参数保留，便于排查连接问题。
 /// </summary>
@@ -21,11 +21,17 @@ public sealed class FeedbackLogCollector : IFeedbackLogSource
     private readonly string? _userName;
     private readonly string? _userProfile;
     private readonly string? _machineName;
+    private readonly Func<IReadOnlyList<string>>? _currentRunFiles;
 
+    /// <param name="currentRunFiles">
+    /// 本次运行写过的日志文件，按打开顺序。它们总是附带并算作最新：文件时间来自电脑时钟，时钟改正后可能显得很旧，或比别的文件更早。
+    /// </param>
     public FeedbackLogCollector(Func<string?> directory, int maxBytes = FeedbackLogPayload.MaxTextBytes, int days = DefaultDays,
-        Func<DateTime>? utcNow = null, string? userName = null, string? userProfile = null, string? machineName = null)
+        Func<DateTime>? utcNow = null, string? userName = null, string? userProfile = null, string? machineName = null,
+        Func<IReadOnlyList<string>>? currentRunFiles = null)
     {
         _directory = directory;
+        _currentRunFiles = currentRunFiles;
         _maxBytes = Math.Min(maxBytes, FeedbackLogPayload.MaxTextBytes);
         _window = TimeSpan.FromDays(days);
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
@@ -39,9 +45,12 @@ public sealed class FeedbackLogCollector : IFeedbackLogSource
         var directory = _directory();
         if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return null;
         var since = _utcNow() - _window;
+        var currentRun = (_currentRunFiles?.Invoke() ?? []).Select(Path.GetFileName).ToList();
+        // 本次运行中的打开顺序；不是本次运行的文件为 -1，排在后面。
+        int RunOrder(FileInfo f) => currentRun.FindLastIndex(name => string.Equals(name, f.Name, StringComparison.OrdinalIgnoreCase));
         var files = new DirectoryInfo(directory).GetFiles("app-*.log")
-            .Where(f => f.LastWriteTimeUtc >= since)
-            .OrderByDescending(f => f.LastWriteTimeUtc).ThenByDescending(f => f.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(f => f.LastWriteTimeUtc >= since || RunOrder(f) >= 0)
+            .OrderByDescending(RunOrder).ThenByDescending(f => f.LastWriteTimeUtc).ThenByDescending(f => f.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
         if (files.Count == 0) return null;
 

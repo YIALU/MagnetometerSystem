@@ -17,6 +17,7 @@ public static class GlobalErrorHandler
     private const long LogFileSizeLimitBytes = 10 * 1024 * 1024;
 
     private static SerilogTraceListener? _traceListener;
+    private static readonly RunLogFiles _runLogFiles = new();
 
     /// <summary>
     /// 初始化全局错误处理。在 App.OnStartup 中调用。
@@ -33,6 +34,7 @@ public static class GlobalErrorHandler
                 retainedFileCountLimit: 30,
                 fileSizeLimitBytes: LogFileSizeLimitBytes,
                 rollOnFileSizeLimit: true,
+                hooks: _runLogFiles,
                 outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
             .CreateLogger();
 
@@ -52,6 +54,9 @@ public static class GlobalErrorHandler
 
     /// <summary>实际使用的日志目录；初始化前为 null。</summary>
     public static string? LogDirectory { get; private set; }
+
+    /// <summary>本次运行写过的日志文件，按打开顺序。</summary>
+    public static IReadOnlyList<string> CurrentRunLogFiles => _runLogFiles.Paths;
 
     /// <summary>
     /// 决定日志写在哪。

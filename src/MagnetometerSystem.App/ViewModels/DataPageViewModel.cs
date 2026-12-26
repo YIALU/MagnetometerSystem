@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
@@ -64,7 +65,7 @@ public partial class DataPageViewModel : ObservableObject
 
     // 时长按 UTC 时刻计算，跨夏令时切换不会多或少一小时。
     public string SelectedDurationText => Sessions.SelectedSession is { } s
-        ? s.Duration is { } duration ? FormatDuration(duration) : "进行中"
+        ? s.Duration is { } duration ? DurationText.Format(duration) : "进行中"
         : "";
 
     internal const string UnfinishedDeletionReason = "上次没有删完，剩余数据不完整，不能回放、导出或修改。请再次点“删除”。";
@@ -187,7 +188,4 @@ public partial class DataPageViewModel : ObservableObject
         if (Playback.StopCommand.CanExecute(null)) Playback.StopCommand.Execute(null);
         IsPlaybackOpen = false;
     }
-
-    private static string FormatDuration(TimeSpan span) =>
-        span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span:mm\\:ss}" : span.ToString(@"mm\:ss");
 }

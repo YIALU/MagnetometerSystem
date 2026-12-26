@@ -59,13 +59,15 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
     private const int BatchSize = 500;
 
-    // 本实例正在采集的会话锁，直到会话成功结束才释放；进程异常退出时由操作系统释放。
-    private readonly Dictionary<string, DatabaseLocks.Hold> _activeSessions = new();
+    // 本实例正在采集的会话：会话锁直到会话成功结束才释放，进程异常退出时由操作系统释放；计时用于得出结束时间。
+    private readonly Dictionary<string, (DatabaseLocks.Hold Hold, SessionClock Clock)> _activeSessions = new();
+    private readonly TimeProvider _time;
 
     public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus) : this(dbInit, dataBus, StorageBusyLimits.Default) { }
 
-    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits)
+    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits, TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
         _busyLimits = busyLimits;
         _dbInit = dbInit;
         _writeTurn = dbInit.WriteTurns.Turn;
@@ -97,11 +99,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 @ChannelCount, @ChannelNames, @ChannelUnits, @DeviceInfo, @ConnectionType)
             """;
 
+        var clock = new SessionClock(_time);
         var row = new
         {
             Id = sessionId,
             Name = name,
-            StartedAt = DateTime.UtcNow.ToString("O"),
+            StartedAt = clock.StartedUtc.ToString("O"),
             SensorType = sensorConfig.Type.ToString(),
             SampleRate = sensorConfig.SampleRate,
             ChannelCount = sensorConfig.ChannelCount,
@@ -123,7 +126,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             hold.Dispose();
             throw;
         }
-        lock (_activeSessions) _activeSessions[sessionId] = hold;
+        lock (_activeSessions) _activeSessions[sessionId] = (hold, clock);
 
         lock (_channelNamesLock)
         {
@@ -141,9 +144,13 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var count = await CountReadingsAsync(conn, sessionId);
-        var endedAt = stoppedAtUtc?.ToUniversalTime() ?? DateTime.UtcNow;
+        SessionClock? clock;
+        lock (_activeSessions) clock = _activeSessions.TryGetValue(sessionId, out var active) ? active.Clock : null;
+        clock ??= new SessionClock(_time);
+        var endedAt = stoppedAtUtc?.ToUniversalTime() ?? clock.UtcNow;
         if (await LastReadingAsync(conn, sessionId) is { } last && last > endedAt) endedAt = last;
-        if (endedAt > DateTime.UtcNow) endedAt = DateTime.UtcNow; // 读数时间可能超前于电脑时间
+        if (endedAt > clock.LatestUtc) endedAt = clock.UtcNow; // 设备时间可能超前于电脑时间
+        if (await StartedAtAsync(conn, sessionId) is { } startedAt && endedAt < startedAt) endedAt = startedAt;
 
         const string sql = """
             UPDATE sessions
@@ -164,10 +171,10 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         // 结束信息已提交才释放；失败时继续持有，其他实例仍不能删除。
         lock (_activeSessions)
         {
-            if (_activeSessions.Remove(sessionId, out var hold))
+            if (_activeSessions.Remove(sessionId, out var ended))
             {
-                hold.DeleteFileOnRelease = true;
-                hold.Dispose();
+                ended.Hold.DeleteFileOnRelease = true;
+                ended.Hold.Dispose();
             }
         }
 
@@ -179,6 +186,10 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         await conn.ExecuteScalarAsync<string?>(
             "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId }, tx)
             is { } last ? ParseUtc(last) : null;
+
+    private static async Task<DateTime?> StartedAtAsync(SqliteConnection conn, string sessionId, SqliteTransaction? tx = null) =>
+        await conn.ExecuteScalarAsync<string?>("SELECT started_at FROM sessions WHERE id = @sessionId", new { sessionId }, tx)
+            is { } started ? ParseUtc(started) : null;
 
     /// <summary>与批量任务轮流执行一条写入，遇到其他程序占用时最多等约 2 秒。整个过程在后台线程，不会因界面线程繁忙而占着轮次。</summary>
     private Task ExecuteInTurnAsync(string sql, object parameters) => Task.Run(async () =>
@@ -432,11 +443,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             var count = await CountReadingsAsync(conn, sessionId, tx);
             if (endedAt == null)
             {
-                var startedAt = ParseUtc((await conn.ExecuteScalarAsync<string>(
-                    "SELECT started_at FROM sessions WHERE id = @sessionId", new { sessionId }, tx))!);
+                var startedAt = (await StartedAtAsync(conn, sessionId, tx))!.Value;
                 // 真实结束时刻已不可知，取最后一条读数；设备时间可能偏离电脑时间，限制在开始与现在之间。
+                // 现在比会话开始还早，说明电脑时间在开始之后被往回调过，不能用它限制。
                 var ended = await LastReadingAsync(conn, sessionId, tx) ?? startedAt;
-                if (ended > DateTime.UtcNow) ended = DateTime.UtcNow;
+                var now = _time.GetUtcNow().UtcDateTime;
+                if (ended > now && now >= startedAt) ended = now;
                 if (ended < startedAt) ended = startedAt;
                 await conn.ExecuteAsync(
                     "UPDATE sessions SET ended_at = @endedAt, total_readings = @count WHERE id = @sessionId",
@@ -1070,7 +1082,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         // 未结束的会话保留锁文件，下次可识别为“未正常结束”。
         lock (_activeSessions)
         {
-            foreach (var hold in _activeSessions.Values) hold.Dispose();
+            foreach (var active in _activeSessions.Values) active.Hold.Dispose();
             _activeSessions.Clear();
         }
     }

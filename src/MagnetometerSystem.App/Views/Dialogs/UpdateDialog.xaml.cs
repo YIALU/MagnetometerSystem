@@ -1,6 +1,8 @@
 using System.Windows;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Diagnostics;
 using Serilog;
 
 namespace MagnetometerSystem.App.Views.Dialogs;
@@ -95,6 +97,8 @@ public partial class UpdateDialog : Window
         StatusText.Text = "正在取消…";
     }
 
+    private void TimeSettings_Click(object sender, RoutedEventArgs e) => TimeSettings.Open(text => StatusText.Text = text);
+
     private void OpenPage_Click(object sender, RoutedEventArgs e) => OpenReleasePageAndClose();
 
     private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -161,9 +165,12 @@ public partial class UpdateDialog : Window
         {
             Log.Error(ex, "下载或安装更新失败");
             SetDownloadingState(false);
+            var certificateDate = CertificateDateError.IsOnlyProblem(ex);
+            if (certificateDate) failureMessage = "新版本未能下载。" + TimeSettings.CertificateDateHint;
             ShowFailure(DatabaseErrorText.FindBusy(ex) is { } busy
                 ? "更新暂未开始：数据或设置未能全部保存。" + DatabaseErrorText.Describe(busy) + "数据库空出来后，如果采集工作台提示保存失败，请先点击“重试写入”，再更新。"
                 : failureMessage);
+            if (certificateDate) TimeSettingsButton.Visibility = Visibility.Visible;
         }
         finally
         {
@@ -212,6 +219,7 @@ public partial class UpdateDialog : Window
         UpdateButton.Visibility = downloading ? Visibility.Collapsed : Visibility.Visible;
         CancelDownloadButton.Visibility = downloading ? Visibility.Visible : Visibility.Collapsed;
         CancelDownloadButton.IsEnabled = true;
+        TimeSettingsButton.Visibility = Visibility.Collapsed;
 
         SkipButton.IsEnabled = !downloading;
         LaterButton.IsEnabled = !downloading;

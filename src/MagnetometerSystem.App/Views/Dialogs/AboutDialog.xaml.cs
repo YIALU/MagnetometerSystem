@@ -12,7 +12,10 @@ public partial class AboutDialog : Window
 {
     private readonly UpdateCoordinator? _updateCoordinator;
 
-    public AboutDialog()
+    // DI 尚未就绪（例如启动早期异常时弹窗）也要能显示版本信息，所以不强制解析
+    public AboutDialog() : this(App.Services?.GetService<UpdateCoordinator>()) { }
+
+    internal AboutDialog(UpdateCoordinator? updateCoordinator)
     {
         InitializeComponent();
 
@@ -25,8 +28,7 @@ public partial class AboutDialog : Window
         PackageKindText.Text = AppVersion.PackageKindDisplay;
         RuntimeText.Text = $".NET {Environment.Version} ({System.Runtime.InteropServices.RuntimeInformation.OSArchitecture})";
 
-        // DI 尚未就绪（例如启动早期异常时弹窗）也要能显示版本信息，所以不强制解析
-        _updateCoordinator = App.Services?.GetService<UpdateCoordinator>();
+        _updateCoordinator = updateCoordinator;
 
         var homepage = _updateCoordinator?.Service.Options.HomepageUrl
                        ?? "https://gitee.com/yialu/MagnetometerSystem";
@@ -64,6 +66,7 @@ public partial class AboutDialog : Window
         if (_updateCoordinator is null) return;
 
         CheckUpdateButton.IsEnabled = false;
+        TimeSettingsButton.Visibility = Visibility.Collapsed;
         UpdateStatusText.Visibility = Visibility.Visible;
         UpdateStatusText.Text = "正在检查更新…";
 
@@ -92,6 +95,13 @@ public partial class AboutDialog : Window
                     if (result.WarningMessage != null) Log.Warning("部分更新平台检查失败: {Message}", result.WarningMessage);
                     break;
 
+                case UpdateCheckStatus.Failed when result.IsCertificateDateError:
+                    // 时间不对时浏览器同样打不开下载页面，不再询问是否打开。
+                    Log.Warning("手动检查更新失败，网站证书日期没有通过检查: {Message}", result.ErrorMessage);
+                    UpdateStatusText.Text = "暂时无法检查新版本。" + TimeSettings.CertificateDateHint;
+                    TimeSettingsButton.Visibility = Visibility.Visible;
+                    break;
+
                 default:
                     Log.Warning("手动检查更新失败: {Message}", result.ErrorMessage);
                     UpdateStatusText.Text = "暂时无法检查新版本，请检查网络连接或稍后重试。";
@@ -110,6 +120,8 @@ public partial class AboutDialog : Window
             CheckUpdateButton.IsEnabled = true;
         }
     }
+
+    private void TimeSettings_Click(object sender, RoutedEventArgs e) => TimeSettings.Open(text => UpdateStatusText.Text = text);
 
     /// <summary>检查不通时，问用户要不要直接去发行版页面看。</summary>
     private void ShowManualDownloadFallback()

@@ -13,6 +13,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.5.3" />
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
     <Using Include="Xunit" />
+    <Compile Include="../MagnetometerSystem.Infrastructure.Tests/ManualClock.cs" Link="ManualClock.cs" />
     <ProjectReference Include="../../src/MagnetometerSystem.App/MagnetometerSystem.App.csproj" />
   </ItemGroup>
 </Project>

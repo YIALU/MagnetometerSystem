@@ -138,6 +138,48 @@ public sealed class FeedbackLogCollectorTests : IDisposable
         Assert.StartsWith("[INF] 最新的第 ", firstLog);
     }
 
+    private FeedbackLogCollector RunCollector(int maxBytes, params string[] currentRun) => new(() => _directory, maxBytes,
+        utcNow: () => Now, userName: "zhangsan", userProfile: @"C:\Users\zhangsan", machineName: "LAB-PC07",
+        currentRunFiles: () => currentRun.Select(name => Path.Combine(_directory, name)).ToArray());
+
+    [Theory]
+    [InlineData(-8 * 365)]     // 启动时时钟停在几年前，之后改正
+    [InlineData(400)]          // 启动时时钟在未来，之后改正
+    [InlineData(-8 / 24.0)]    // 往前调 8 小时：先写的文件显得更早
+    [InlineData(8 / 24.0)]     // 往回调 8 小时：先写的文件显得更晚
+    [InlineData(-1 / 86400.0)] // 小幅对时
+    [InlineData(0)]            // 没有跳变
+    public async Task CurrentRunLogsAreAlwaysIncludedAndCountAsNewest(double firstFileDays)
+    {
+        Write("app-20261001.log", "以前运行的旧日志\n", Now.AddDays(-9));
+        Write("app-20261010.log", "以前运行的近期日志\n", Now.AddHours(-1));
+        Write("app-20180101.log", "本次启动 zhangsan\n", Now.AddDays(firstFileDays));
+        Write("app-20261010_001.log", "本次最新\n", Now);
+
+        var text = (await RunCollector(FeedbackLogPayload.MaxTextBytes, "app-20180101.log", "app-20261010_001.log").CollectAsync())!;
+
+        Assert.DoesNotContain("以前运行的旧日志", text);
+        Assert.DoesNotContain("zhangsan", text);
+        int[] order = [text.IndexOf("以前运行的近期日志", StringComparison.Ordinal), text.IndexOf("本次启动 <用户>", StringComparison.Ordinal),
+            text.IndexOf("本次最新", StringComparison.Ordinal)];
+        Assert.DoesNotContain(-1, order);
+        Assert.Equal(order.Order(), order);
+    }
+
+    [Fact]
+    public async Task SizeLimitDropsOtherLogsBeforeTheCurrentRun()
+    {
+        // 以前在错误的未来时间写的日志，文件时间比本次运行的更晚，不能占满大小上限。
+        Write("app-20271010.log", string.Concat(Enumerable.Repeat("[INF] 未来日期的旧日志\n", 2000)), Now.AddYears(1));
+        Write("app-20261010.log", "[INF] 本次运行\n", Now);
+
+        var text = (await RunCollector(20_000, "app-20261010.log").CollectAsync())!;
+
+        Assert.True(Encoding.UTF8.GetByteCount(text) <= 20_000);
+        Assert.StartsWith("（更早的日志超过大小上限，已省略）", text);
+        Assert.EndsWith("[INF] 本次运行\n", text);
+    }
+
     [Fact]
     public async Task MissingDirectoryOrNoRecentLogsReturnsNull()
     {

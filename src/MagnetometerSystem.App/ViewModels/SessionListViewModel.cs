@@ -30,7 +30,7 @@ public partial class SessionListViewModel : ObservableObject
     // ---- 读数缓冲 ----
     private readonly List<MagnetometerReading> _readingBuffer = new(500);
     private readonly object _bufferLock = new();
-    private DateTime _lastFlushTime = DateTime.MinValue;
+    private long? _lastFlush;
     private const int FlushBatchSize = 500;
     private const int FlushIntervalMs = 200;
     private System.Threading.Timer? _flushTimer;
@@ -38,6 +38,9 @@ public partial class SessionListViewModel : ObservableObject
     private readonly SemaphoreSlim _editGate = new(1, 1);
     private bool _acceptingReadings;
     private DateTime? _stoppedAtUtc;
+    private SessionClock _sessionClock = new();
+    /// <summary>测试可替换。</summary>
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
     private int _storageFaulted;
     private long _sessionGeneration;
     private long _savedBaseline;
@@ -253,6 +256,7 @@ public partial class SessionListViewModel : ObservableObject
             var connectionConfig = _dataBus.AcquisitionConnectionConfig ?? new ConnectionConfig();
             _savedBaseline = _storageService.WriteStatus.SavedReadings;
             var sessionId = await _storageService.StartSessionAsync(name, config, connectionConfig);
+            var clock = new SessionClock(Time);
             Serilog.Log.Information("采集会话已创建 {SessionId}（{SessionName}）", sessionId, name);
 
             OnUi(() =>
@@ -270,6 +274,7 @@ public partial class SessionListViewModel : ObservableObject
             {
                 Interlocked.Exchange(ref _acceptedReadingCount, 0);
                 _stoppedAtUtc = null;
+                _sessionClock = clock;
                 _acceptingReadings = true;
             }
             _flushTimer = new System.Threading.Timer(_ => _ = ObserveWriteAsync(FlushBufferAsync, generation),
@@ -321,13 +326,13 @@ public partial class SessionListViewModel : ObservableObject
         finally { _lifecycleGate.Release(); }
     }
 
-    /// <summary>停止接收读数，并记下首次停收的时间：之后才重试保存成功时，会话仍在这一刻结束。</summary>
+    /// <summary>停止接收读数，并记下首次停收的时间：之后才重试保存成功时，会话仍在这一刻结束。采集期间调过时钟也不影响时长。</summary>
     private void StopAccepting()
     {
         lock (_bufferLock)
         {
             _acceptingReadings = false;
-            _stoppedAtUtc ??= DateTime.UtcNow;
+            _stoppedAtUtc ??= _sessionClock.UtcNow;
         }
     }
 
@@ -365,7 +370,7 @@ public partial class SessionListViewModel : ObservableObject
         {
             generation = _sessionGeneration;
             flush = _readingBuffer.Count >= FlushBatchSize ||
-                (_readingBuffer.Count > 0 && (DateTime.UtcNow - _lastFlushTime).TotalMilliseconds >= FlushIntervalMs);
+                (_readingBuffer.Count > 0 && (_lastFlush is not { } last || Time.GetElapsedTime(last).TotalMilliseconds >= FlushIntervalMs));
         }
         if (flush) _ = ObserveWriteAsync(FlushBufferAsync, generation);
     }
@@ -378,7 +383,7 @@ public partial class SessionListViewModel : ObservableObject
             if (_readingBuffer.Count == 0) return Task.CompletedTask;
             batch = _readingBuffer.ToList();
             _readingBuffer.Clear();
-            _lastFlushTime = DateTime.UtcNow;
+            _lastFlush = Time.GetTimestamp();
         }
         return _storageService.SaveReadingsAsync(batch);
     }
