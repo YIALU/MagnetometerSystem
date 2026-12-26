@@ -45,13 +45,15 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             Log.Error(ex, "退出前保存数据或设置失败");
-            MessageBox.Show(this,
-                "数据或设置未能全部保存，暂时无法关闭。\n\n" +
-                "请检查磁盘空间和保存位置是否可写。如果采集工作台提示保存失败，请先点击重试保存，再重新关闭。\n\n" +
-                "请保留此窗口，避免强制结束程序。详细原因已记录在日志中。",
-                "请先完成保存", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, ExitFailureMessage(ex), "请先完成保存", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
+
+    /// <summary>关闭前没有保存完时弹窗的说明。</summary>
+    internal static string ExitFailureMessage(Exception error) =>
+        "数据或设置未能全部保存，暂时无法关闭。\n\n" +
+        "请检查磁盘空间和保存位置是否可写。如果采集工作台提示保存失败，请先点击重试保存，再重新关闭。\n\n" +
+        "请保留此窗口，避免强制结束程序。详细原因已记录在日志中。";
 
     /// <summary>保存成功后暂时封锁操作，直到退出或安装失败后明确恢复。</summary>
     public async Task PrepareForExitAsync()

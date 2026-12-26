@@ -238,6 +238,10 @@ public class ShutdownUpdateTests
             while (!exit.IsCompleted) { await Task.Delay(50); responsive++; }
             var error = await Assert.ThrowsAnyAsync<Exception>(() => exit);
             Assert.True(error is TimeoutException or IOException or SqliteException, error.ToString());
+            AssertBusyExplained(error);
+            // 存储已放弃等待后再关闭一次：错误换成“尚未全部保存”，说明不变。
+            await WaitForAsync(() => fixture.Storage.WriteStatus.LastError != null, seconds: 10);
+            AssertBusyExplained(await Assert.ThrowsAnyAsync<Exception>(() => fixture.Window.PrepareForExitAsync()));
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), $"用了 {clock.Elapsed.TotalSeconds:F1} 秒"); // 约 5 秒；余量留给繁忙的机器
             Assert.True(responsive > 10, "等待期间界面线程没有响应");
             Assert.True(fixture.Window.IsEnabled);
@@ -249,6 +253,25 @@ public class ShutdownUpdateTests
         Assert.Equal(1, session.TotalReadings);
         Assert.NotNull(session.EndedAt);
     });
+
+    private static void AssertBusyExplained(Exception error)
+    {
+        var message = MainWindow.ExitFailureMessage(error);
+        Assert.Contains("数据库正被其他程序占用", message);
+        Assert.Contains("“重试写入”", message);
+        Assert.DoesNotContain("磁盘空间", message);
+    }
+
+    [Fact]
+    public void OtherExitFailures_KeepTheDiskAdvice()
+    {
+        foreach (var error in new Exception[] { new SqliteException("disk full", 13), new IOException("读数尚未全部保存", new SqliteException("disk full", 13)), new TimeoutException() })
+        {
+            var message = MainWindow.ExitFailureMessage(error);
+            Assert.Contains("请检查磁盘空间和保存位置是否可写", message);
+            Assert.DoesNotContain("占用", message);
+        }
+    }
 
     [Fact]
     public Task ExitWaitsForTheChartOrderToBeWritten() => WpfTestHost.RunAsync(async () =>

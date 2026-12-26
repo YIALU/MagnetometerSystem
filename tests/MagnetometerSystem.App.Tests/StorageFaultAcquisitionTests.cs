@@ -516,6 +516,44 @@ public class StorageFaultAcquisitionTests
         Assert.InRange(session.EndedAtUtc!.Value, last, stopped.AddSeconds(3));
     });
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task OnlyEndingTheSessionMeetsTheLock_StopWaitsForIt_OrReportsOnceInTime(bool released) => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        fixture.Transport.Feed("0,0,0\n1,0,0\n");
+        for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Storage.WriteStatus.SavedReadings < 2 && DateTime.UtcNow < until;) await Task.Delay(20);
+        Assert.Equal(2, fixture.Storage.WriteStatus.SavedReadings);
+        using (var occupied = fixture.OccupyDatabase())
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var stopping = fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+            if (released)
+            {
+                await Task.Delay(3000); // 以前最多等 2 秒，停止时连试两次
+                Assert.Null(fixture.Sessions.StorageError);
+                occupied.Dispose();
+            }
+            await stopping;
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"用了 {clock.Elapsed.TotalSeconds:F1} 秒");
+            await WpfTestHost.PumpAsync();
+            if (!released)
+            {
+                Assert.Contains("停止时保存没有完成", fixture.ConnectionVm.StatusMessage);
+                Assert.Contains("占用", fixture.Sessions.StorageError);
+            }
+        }
+        if (!released) await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Null(fixture.Sessions.ActiveSessionId);
+        Assert.Contains("会话已保存", fixture.ConnectionVm.StatusMessage);
+        Assert.Empty(fixture.ConnectionVm.LastError);
+        await fixture.AssertSessionCompleteAsync(2);
+    });
+
     [Fact]
     public Task SessionStoppedByASaveFailure_EndsWhenItStoppedAccepting_NotWhenRetried() => WpfTestHost.RunAsync(async () =>
     {
