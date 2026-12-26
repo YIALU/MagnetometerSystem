@@ -116,6 +116,52 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
         Assert.False(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
     }
 
+    [Fact]
+    public async Task EndingASession_WaitsLikeOtherShortWrites_AndKeepsTheSessionLockUntilItIsWritten()
+    {
+        await StartAsync();
+        await SaveNext(2);
+        Task ending;
+        using (Occupy())
+        {
+            // 读数都已保存，只有结束会话这一步碰上占用。
+            ending = _storage.EndSessionAsync(_session);
+            await Task.Delay(3000); // 以前最多等 2 秒
+            Assert.False(ending.IsCompleted, "没有等占用解除就放弃了");
+            Assert.True(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
+        }
+        await ending.WaitAsync(TimeSpan.FromSeconds(10));
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        Assert.NotNull(session.EndedAt);
+        Assert.Equal(2, session.TotalReadings);
+        Assert.False(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
+    }
+
+    [Fact]
+    public async Task EndingASession_GivesUpInTime_AndCanBeRepeated()
+    {
+        await StartAsync();
+        await SaveNext(2);
+        Task[] queued;
+        using (Occupy())
+        {
+            // 前面排着很多设置写入时也不多等。
+            var settings = new AppConfigService(_database);
+            queued = Enumerable.Range(0, 10).Select(i => settings.SetAsync($"queued.{i}", i)).ToArray();
+            var clock = Stopwatch.StartNew();
+            var error = await Assert.ThrowsAsync<SqliteException>(() => _storage.EndSessionAsync(_session));
+            Assert.Equal(5, error.SqliteErrorCode);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"用了 {clock.Elapsed.TotalSeconds:F1} 秒"); // 预计最多约 7 秒；余量留给繁忙的机器
+            Assert.Null(Assert.Single(await _storage.GetSessionsAsync()).EndedAt);
+            Assert.True(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
+        }
+        await _storage.EndSessionAsync(_session);
+        Assert.NotNull(Assert.Single(await _storage.GetSessionsAsync()).EndedAt);
+        Assert.False(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
+        // 设置有没有写入不是这里要核对的；等它们结束再删除临时数据库。
+        foreach (var setting in queued) try { await setting; } catch (SqliteException) { }
+    }
+
     [Theory]
     [InlineData(-10, -60, -10)] // 停收后过了一阵才保存成功：记停收的时间
     [InlineData(-60, -10, -10)] // 不早于最后一条读数

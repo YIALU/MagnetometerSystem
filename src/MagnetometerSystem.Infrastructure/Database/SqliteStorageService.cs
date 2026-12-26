@@ -31,6 +31,10 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     private long _pendingBytes;
     private long _nextBatchSequence;
     private bool _databaseBusy;
+    /// <summary>最近一次让实时保存等待的占用错误；等待超时时作为原因附上。</summary>
+    private SqliteException? _busyError;
+    /// <summary>停止或重试时，为写完剩余读数等了多久；结束会话的重试时限从中扣除。</summary>
+    private TimeSpan _drainWaited;
     private long? _drainStarted;
     private readonly StorageBusyLimits _busyLimits;
     /// <param name="Sequence">接收顺序；失败后保留的批次按它重写，不受谁先进入保留列表影响。</param>
@@ -147,12 +151,15 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             WHERE id = @Id
             """;
 
-        await ExecuteInTurnAsync(sql, new
+        var row = new
         {
             Id = sessionId,
             EndedAt = endedAt.ToString("O"),
             TotalReadings = count,
-        });
+        };
+        TimeSpan waited;
+        lock (_writeLock) (waited, _drainWaited) = (_drainWaited, TimeSpan.Zero);
+        await _dbInit.WriteTurns.WriteSessionEndAsync((conn, tx) => conn.ExecuteAsync(sql, row, tx), waited);
 
         // 结束信息已提交才释放；失败时继续持有，其他实例仍不能删除。
         lock (_activeSessions)
@@ -173,7 +180,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId }, tx)
             is { } last ? ParseUtc(last) : null;
 
-    /// <summary>与批量任务轮流执行一条写入。整个过程在后台线程，不会因界面线程繁忙而占着轮次。</summary>
+    /// <summary>与批量任务轮流执行一条写入，遇到其他程序占用时最多等约 2 秒。整个过程在后台线程，不会因界面线程繁忙而占着轮次。</summary>
     private Task ExecuteInTurnAsync(string sql, object parameters) => Task.Run(async () =>
     {
         await _writeTurn.WaitAsync();
@@ -225,8 +232,10 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         long? saved = null;
         while (true)
         {
+            Exception? busy;
             lock (_writeLock)
             {
+                busy = _databaseBusy ? _busyError : null;
                 // 占用解除后积压较多时逐批写完即可，只要还在写就不算超时。
                 if (saved != _savedReadings) elapsed.Restart();
                 saved = _savedReadings;
@@ -238,7 +247,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 _drainStarted ??= Stopwatch.GetTimestamp();
             }
             if (elapsed.ElapsedMilliseconds >= timeoutMs)
-                throw new TimeoutException($"超过 {timeoutMs} ms 没有读数写入数据库；仍有 {WriteStatus.PendingReadings} 条待保存。");
+                throw new TimeoutException($"超过 {timeoutMs} ms 没有读数写入数据库；仍有 {WriteStatus.PendingReadings} 条待保存。", busy);
             await Task.Delay(15).ConfigureAwait(false);
         }
     }
@@ -675,7 +684,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                         _savedReadings += batch.Readings.Length;
                         _pendingBytes -= batch.Bytes;
                         _databaseBusy = false;
-                        if (_pendingReadings == 0) _drainStarted = null;
+                        if (_pendingReadings == 0)
+                        {
+                            _drainWaited = _drainStarted is { } drain ? Stopwatch.GetElapsedTime(drain) : TimeSpan.Zero;
+                            _drainStarted = null;
+                        }
                     }
                     batch.Completion.TrySetResult();
                 }
@@ -732,7 +745,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 if (BusyLimitReached(busySince.Value)) throw;
                 if (firstTime)
                 {
-                    lock (_writeLock) _databaseBusy = true;
+                    lock (_writeLock) (_databaseBusy, _busyError) = (true, ex);
                     PublishWriteStatus();
                     Trace.TraceWarning($"数据库被占用，实时保存正在等待: {ex.Message}");
                 }

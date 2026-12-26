@@ -303,8 +303,13 @@ public partial class ConnectionViewModel : ObservableObject
         }
         catch (Exception ex) when (stopping)
         {
-            System.Diagnostics.Trace.TraceWarning($"停止采集没有完成，再试一次: {ex.Message}");
-            try { await DisconnectCoreAsync(); }
+            System.Diagnostics.Trace.TraceWarning($"停止采集没有完成: {ex.Message}");
+            try
+            {
+                // 结束会话时已等过占用，不再重来一遍，用户不用多等一倍时间。
+                if (DatabaseErrorText.IsBusy(ex)) throw;
+                await DisconnectCoreAsync();
+            }
             catch (Exception again)
             {
                 // 连接已断开时只剩会话没有保存完；它仍在等待重试，不是连接问题。
