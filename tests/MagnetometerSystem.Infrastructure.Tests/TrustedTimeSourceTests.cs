@@ -82,6 +82,8 @@ public sealed class TrustedTimeSourceTests(ITestOutputHelper output)
     [InlineData("empty")]
     [InlineData("error page")]
     [InlineData("redirect")]
+    [InlineData("trailing")]
+    [InlineData("status line")]
     public async Task ABadAnswerIsNotCounted(string problem)
     {
         using var sites = new TlsSites(); sites.AddTimeService(DigiCert, TimeSpan.Zero);
@@ -96,13 +98,15 @@ public sealed class TrustedTimeSourceTests(ITestOutputHelper output)
             "replayed" => t => replay ??= t.Encode(),
             "rejected" => _ => TestTimestamp.Rejected(),
             "too large" => t => [.. t.Encode(), .. new byte[TrustedTimeSource.MaxAnswerBytes]],
+            "trailing" => t => [.. t.Encode(), 0],
+            "status line" => _ => "HTTP/1.1 FORGED LOG LINE\r\n\r\n"u8.ToArray(),
             "garbage" => _ => RandomNumberGenerator.GetBytes(5000),
             "empty" => _ => [],
             "error page" => t => [.. "HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n"u8, .. t.Encode()],
             "redirect" => _ => Encoding.ASCII.GetBytes($"HTTP/1.1 307 Redirect\r\nLocation: http://{Certum}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             _ => t => t.Encode()
         };
-        sites.AddTimeService(Sectigo, TimeSpan.Zero, answer, signer: problem == "other signer" ? "DigiCert, Inc." : null,
+        sites.AddTimeService(Sectigo, TimeSpan.Zero, answer, signer: problem == "other signer" ? "FORGED LOG LINE" : null,
             purpose: problem == "purpose" ? "1.3.6.1.5.5.7.3.3" : "1.3.6.1.5.5.7.3.8",
             validTo: problem == "signer expired" ? TimeSpan.FromDays(-1) : null, trusted: problem != "untrusted");
 
@@ -112,6 +116,8 @@ public sealed class TrustedTimeSourceTests(ITestOutputHelper output)
         var asked = await source.AskAsync(service, default);
         Assert.Null(asked.Utc); Assert.NotNull(asked.Problem);
         output.WriteLine(asked.Problem);
+        Assert.DoesNotContain("FORGED", asked.Problem); // 原因会写进日志，不能带上对方给出的文字
+        if (problem == "trailing") Assert.Contains("多余内容", asked.Problem);
         Assert.Null(await source.GetUtcNowAsync()); // 只剩一家
         Assert.DoesNotContain(sites.TimeRequests, r => r.Host == Certum);
 
@@ -302,13 +308,15 @@ public sealed class TrustedTimeSourceTests(ITestOutputHelper output)
         Assert.True(Rfc3161TimestampRequest.TryDecode(File.ReadAllBytes(Path.Combine(directory, "q.tsq")), out var request, out _));
         var answer = File.ReadAllBytes(Path.Combine(directory, file + ".tsr"));
         var time = TrustedTimeSource.Verify(request, answer, TrustedTimeSource.Services[index].Signer, TlsSetup.Default.Policy());
+        Assert.ThrowsAny<CryptographicException>(() =>
+            TrustedTimeSource.Verify(request, [.. answer, 0], TrustedTimeSource.Services[index].Signer, TlsSetup.Default.Policy()));
         Assert.Equal(new DateTimeOffset(2026, 12, 26, 17, 53, second, TimeSpan.Zero), time);
 
         // 换成另一家的名义就不接受。
-        Assert.Throws<CryptographicException>(() =>
+        Assert.ThrowsAny<CryptographicException>(() =>
             TrustedTimeSource.Verify(request, answer, TrustedTimeSource.Services[(index + 1) % 4].Signer, TlsSetup.Default.Policy()));
         // 系统信任库不能换成只信任别的根。
-        Assert.Throws<CryptographicException>(() => TrustedTimeSource.Verify(request, answer, TrustedTimeSource.Services[index].Signer,
+        Assert.ThrowsAny<CryptographicException>(() => TrustedTimeSource.Verify(request, answer, TrustedTimeSource.Services[index].Signer,
             new X509ChainPolicy { RevocationMode = X509RevocationMode.NoCheck, TrustMode = X509ChainTrustMode.CustomRootTrust }));
     }
 

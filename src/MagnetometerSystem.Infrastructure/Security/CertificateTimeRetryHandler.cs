@@ -6,7 +6,7 @@ namespace MagnetometerSystem.Infrastructure.Security;
 
 /// <summary>
 /// 更新和反馈共用的连接。先按系统默认方式连接；只有证书的唯一问题是日期时，才核对网络时间，
-/// 再以该时间对证书做一次完整的严格校验并重试一次。取不到可信时间，或重试仍不通过，都拒绝连接。
+/// 再以连接前取的这一时刻对证书做一次完整的严格校验并重试一次。取不到可信时间，或重试仍不通过，都拒绝连接。
 /// </summary>
 public sealed class CertificateTimeRetryHandler : DelegatingHandler
 {
