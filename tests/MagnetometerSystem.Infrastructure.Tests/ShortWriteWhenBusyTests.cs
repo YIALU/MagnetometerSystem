@@ -6,6 +6,7 @@ using MagnetometerSystem.Infrastructure.Configuration;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Services;
 using Microsoft.Data.Sqlite;
+using AppSettings = MagnetometerSystem.Infrastructure.Configuration.AppSettings;
 
 namespace MagnetometerSystem.Infrastructure.Tests;
 
