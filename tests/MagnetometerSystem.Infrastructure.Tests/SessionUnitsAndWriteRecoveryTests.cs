@@ -98,6 +98,78 @@ public class SessionUnitsAndWriteRecoveryTests
         Assert.Equal(3, Assert.Single(await storage.GetSessionsAsync()).TotalReadings);
     }
 
+    /// <summary>
+    /// 连接池可能交出已被释放的底层连接（并发打开时的回收竞争，见 SqliteConnectionPool.ReclaimLeakedConnections），
+    /// 打开时抛出 ObjectDisposedException，而且失败后它会回到池里，下次还是它。此时还没有写入任何内容，应换一个连接写入。
+    /// </summary>
+    [Fact]
+    public async Task DisposedPooledConnection_DoesNotStopSavingOrDuplicateReadings()
+    {
+        var db = Database();
+        await db.InitializeAsync();
+        using var storage = new SqliteStorageService(db, new DataBus());
+        string id = await storage.StartSessionAsync("pool", new SensorConfig { ChannelCountOverride = 1, ChannelNamesOverride = ["B"] }, new());
+        await PoisonPoolAsync(db);
+
+        await storage.SaveReadingsAsync(Batch(id, 0, 3));
+        await storage.SaveReadingsAsync(Batch(id, 3, 3)); // 坏连接仍在池中
+        await storage.WaitForPendingWritesAsync();
+
+        Assert.Null(storage.WriteStatus.LastError);
+        Assert.Equal(0, storage.WriteStatus.PendingReadings);
+        ClearPool(db);
+        await storage.EndSessionAsync(id);
+        Assert.Equal(Enumerable.Range(0, 6).Select(i => (double)i), (await storage.GetReadingsAsync(id)).Select(r => r.ChannelValues[0]));
+        Assert.Equal(6, Assert.Single(await storage.GetSessionsAsync()).TotalReadings);
+    }
+
+    [Fact]
+    public async Task ReopenThatAlsoFails_StopsAndKeepsTheBatchForRetry()
+    {
+        var db = Database();
+        await db.InitializeAsync();
+        using var storage = new SqliteStorageService(db, new DataBus());
+        string id = await storage.StartSessionAsync("pool", new SensorConfig { ChannelCountOverride = 1, ChannelNamesOverride = ["B"] }, new());
+        await PoisonPoolAsync(db);
+        File.Move(db.DatabasePath, db.DatabasePath + ".moved");
+        Directory.CreateDirectory(db.DatabasePath); // 数据库文件的位置打不开
+        try
+        {
+            await Assert.ThrowsAsync<SqliteException>(() => storage.SaveReadingsAsync(Batch(id, 0, 3)));
+            Assert.NotNull(storage.WriteStatus.LastError);
+            Assert.Equal(3, storage.WriteStatus.PendingReadings);
+        }
+        finally
+        {
+            Directory.Delete(db.DatabasePath);
+            File.Move(db.DatabasePath + ".moved", db.DatabasePath);
+        }
+
+        ClearPool(db);
+        await storage.RetryPendingWritesAsync();
+        await storage.EndSessionAsync(id);
+        Assert.Equal(0, storage.WriteStatus.PendingReadings);
+        Assert.Equal(new[] { 0d, 1d, 2d }, (await storage.GetReadingsAsync(id)).Select(r => r.ChannelValues[0]));
+    }
+
+    private static MagnetometerReading[] Batch(string id, int first, int count) => Enumerable.Range(first, count)
+        .Select(i => new MagnetometerReading { SessionId = id, Timestamp = DateTime.UtcNow.AddSeconds(i), ChannelValues = [i] }).ToArray();
+
+    private static void ClearPool(DatabaseInitializer db)
+    {
+        using var connection = new SqliteConnection(db.ConnectionString);
+        SqliteConnection.ClearPool(connection);
+    }
+
+    /// <summary>让本库的连接池里只剩一个底层句柄已释放的连接。</summary>
+    private static async Task PoisonPoolAsync(DatabaseInitializer db)
+    {
+        ClearPool(db);
+        using var connection = new SqliteConnection(db.ConnectionString);
+        await connection.OpenAsync();
+        connection.Handle!.Dispose();
+    }
+
     [Fact]
     public async Task LockedDatabase_ReportsTimeoutAndLaterWaitCompletesRetainedWrites()
     {
