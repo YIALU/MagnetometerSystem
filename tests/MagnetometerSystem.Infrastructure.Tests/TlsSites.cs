@@ -22,7 +22,9 @@ internal sealed class TlsSites : IDisposable
     private sealed record TimeService(X509Certificate2 Certificate, Func<TestTimestamp, byte[]?> Answer, Task? After);
     private sealed record Site(X509Certificate2 Certificate, Func<string, string?> Respond);
 
-    private static readonly RSA RootKey = RSA.Create(2048), SiteKey = RSA.Create(2048);
+    // 不能做成静态共用：Windows 上的 RSA 到第一次使用才生成密钥，而且不加锁。
+    // 几个测试类同时第一次使用时会各生成一把，后一把替换并释放前一把，证书就与私钥对不上。
+    private readonly RSA _rootKey = RSA.Create(2048), _siteKey = RSA.Create(2048);
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0), _http = new(IPAddress.Loopback, 0);
     private readonly ConcurrentDictionary<string, TimeService> _timeServices = new();
     private readonly ConcurrentDictionary<string, Site> _sites = new();
@@ -89,17 +91,17 @@ internal sealed class TlsSites : IDisposable
         var now = DateTimeOffset.UtcNow;
         var root = _roots.GetOrAdd(trusted, _ =>
         {
-            var self = new CertificateRequest(trusted ? "CN=clock test root" : "CN=untrusted test root", RootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            var self = new CertificateRequest(trusted ? "CN=clock test root" : "CN=untrusted test root", _rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             self.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
             var created = self.CreateSelfSigned(now.AddYears(-1), now.AddYears(1));
             if (trusted) lock (_trusted) _trusted.Add(created);
             return created;
         });
-        var request = new CertificateRequest(subject, SiteKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var request = new CertificateRequest(subject, _siteKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         if (names is not null) request.CertificateExtensions.Add(names);
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid(purpose)], critical: purpose != "1.3.6.1.5.5.7.3.1" || names is null));
         using var signed = request.Create(root, now + from, now + to, RandomNumberGenerator.GetBytes(8));
-        using var withKey = signed.CopyWithPrivateKey(SiteKey);
+        using var withKey = signed.CopyWithPrivateKey(_siteKey);
         return new X509Certificate2(withKey.Export(X509ContentType.Pfx)); // Windows 的 TLS 不接受只在内存中的私钥
     }
 
@@ -228,5 +230,6 @@ internal sealed class TlsSites : IDisposable
         foreach (var site in _sites.Values) site.Certificate.Dispose();
         foreach (var service in _timeServices.Values) service.Certificate.Dispose();
         foreach (var root in _roots.Values) root.Dispose();
+        _rootKey.Dispose(); _siteKey.Dispose();
     }
 }
