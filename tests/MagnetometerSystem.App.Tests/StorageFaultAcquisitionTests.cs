@@ -409,6 +409,36 @@ public class StorageFaultAcquisitionTests
         public Task<bool> HasCorrectedReadingsAsync(string id) => inner.HasCorrectedReadingsAsync(id);
     }
 
+    [Fact]
+    public Task AnotherProgramHoldsTheDatabase_AcquisitionContinuesAndTheWaitIsShown() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        int sent = 0;
+        var shown = new HashSet<string>();
+        using (fixture.OccupyDatabase())
+        {
+            // 以前约 6.6 秒后停止采集。
+            for (var held = System.Diagnostics.Stopwatch.StartNew(); held.Elapsed < TimeSpan.FromSeconds(8); await Task.Delay(50))
+            {
+                fixture.Transport.Feed($"{sent++},0,0\n");
+                shown.Add(fixture.Sessions.StorageStatus);
+            }
+            Assert.Null(fixture.Sessions.StorageError);
+            Assert.True(fixture.Transport.IsConnected);
+            Assert.True(fixture.Sessions.IsRecording);
+        }
+        Assert.Contains(shown, text => text.Contains("数据库正忙") && text.Contains("条待写"));
+        for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Sessions.StorageStatus.Contains("数据库正忙") && DateTime.UtcNow < until;)
+            await Task.Delay(20);
+        Assert.DoesNotContain("数据库正忙", fixture.Sessions.StorageStatus);
+
+        fixture.Transport.Feed($"{sent++},0,0\n");
+        await fixture.ConnectionVm.StopAcquisitionAsync();
+        await fixture.AssertSessionCompleteAsync(sent);
+    });
+
     private sealed class Fixture : IAsyncDisposable
     {
         public required DatabaseInitializer Database { get; init; }
@@ -440,6 +470,25 @@ public class StorageFaultAcquisitionTests
             using var connection = new SqliteConnection(Database.ConnectionString);
             await connection.OpenAsync();
             await connection.ExecuteAsync(sql);
+        }
+
+        /// <summary>另一个程序占着数据库写锁，释放时回滚。</summary>
+        public IDisposable OccupyDatabase()
+        {
+            var connection = new SqliteConnection($"Data Source={DatabasePath}");
+            connection.Open();
+            connection.BeginTransaction();
+            return connection;
+        }
+
+        /// <summary>会话已结束，条数正确；第一个通道是序号，核对无缺漏、无重复、顺序不变。</summary>
+        public async Task AssertSessionCompleteAsync(int sent)
+        {
+            var session = Assert.Single(await Storage.GetSessionsAsync());
+            Assert.NotNull(session.EndedAt);
+            Assert.Equal(sent, session.TotalReadings);
+            Assert.Equal(Enumerable.Range(0, sent).Select(i => (double)i),
+                (await Storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).Select(r => r.ChannelValues[0]));
         }
 
         public async ValueTask DisposeAsync()
