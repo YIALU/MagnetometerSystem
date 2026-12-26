@@ -25,6 +25,48 @@ public sealed class CommandPageTests
 {
     private const string CatalogKey = "device.commandCatalog";
 
+    [Fact]
+    public Task CommandGroupDropdownTextHasTheSameInsetAsEditableDropdownsAndTextBoxes() => WpfTestHost.RunAsync(async () =>
+    {
+        using var log = new DeviceCommandViewModel(new DataBus(), new MemoryConfig());
+        if (log.Groups.Count == 0) log.Groups.Add(new CommandGroup { Name = "基本命令" });
+        log.SelectedGroup = log.Groups[0];
+        var page = new DeviceCommandView { DataContext = log };
+        // 连接页的串口、波特率是可编辑下拉框，各页的文本框与之同样缩进。
+        var editable = new ComboBox { IsEditable = true, Text = "COM1", Width = 200 };
+        var textBox = new TextBox { Text = "COM1", Width = 200 };
+        var panel = new DockPanel();
+        var others = new StackPanel { Width = 220 };
+        others.Children.Add(editable); others.Children.Add(textBox);
+        DockPanel.SetDock(others, Dock.Left);
+        panel.Children.Add(others); panel.Children.Add(page);
+        var window = new Window { Content = panel, Width = 1500, Height = 860, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
+        window.Show();
+        try
+        {
+            window.UpdateLayout(); await WpfTestHost.PumpAsync(); window.UpdateLayout();
+            var group = Descendants<ComboBox>(page).Single(c => c.SelectedItem is CommandGroup);
+            var shown = Descendants<TextBlock>(group).Single(t => t.Text == log.SelectedGroup.Name);
+            var groupInset = shown.TranslatePoint(new Point(), group).X;
+            var editor = (TextBox)editable.Template.FindName("PART_EditableTextBox", editable);
+            var editableInset = editor.TranslatePoint(editor.GetRectFromCharacterIndex(0).TopLeft, editable).X;
+            var textBoxInset = textBox.GetRectFromCharacterIndex(0).X;
+            Assert.Equal(textBoxInset, editableInset, 1);
+            Assert.Equal(editableInset, groupInset, 1);
+        }
+        finally { window.Close(); }
+    });
+
+    private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (int i = 0; i < System.Windows.Media.VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = System.Windows.Media.VisualTreeHelper.GetChild(parent, i);
+            if (child is T match) yield return match;
+            foreach (var nested in Descendants<T>(child)) yield return nested;
+        }
+    }
+
     // ---- 03 命令目录 ----
 
     [Fact]

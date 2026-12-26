@@ -378,6 +378,12 @@
         <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}"/>
         <Setter Property="Background" Value="White"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Style.Triggers>
+            <!-- 可编辑下拉框和文本框的文字在内部编辑框里还要再缩进 3 像素；不可编辑的补齐，各处文字左边对齐 -->
+            <Trigger Property="IsEditable" Value="False">
+                <Setter Property="Padding" Value="9,4,6,4"/>
+            </Trigger>
+        </Style.Triggers>
     </Style>
     <Style TargetType="CheckBox">
         <Setter Property="VerticalContentAlignment" Value="Center"/>

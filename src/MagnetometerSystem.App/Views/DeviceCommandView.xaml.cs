@@ -30,10 +30,6 @@ public partial class DeviceCommandView : UserControl
         if (_vm != null) { _vm.TrafficLogFlushed += OnTrafficFlushed; _vm.SetTrafficViewVisible(this, _trafficFollower.IsShown); }
     }
 
-    /// <summary>每次刷新跟到最新一条；暂停滚动时保持用户正在看的行不动。</summary>
-    private void OnTrafficFlushed(int removedFromHead)
-    {
-        if (_vm?.PauseAutoScroll == true) _trafficFollower.KeepPosition(removedFromHead);
-        else _trafficFollower.Request();
-    }
+    /// <summary>每次刷新跟到最新一条（暂停滚动期间列表不刷新，取消暂停时刷新一次）。</summary>
+    private void OnTrafficFlushed() => _trafficFollower.Request();
 }

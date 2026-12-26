@@ -62,7 +62,10 @@
                                 <StackPanel Orientation="Horizontal" Visibility="{Binding WorkspaceLayout.DockOpen, Converter={StaticResource BoolToVis}}">
                                     <!-- 收发 -->
                                     <StackPanel Orientation="Horizontal" Visibility="{Binding WorkspaceLayout.DockTab, Converter={StaticResource DockTabVisible}, ConverterParameter=0}">
-                                        <CheckBox Content="暂停滚动" IsChecked="{Binding DeviceCommandVM.PauseAutoScroll}" Margin="0,0,12,0"/>
+                                        <TextBlock Text="{Binding DeviceCommandVM.PausedNewEntriesText}" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,8,0"
+                                                   Visibility="{Binding DeviceCommandVM.PauseAutoScroll, Converter={StaticResource BoolToVis}}"/>
+                                        <CheckBox Content="暂停滚动" IsChecked="{Binding DeviceCommandVM.PauseAutoScroll}" Margin="0,0,12,0"
+                                                  ToolTip="暂停期间列表保持不变，新记录在后台保留最近 500 条；取消暂停时刷新到最新"/>
                                         <Button Content="清空" Style="{StaticResource SmallGhostButton}" Command="{Binding DeviceCommandVM.ClearLogCommand}"/>
                                     </StackPanel>
                                     <!-- 原始报文 -->
