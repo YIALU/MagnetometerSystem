@@ -383,6 +383,10 @@ public partial class ConnectionViewModel : ObservableObject
         finally { _connectionGate.Release(); }
     }
 
+    /// <summary>本软件已停止采集并断开设备，会话还没有保存完。意外断线时连接仍保留，不属于这种状态。</summary>
+    [ObservableProperty]
+    private bool _isStoppedUnsaved;
+
     /// <summary>停止时报告过失败；之后保存完成时撤下那条提示。</summary>
     private bool _stopFailed;
 
@@ -392,6 +396,7 @@ public partial class ConnectionViewModel : ObservableObject
         _sessionPrepared = false;
         _preparedSessionId = null;
         IsAcquiring = false;
+        IsStoppedUnsaved = false;
         if (notifyStopped && (_stopFailed || Volatile.Read(ref _faultStopRequested) != 0))
         {
             _stopFailed = false;
@@ -430,6 +435,7 @@ public partial class ConnectionViewModel : ObservableObject
             Serilog.Log.Information("已断开 {Endpoint}: 收到 {ReceivedBytes} 字节，接纳 {ParsedCount} 帧，解析错误 {ParseErrors} 处",
                 _activeEndpoint, receivedBytes, parsedCount, parseErrors);
         }
+        IsStoppedUnsaved = _sessionPrepared;
         IsConnected = false;
         if (_sessionPrepared)
         {

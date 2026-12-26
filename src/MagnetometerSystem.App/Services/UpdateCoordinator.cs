@@ -108,21 +108,29 @@ public sealed class UpdateCoordinator
     private bool? _unsavedAutoCheck;
 
     /// <summary>
-    /// 退出前保存还没有写入的更新设置。切换平台可能在等数据库或联网检查，退出时不等它们，直接写入最后一次选择；
+    /// 数据库恢复可写后或退出前，保存还没有写入的更新设置。切换平台可能在等数据库或联网检查，退出时不等它们，直接写入最后一次选择；
     /// 旧平台的记录由下次启动按平台核对后清除。
     /// </summary>
     public Task SavePendingAsync()
     {
+        var (sourceRequest, autoCheckRequest) = (Volatile.Read(ref _sourceRequests), Volatile.Read(ref _autoCheckRequests));
         return Task.WhenAll(
-            _unsavedSource is { } source ? SaveAsync(KeySource, source.ToString()) : Task.CompletedTask,
-            _unsavedAutoCheck is { } enabled ? SaveAsync(KeyAutoCheck, enabled) : Task.CompletedTask);
+            _unsavedSource is { } source
+                ? SaveAsync(KeySource, source.ToString(), () => { if (sourceRequest == Volatile.Read(ref _sourceRequests)) _unsavedSource = null; })
+                : Task.CompletedTask,
+            _unsavedAutoCheck is { } enabled
+                ? SaveAsync(KeyAutoCheck, enabled, () => { if (autoCheckRequest == Volatile.Read(ref _autoCheckRequests)) _unsavedAutoCheck = null; })
+                : Task.CompletedTask);
 
-        async Task SaveAsync<T>(string key, T value)
+        async Task SaveAsync<T>(string key, T value, Action saved)
         {
-            try { await _preferences.SetPreferenceAsync(key, value); }
-            catch (Exception ex) { Log.Warning(ex, "退出前保存更新设置 {Key} 失败", key); }
+            try { await _preferences.SetPreferenceAsync(key, value); saved(); }
+            catch (Exception ex) { Log.Warning(ex, "补存更新设置 {Key} 失败", key); }
         }
     }
+
+    public bool HasUnsavedSource => _unsavedSource != null;
+    public bool HasUnsavedAutoCheck => _unsavedAutoCheck != null;
 
     /// <summary>切换平台并保存。没有写入时返回原因；选择仍在本次运行中生效，退出前再保存一次。</summary>
     public async Task<Exception?> SetSourceAsync(UpdateSource source)

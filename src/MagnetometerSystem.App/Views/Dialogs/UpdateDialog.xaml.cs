@@ -1,5 +1,6 @@
 using System.Windows;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Database;
 using Serilog;
 
 namespace MagnetometerSystem.App.Views.Dialogs;
@@ -160,7 +161,9 @@ public partial class UpdateDialog : Window
         {
             Log.Error(ex, "下载或安装更新失败");
             SetDownloadingState(false);
-            ShowFailure(failureMessage);
+            ShowFailure(DatabaseErrorText.FindBusy(ex) is { } busy
+                ? "更新暂未开始：数据或设置未能全部保存。" + DatabaseErrorText.Describe(busy) + "数据库空出来后，如果采集工作台提示保存失败，请先点击“重试写入”，再更新。"
+                : failureMessage);
         }
         finally
         {

@@ -134,6 +134,7 @@
                                             <Style.Triggers>
                                                 <DataTrigger Binding="{Binding LinkState}" Value="Acquiring"><Setter Property="Fill" Value="{DynamicResource RecBrush}"/></DataTrigger>
                                                 <DataTrigger Binding="{Binding LinkState}" Value="Interrupted"><Setter Property="Fill" Value="{DynamicResource WarnOnDarkBrush}"/></DataTrigger>
+                                                <DataTrigger Binding="{Binding LinkState}" Value="StoppedUnsaved"><Setter Property="Fill" Value="{DynamicResource WarnOnDarkBrush}"/></DataTrigger>
                                                 <DataTrigger Binding="{Binding LinkState}" Value="Connecting"><Setter Property="Fill" Value="{DynamicResource AccentOnDarkBrush}"/></DataTrigger>
                                                 <DataTrigger Binding="{Binding LinkState}" Value="Stopping"><Setter Property="Fill" Value="{DynamicResource AccentOnDarkBrush}"/></DataTrigger>
                                             </Style.Triggers>

@@ -55,11 +55,13 @@ public class BusyDatabaseMessageTests
             // 另发一次同样的写入并等它结束：前面两项此时也已失败。
             await Assert.ThrowsAsync<SqliteException>(() => app.Preferences.SetPreferenceAsync("after", 1));
             await Task.Delay(500);
+            Assert.Contains("占用", settings.AutoCheckNotice);
+            Assert.Contains("占用", settings.UpdateSourceNotice);
+            Assert.False(settings.IsStatusError); // 绘图刷新率没有改，不显示提示
         }
         await App.PrepareForExitAsync(app.Main, app.Config);
         Assert.Equal("GitHub", await app.Preferences.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
         Assert.False(await app.Preferences.GetPreferenceAsync<bool?>(UpdateCoordinator.KeyAutoCheck) ?? true, "关掉的“启动时检查”没有保存");
-        Assert.Contains("占用", settings.StatusMessage);
     });
 
     [Theory]

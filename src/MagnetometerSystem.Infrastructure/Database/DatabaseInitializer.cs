@@ -23,6 +23,9 @@ public class DatabaseInitializer
     /// <summary>使用同一个初始化器的各存储服务共用的写入轮次。</summary>
     internal DatabaseWriteTurns WriteTurns { get; }
 
+    /// <summary>设置等短写入因数据库被占用而放弃之后，再次写入成功时触发，可以补存。在后台线程触发，订阅方不能阻塞。</summary>
+    public event Action? WritableAgain { add => WriteTurns.WritableAgain += value; remove => WriteTurns.WritableAgain -= value; }
+
     private volatile bool _initialized;
 
     /// <summary>初始化（含迁移）是否已成功完成。未完成时退出流程不保存设置。</summary>
