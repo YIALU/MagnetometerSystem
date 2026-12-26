@@ -255,7 +255,8 @@ public sealed class TrustedTimeSourceTests(ITestOutputHelper output)
         Assert.False(other.IsCompleted);
         release.SetResult();
         AssertNow(TimeSpan.Zero, await other);
-        Assert.Equal(sites.TimeRequests.Count, sites.TimeRequests.Select(r => r.Host).Distinct().Count()); // 每家最多问一次
+        var hosts = sites.TimeRequests.Select(r => r.Host).ToArray(); // 只取一次：两家答复后就有结果，其余的请求可能还在到达
+        Assert.Equal(hosts.Length, hosts.Distinct().Count()); // 每家最多问一次
     }
 
     [Fact]
