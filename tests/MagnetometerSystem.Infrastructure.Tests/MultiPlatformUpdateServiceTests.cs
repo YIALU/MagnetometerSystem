@@ -134,6 +134,42 @@ public class MultiPlatformUpdateServiceTests
         Assert.DoesNotContain(fixture.Requests, x => x.Host == "github.com");
     }
 
+    private static HttpRequestException CertificateDate() => new("The SSL connection could not be established, see inner exception.",
+        new System.Security.Authentication.AuthenticationException("The remote certificate is invalid because of errors in the certificate chain: NotTimeValid"));
+
+    [Fact]
+    public async Task CheckFailureFromTheCertificateDateIsFlaggedOnlyWhenNoPlatformAnswered()
+    {
+        using var fixture = new Fixture(); fixture.GiteeError = CertificateDate();
+        var partial = await fixture.Service.CheckForUpdateAsync();
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, partial.Status);
+        Assert.False(partial.IsCertificateDateError);
+        Assert.Contains("NotTimeValid", partial.WarningMessage); // 日志里能看出原因
+
+        fixture.GitHubVersion = "not-json"; // 另一个平台因别的原因失败
+        var failed = await fixture.Service.CheckForUpdateAsync();
+        Assert.Equal(UpdateCheckStatus.Failed, failed.Status);
+        Assert.True(failed.IsCertificateDateError);
+
+        fixture.GiteeError = new HttpRequestException("offline");
+        Assert.False((await fixture.Service.CheckForUpdateAsync()).IsCertificateDateError);
+    }
+
+    [Fact]
+    public async Task DownloadKeepsTheCertificateDateReasonWhenTheMirrorIsUnreachable()
+    {
+        using var fixture = new Fixture();
+        var info = (await fixture.Service.CheckForUpdateAsync()).Info!;
+        fixture.GiteeError = CertificateDate(); fixture.GitHubError = new HttpRequestException("offline");
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => fixture.Service.DownloadAsync(info, null));
+        Assert.True(Infrastructure.Diagnostics.CertificateDateError.IsOnlyProblem(error));
+        Assert.Contains("offline", error.ToString());
+        Assert.Empty(Directory.EnumerateFiles(fixture.Directory));
+
+        fixture.GitHubError = null; // 镜像可用时照常换平台下载
+        Assert.Equal(fixture.Bytes, await File.ReadAllBytesAsync(await fixture.Service.DownloadAsync(info, null)));
+    }
+
     [Fact]
     public async Task CancellationDoesNotDownloadFromOtherPlatform()
     {
@@ -172,6 +208,7 @@ public class MultiPlatformUpdateServiceTests
         public List<Uri> Requests { get; } = [];
         public byte[] Bytes { get; } = "validated same release bytes"u8.ToArray();
         public string GiteeVersion = "0.5.0", GitHubVersion = "0.5.0";
+        public Exception? GiteeError, GitHubError;
         public bool GiteeAssets = true, GiteeCheckThrows, GiteePackageFails, GiteeManifestFails, GiteeWrongHash, GitHubWrongHash, GiteeMidStreamFails;
 
         public Fixture(AppPackageKind kind = AppPackageKind.Installer)
@@ -184,6 +221,7 @@ public class MultiPlatformUpdateServiceTests
             ct.ThrowIfCancellationRequested();
             lock (Requests) Requests.Add(request.RequestUri!);
             Assert.Null(request.Headers.Authorization);
+            if ((github ? GitHubError : GiteeError) is { } error) throw error;
             if (request.RequestUri!.AbsolutePath.EndsWith("/latest"))
             {
                 if (!github && GiteeCheckThrows) throw new HttpRequestException("offline");

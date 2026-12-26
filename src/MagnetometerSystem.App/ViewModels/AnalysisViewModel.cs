@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Processing;
 using MagnetometerSystem.Core.Storage;
@@ -128,7 +129,7 @@ public partial class AnalysisViewModel : ObservableObject
     }
 
     public string SessionSpanText => SelectedSession is { EndedAt: { } end, Duration: { } duration } s
-        ? $"{s.StartedAt:yyyy-MM-dd HH:mm:ss} — {end:HH:mm:ss}，时长 {FormatDuration(duration)}，{s.TotalReadings:N0} 条"
+        ? $"{s.StartedAt:yyyy-MM-dd HH:mm:ss} — {end:HH:mm:ss}，时长 {DurationText.Format(duration)}，{s.TotalReadings:N0} 条"
         : "";
 
     [RelayCommand]
@@ -326,9 +327,6 @@ public partial class AnalysisViewModel : ObservableObject
         seconds = v;
         return true;
     }
-
-    private static string FormatDuration(TimeSpan span) =>
-        span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span:mm\\:ss}" : span.ToString(@"mm\:ss");
 
     private void Report(string message, bool error)
     {

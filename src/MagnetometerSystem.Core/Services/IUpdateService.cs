@@ -72,6 +72,8 @@ public sealed record UpdateCheckResult(
 {
     /// <summary>部分平台检查失败时保留诊断，不将单平台结果描述为两边均已确认。</summary>
     public string? WarningMessage { get; init; }
+    /// <summary>检查失败，且至少一个平台的唯一问题是网站证书的日期（电脑时间不准，或证书已过期）。</summary>
+    public bool IsCertificateDateError { get; init; }
     public static UpdateCheckResult UpToDate() => new(UpdateCheckStatus.UpToDate);
     public static UpdateCheckResult Available(UpdateInfo info) => new(UpdateCheckStatus.UpdateAvailable, info);
     public static UpdateCheckResult Failed(string message) => new(UpdateCheckStatus.Failed, null, message);

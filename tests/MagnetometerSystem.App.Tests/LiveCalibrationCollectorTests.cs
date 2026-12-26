@@ -4,6 +4,7 @@ using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Tests;
 
 namespace MagnetometerSystem.App.Tests;
 
@@ -69,6 +70,29 @@ public class LiveCalibrationCollectorTests : IDisposable
         _recorder.Close();
         return File.ReadAllLines(Assert.IsType<string>(_recorder.FilePath))
             .SkipWhile(l => !l.StartsWith("point_index,")).Skip(1).ToArray();
+    }
+
+    [Theory]
+    [InlineData(ClockJumps.None)]
+    [InlineData(ClockJumps.SmallSync)]
+    [InlineData(ClockJumps.Back)]
+    [InlineData(ClockJumps.Forward)]
+    public async Task LiveValuesKeepTheirPaceWhenTheClockIsChanged(int jumpSeconds)
+    {
+        var clock = new ManualClock();
+        _collector.Time = clock;
+        await StartAsync([0, 1, 2], manual: false, channels: 3);
+        Publish(1, 1, 1);
+        clock.Jump(TimeSpan.FromSeconds(jumpSeconds));
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        Publish(2, 2, 2);
+        RunUi();
+        Assert.Contains("1.0", Assert.Single(_liveValues)); // 不到 0.2 秒
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        Publish(3, 3, 3);
+        RunUi();
+        Assert.Equal(2, _liveValues.Count);
+        Assert.Contains("3.0", _liveValues[1]);
     }
 
     [Fact]

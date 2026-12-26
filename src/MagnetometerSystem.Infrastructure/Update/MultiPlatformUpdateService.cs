@@ -1,5 +1,6 @@
 using System.Net.Http;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Diagnostics;
 
 namespace MagnetometerSystem.Infrastructure.Update;
 
@@ -37,7 +38,7 @@ public sealed class MultiPlatformUpdateService : IUpdateService, IDisposable
         }
         return results.Any(x => x.Status == UpdateCheckStatus.UpToDate)
             ? UpdateCheckResult.UpToDate() with { WarningMessage = warning }
-            : UpdateCheckResult.Failed(warning ?? "没有可用的更新平台");
+            : UpdateCheckResult.Failed(warning ?? "没有可用的更新平台") with { IsCertificateDateError = results.Any(x => x.IsCertificateDateError) };
     }
 
     public async Task<string> DownloadAsync(UpdateInfo info, IProgress<DownloadProgress>? progress, CancellationToken ct = default)
@@ -50,7 +51,11 @@ public sealed class MultiPlatformUpdateService : IUpdateService, IDisposable
             if (mirror == null) throw;
             // 上一平台的 .part 已清理。另一平台重新读取自己的清单并从头下载，不能拼接字节流。
             progress?.Report(new DownloadProgress(0, null) { Source = mirror.Source });
-            return await Service(mirror.Source).DownloadAsync(mirror, new SourceProgress(progress, mirror.Source), ct).ConfigureAwait(false);
+            try { return await Service(mirror.Source).DownloadAsync(mirror, new SourceProgress(progress, mirror.Source), ct).ConfigureAwait(false); }
+            catch (Exception second) when (!ct.IsCancellationRequested && IsNetworkFailure(second) && CertificateDateError.IsOnlyProblem(ex))
+            {
+                throw new AggregateException(ex, second); // 只报后一个平台连不上，就看不出前一个平台是证书日期的问题
+            }
         }
     }
 

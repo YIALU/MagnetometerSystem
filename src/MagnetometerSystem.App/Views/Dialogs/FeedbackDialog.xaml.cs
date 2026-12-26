@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Navigation;
 using System.Windows.Threading;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.ViewModels;
 
 namespace MagnetometerSystem.App.Views.Dialogs;
@@ -77,6 +78,8 @@ public partial class FeedbackDialog : Window
         await _vm.PreviewLogsAsync();
         Show();
     }
+
+    private void TimeSettings_Click(object sender, RoutedEventArgs e) => TimeSettings.Open(text => _vm.Status = text);
 
     private void IssueLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
     {

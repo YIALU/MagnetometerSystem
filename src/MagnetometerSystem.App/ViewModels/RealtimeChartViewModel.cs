@@ -86,7 +86,9 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     /// （整表替换会每次重新生成行控件，旧行离开可视树时其中的绑定还会报错）。
     /// </summary>
     public ObservableCollection<LiveStatisticsRow> StatisticsRows { get; } = new();
-    private DateTime _lastStatisticsRowsUpdate = DateTime.MinValue;
+    private long? _lastStatisticsRowsUpdate; // null：下一次立即更新
+    /// <summary>测试可替换。</summary>
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
     // 因为 0.5 s 间隔还没有显示的最新统计；之后没有新数据时由定时器补上。
     private IReadOnlyList<LiveStatisticsRow>? _pendingStatisticsRows;
 
@@ -476,7 +478,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             .ToList();
         // 只限制定时刷新的更新频率；改设置、暂停、断开等直接触发的刷新之后可能不再有定时刷新，立即更新。
         _pendingStatisticsRows = rows;
-        if (!fromTimer || rows.Count != StatisticsRows.Count) _lastStatisticsRowsUpdate = DateTime.MinValue;
+        if (!fromTimer || rows.Count != StatisticsRows.Count) _lastStatisticsRowsUpdate = null;
         ShowPendingStatisticsRows();
         StatisticsText = "原始数据  ·  " + string.Join("  |  ", rows.Select(r => r.Stats.Format(statConfig)));
     }
@@ -484,9 +486,9 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     /// <summary>距上次更新满 0.5 s 时显示最新统计。</summary>
     private void ShowPendingStatisticsRows()
     {
-        var now = DateTime.UtcNow;
-        if (_pendingStatisticsRows is not { } rows || (now - _lastStatisticsRowsUpdate).TotalMilliseconds < 500) return;
-        _lastStatisticsRowsUpdate = now;
+        if (_pendingStatisticsRows is not { } rows) return;
+        if (_lastStatisticsRowsUpdate is { } last && TimeSpan.FromTicks(Time.GetUtcNow().Ticks - last).TotalMilliseconds < 500) return;
+        _lastStatisticsRowsUpdate = Time.GetUtcNow().Ticks;
         _pendingStatisticsRows = null;
         ApplyStatisticsRows(rows);
     }

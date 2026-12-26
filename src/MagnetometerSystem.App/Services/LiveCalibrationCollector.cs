@@ -51,7 +51,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     private readonly List<double[]> _pendingUiSamples = new();
     private LiveCalibrationPlan? _plan;   // 采集中为本次采集的参数，否则为 null
     private int _uiFlushPending;
-    private long _lastLiveValuesTicks;
+    private long _lastLiveValues;        // 上次显示实时值的计时；0 表示还没有显示过
     private int? _currentPoint;          // 手动模式的当前点（从 0 开始）；全部已记录时为 null
     private int _expectedPoint;          // 按顺序记录时的下一点，不一致时在原始 CSV 注明点号
     private string _manualStatus = "";   // 链路条上的指导提示，由界面更新
@@ -103,6 +103,9 @@ public sealed class LiveCalibrationCollector : IDisposable
 
     /// <summary>单调时钟，用于读数中断与停稳判断；测试可替换。</summary>
     internal Func<TimeSpan> Clock { get; set; } = () => TimeSpan.FromMilliseconds(Environment.TickCount64);
+
+    /// <summary>实时值的刷新节流所用的计时；测试可替换。</summary>
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
 
     /// <summary>开始采集并订阅读数。手动模式立即发布“采集中”的链路条状态。</summary>
     public void Start(LiveCalibrationPlan plan)
@@ -442,9 +445,9 @@ public sealed class LiveCalibrationCollector : IDisposable
     /// <summary>界面显示的实时值，限制在约 5 次/秒，避免每条读数都排一次界面更新。</summary>
     private void PublishLiveValues(LiveCalibrationPlan plan, MagnetometerReading reading)
     {
-        var now = DateTime.UtcNow.Ticks;
-        var last = Interlocked.Read(ref _lastLiveValuesTicks);
-        if (now - last < TimeSpan.TicksPerMillisecond * 200 || Interlocked.CompareExchange(ref _lastLiveValuesTicks, now, last) != last) return;
+        var last = Interlocked.Read(ref _lastLiveValues);
+        if (last != 0 && TimeSpan.FromTicks(Time.GetUtcNow().Ticks - last).TotalMilliseconds < 200) return;
+        if (Interlocked.CompareExchange(ref _lastLiveValues, Time.GetUtcNow().Ticks, last) != last) return;
         var map = plan.Map;
         var labels = plan.Labels;
         if (map.Length == 0 || reading.ChannelValues.Length <= map.Max()) return;

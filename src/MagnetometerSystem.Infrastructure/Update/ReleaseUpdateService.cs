@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Diagnostics;
 
 namespace MagnetometerSystem.Infrastructure.Update;
 
@@ -85,7 +86,9 @@ public class ReleaseUpdateService : IUpdateService, IDisposable
         catch (Exception ex)
         {
             // 含 TaskCanceledException（超时）、HttpRequestException（断网/DNS 失败）等
-            return UpdateCheckResult.Failed(ex.Message);
+            return CertificateDateError.IsOnlyProblem(ex)
+                ? UpdateCheckResult.Failed($"{ex.Message} {ex.GetBaseException().Message}") with { IsCertificateDateError = true }
+                : UpdateCheckResult.Failed(ex.Message);
         }
     }
 
