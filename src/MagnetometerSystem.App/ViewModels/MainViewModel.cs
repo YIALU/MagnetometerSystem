@@ -14,7 +14,7 @@ namespace MagnetometerSystem.App.ViewModels;
 public enum AppPage { Workspace, Connection, Commands, Data, Analysis, Calibration, Settings }
 
 /// <summary>链路条左侧的连接状态。</summary>
-public enum LinkState { Idle, Connecting, Acquiring, Interrupted, Stopping }
+public enum LinkState { Idle, Connecting, Acquiring, Interrupted, Stopping, StoppedUnsaved }
 
 /// <summary>事件记录的一行：采集生命周期、首帧、保存结果与错误。</summary>
 public sealed record WorkspaceEvent(DateTime Time, string Level, string Text)
@@ -103,6 +103,7 @@ public partial class MainViewModel : ObservableObject
         LinkState.Acquiring => "采集中",
         LinkState.Interrupted => "连接中断",
         LinkState.Stopping => "正在停止",
+        LinkState.StoppedUnsaved => "已停止，保存未完成",
         _ => "未连接",
     };
 
@@ -230,6 +231,7 @@ public partial class MainViewModel : ObservableObject
                 break;
             case nameof(ConnectionViewModel.IsAcquiring):
             case nameof(ConnectionViewModel.IsConnecting):
+            case nameof(ConnectionViewModel.IsStoppedUnsaved):
                 UpdateLinkState();
                 break;
             case nameof(ConnectionViewModel.SampleRate):
@@ -307,23 +309,24 @@ public partial class MainViewModel : ObservableObject
     {
         var vm = ConnectionVM;
         // IsConnecting 同时覆盖“正在连接”和“正在断开”，按之前的状态区分。
-        var busy = LinkState is LinkState.Acquiring or LinkState.Interrupted or LinkState.Stopping
+        var busy = LinkState is LinkState.Acquiring or LinkState.Interrupted or LinkState.Stopping or LinkState.StoppedUnsaved
             ? LinkState.Stopping : LinkState.Connecting;
         var state = vm.IsConnecting && (busy == LinkState.Connecting ? !vm.IsConnected : vm.IsAcquiring) ? busy
             : vm.IsAcquiring && vm.IsConnected ? LinkState.Acquiring
-            : vm.IsAcquiring ? LinkState.Interrupted
+            : vm.IsAcquiring ? (vm.IsStoppedUnsaved ? LinkState.StoppedUnsaved : LinkState.Interrupted)
             : LinkState.Idle;
         if (state == LinkState) return;
         var wasIdle = LinkState == LinkState.Idle;
         LinkState = state;
         if (wasIdle && state != LinkState.Idle) { _firstFrameLogged = false; StartLinkTimer(); }
-        else if (state == LinkState.Idle) StopLinkTimer();
+        else if (state is LinkState.Idle or LinkState.StoppedUnsaved) StopLinkTimer();
         switch (state)
         {
             case LinkState.Connecting: AddEvent("info", $"正在连接 {PortSummary}"); break;
             case LinkState.Acquiring: AddEvent("info", $"已连接 {PortSummary}，原始数据自动保存"); break;
             case LinkState.Interrupted: AddEvent("warn", "连接中断，会话保持打开；停止后结束会话"); break;
             case LinkState.Stopping: AddEvent("info", "正在停止并保存尾批"); break;
+            case LinkState.StoppedUnsaved: AddEvent("warn", "已停止并断开，保存还没有完成；数据仍保留"); break;
             case LinkState.Idle: AddEvent("info", "已断开"); break;
         }
     }

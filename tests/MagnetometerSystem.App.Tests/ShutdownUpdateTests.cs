@@ -254,6 +254,81 @@ public class ShutdownUpdateTests
         Assert.NotNull(session.EndedAt);
     });
 
+    [Fact]
+    public Task UpdateWhileTheDatabaseIsBusy_SaysWhyAndWhatToDo() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Settings.ReleaseSave.TrySetResult();
+        await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        using (var blocker = new SqliteConnection($"Data Source={fixture.DatabasePath}"))
+        {
+            blocker.Open();
+            using var transaction = blocker.BeginTransaction();
+            fixture.Connection.Feed("1,2,3\n");
+            fixture.ClickUpdate();
+            await WaitForAsync(() => fixture.Status.Contains("数据或设置未能全部保存"), seconds: 20);
+            Assert.Contains("数据库正被其他程序占用", fixture.Status);
+            Assert.Contains("“重试写入”", fixture.Status);
+            Assert.DoesNotContain("磁盘空间", fixture.Status);
+            Assert.Equal(0, fixture.Updates.ApplyCalls);
+        }
+        await fixture.Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+    });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task StoppedButNotSaved_IsNotShownAsAnInterruptedConnection(bool stoppedByUser) => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var main = fixture.Main;
+        Assert.Equal("未连接", main.LinkTitle);
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        Assert.Equal("采集中", main.LinkTitle);
+        using (var blocker = new SqliteConnection($"Data Source={fixture.DatabasePath}"))
+        {
+            blocker.Open();
+            using var transaction = blocker.BeginTransaction();
+            fixture.Connection.Feed("1,2,3\n");
+            if (stoppedByUser)
+            {
+                var stopping = main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+                Assert.Equal("正在停止", main.LinkTitle);
+                await stopping;
+            }
+            else fixture.Bus.PublishAcquisitionFault(new IOException("保存消费者停止"));
+            await WaitForAsync(() => main.LinkTitle == "已停止，保存未完成", seconds: 15);
+            await WpfTestHost.PumpAsync();
+            Assert.Equal("已停止，保存未完成", main.LinkTitle);
+            Assert.True(main.IsLinkActive);
+            Assert.True(main.ConnectionVM.IsAcquiring);
+        }
+        await WaitForAsync(() => fixture.Storage.WriteStatus.LastError != null || main.LinkTitle == "未连接", seconds: 10);
+        await main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Equal("未连接", main.LinkTitle);
+        Assert.NotNull(Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAt);
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        Assert.Equal("采集中", main.LinkTitle);
+    });
+
+    [Fact]
+    public Task DroppedConnection_IsStillShownAsInterrupted_UntilItReconnectsOrIsStopped() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var main = fixture.Main;
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        fixture.Connection.ChangeState(false);
+        Assert.Equal("连接中断", main.LinkTitle);
+        fixture.Connection.ChangeState(true);
+        Assert.Equal("采集中", main.LinkTitle);
+        fixture.Connection.ChangeState(false);
+        Assert.Equal("连接中断", main.LinkTitle);
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Equal("未连接", main.LinkTitle);
+    });
+
     private static void AssertBusyExplained(Exception error)
     {
         var message = MainWindow.ExitFailureMessage(error);
@@ -361,6 +436,8 @@ public class ShutdownUpdateTests
         public async ValueTask DisposeAsync()
         {
             Settings.ReleaseSave.TrySetResult();
+            // 断言在占用期间失败时读数还没有保存：先重试写入，不用清理错误盖住断言，也不留下窗口影响其他测试。
+            if (Storage.WriteStatus.LastError != null) await Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
             await Main.ConnectionVM.StopAcquisitionAsync();
             Dialog.Close();
             Window.DataContext = null;
@@ -416,6 +493,8 @@ public class ShutdownUpdateTests
         public Task DisconnectAsync() { if (DisconnectFrame is { } frame) Feed(frame); DisconnectFrame = null; IsConnected = false; ConnectionStateChanged?.Invoke(this, false); return Task.CompletedTask; }
         public Task SendAsync(byte[] data, CancellationToken ct = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        /// <summary>设备端断开或 TCP 自动重连成功：不是用户操作。</summary>
+        public void ChangeState(bool connected) { IsConnected = connected; ConnectionStateChanged?.Invoke(this, connected); }
         public void Feed(string text) => DataReceived?.Invoke(this, Encoding.ASCII.GetBytes(text));
     }
 }

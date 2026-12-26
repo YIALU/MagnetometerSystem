@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Serilog;
 using CommunityToolkit.Mvvm.Input;
@@ -25,7 +26,39 @@ public partial class SettingsViewModel : ObservableObject
         _configService = configService;
         _updateCoordinator = updateCoordinator;
         _database = database;
+        if (database != null) database.WritableAgain += () =>
+        {
+            if (Application.Current?.Dispatcher is { } dispatcher) dispatcher.BeginInvoke(() => _ = SaveUnsavedAsync());
+            else _ = SaveUnsavedAsync();
+        };
     }
+
+    private bool _refreshRateUnsaved, _savingUnsaved, _saveUnsavedAgain;
+
+    /// <summary>数据库恢复可写后补存没有写入的设置，并撤下提示；仍写不进去的留到下次写入成功或退出时。只在界面线程执行。</summary>
+    private async Task SaveUnsavedAsync()
+    {
+        _saveUnsavedAgain = true;
+        if (_savingUnsaved) return;
+        _savingUnsaved = true;
+        try
+        {
+            while (_saveUnsavedAgain)
+            {
+                _saveUnsavedAgain = false;
+                if (_refreshRateUnsaved) await SaveSettingsAsync();
+                await _updateCoordinator.SavePendingAsync();
+                if (!_updateCoordinator.HasUnsavedAutoCheck) AutoCheckNotice = "";
+                if (!_updateCoordinator.HasUnsavedSource) UpdateSourceNotice = "";
+            }
+        }
+        finally { _savingUnsaved = false; }
+    }
+
+    /// <summary>设置没有写入时的说明。选择仍然生效并会补存，因此不把界面改回旧值。原始错误由调用方写日志。</summary>
+    private static string UnsavedNotice(Exception error) => DatabaseErrorText.IsBusy(error)
+        ? "已生效，还没有保存：数据库正被其他程序占用，稍后会自动补存，最迟在退出时。"
+        : $"已生效，还没有保存，退出时会再保存一次。原因：{error.Message}";
 
     private bool _isLoaded;
     public async Task EnsureLoadedAsync()
@@ -89,25 +122,31 @@ public partial class SettingsViewModel : ObservableObject
 
     partial void OnUpdateSourceChanged(UpdateSource value)
     {
-        if (!_suppressUpdatePreferenceWrite) _ = ReportUpdateChoiceAsync("更新平台", _updateCoordinator.SetSourceAsync(value));
+        if (!_suppressUpdatePreferenceWrite) _ = SaveSourceAsync(value);
     }
 
     /// <summary>退出前保存还没有写入的更新设置。</summary>
     internal Task SavePendingUpdateChoicesAsync() => _updateCoordinator.SavePendingAsync();
 
-    /// <summary>没有写入时说明原因。选择仍然生效，退出时再保存，因此不把界面改回旧值。</summary>
-    private async Task ReportUpdateChoiceAsync(string name, Task<Exception?> saving)
+    /// <summary>“启动时检查”没有保存时的说明；已保存时为空。</summary>
+    [ObservableProperty]
+    private string _autoCheckNotice = "";
+
+    /// <summary>更新平台没有保存时的说明；已保存时为空。</summary>
+    [ObservableProperty]
+    private string _updateSourceNotice = "";
+
+    private async Task SaveSourceAsync(UpdateSource value)
     {
-        if (await saving is { } error)
-        {
-            StatusMessage = $"{name}已生效，但没有保存，退出软件时会再保存一次。原因：{DatabaseErrorText.Describe(error)}";
-            IsStatusError = true;
-        }
-        else if (IsStatusError && StatusMessage.StartsWith(name)) // 重新选择后已保存
-        {
-            StatusMessage = "";
-            IsStatusError = false;
-        }
+        await _updateCoordinator.SetSourceAsync(value, error => UpdateSourceNotice = UnsavedNotice(error));
+        if (!_updateCoordinator.HasUnsavedSource) UpdateSourceNotice = "";
+    }
+
+    private async Task SaveAutoCheckAsync(bool value)
+    {
+        var error = await _updateCoordinator.SetAutoCheckEnabledAsync(value);
+        if (!_updateCoordinator.HasUnsavedAutoCheck) AutoCheckNotice = "";
+        else if (error != null) AutoCheckNotice = UnsavedNotice(error);
     }
 
     /// <summary>加载阶段给属性赋值不应触发回写。</summary>
@@ -116,7 +155,7 @@ public partial class SettingsViewModel : ObservableObject
     partial void OnAutoCheckUpdateEnabledChanged(bool value)
     {
         if (_suppressUpdatePreferenceWrite) return;
-        _ = ReportUpdateChoiceAsync("“启动时检查”", _updateCoordinator.SetAutoCheckEnabledAsync(value));
+        _ = SaveAutoCheckAsync(value);
     }
 
     // ---- 状态 ----
@@ -164,17 +203,19 @@ public partial class SettingsViewModel : ObservableObject
     {
         try
         {
+            _refreshRateUnsaved = true;
             var settings = await _configService.LoadSettingsAsync();
             settings.ChartRefreshRate = ChartRefreshRate;
             await _configService.SaveSettingsAsync(settings);
+            if (settings.ChartRefreshRate == ChartRefreshRate) _refreshRateUnsaved = false;
             StatusMessage = "已保存";
             IsStatusError = false;
         }
         catch (Exception ex)
         {
             Log.Warning(ex, "保存设置失败");
-            StatusMessage = DatabaseErrorText.IsBusy(ex)
-                ? $"绘图刷新率已生效，但没有保存，退出软件时会再保存一次。原因：{DatabaseErrorText.Describe(ex)}"
+            if (!_refreshRateUnsaved) return; // 期间已补存
+            StatusMessage = DatabaseErrorText.IsBusy(ex) ? UnsavedNotice(ex)
                 : "设置未能保存，请检查磁盘空间和保存位置后重试。";
             IsStatusError = true;
         }

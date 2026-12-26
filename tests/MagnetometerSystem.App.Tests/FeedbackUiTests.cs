@@ -309,7 +309,7 @@ public sealed class FeedbackUiTests
             await vm.SubmitCommand.ExecuteAsync(null);
             Assert.Equal(System.Text.Encoding.UTF8.GetBytes(text.Text), ReceivedLogBytes(client.Last!));
         }
-        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+        finally { await CloseAndDeleteAsync(dialog, path); }
     });
 
     [Fact]
@@ -330,8 +330,17 @@ public sealed class FeedbackUiTests
             Assert.Equal("第一次读取", Assert.Single(LogicalDescendants(preview).OfType<TextBox>()).Text);
             Assert.True(refresh.IsEnabled);
         }
-        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+        finally { await CloseAndDeleteAsync(dialog, path); }
     });
+
+    /// <summary>窗口关闭前会先在后台保存草稿，保存完才真正关闭；等它关闭后再删除临时目录。</summary>
+    private static async Task CloseAndDeleteAsync(Window dialog, string path)
+    {
+        dialog.Close();
+        for (var until = DateTime.UtcNow.AddSeconds(10); dialog.IsVisible && DateTime.UtcNow < until;) await Task.Delay(20);
+        await WpfTestHost.PumpAsync();
+        if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+    }
 
     private static readonly DateTimeOffset Yesterday = new(2026, 12, 24, 9, 30, 15, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 12, 24, 9, 30, 15)));
 
@@ -376,7 +385,7 @@ public sealed class FeedbackUiTests
             Assert.Equal(System.Text.Encoding.UTF8.GetBytes(refresh ? "今天的日志" : "昨天的日志"), ReceivedLogBytes(client.Last!));
             Assert.False(button.IsEnabled);
         }
-        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+        finally { await CloseAndDeleteAsync(dialog, path); }
     });
 
     [Fact]
@@ -438,7 +447,7 @@ public sealed class FeedbackUiTests
             await vm.SubmitCommand.ExecuteAsync(null);
             Assert.Equal(System.Text.Encoding.UTF8.GetBytes(text.Text), ReceivedLogBytes(client.Last!));
         }
-        finally { dialog.Close(); await WpfTestHost.PumpAsync(); if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+        finally { await CloseAndDeleteAsync(dialog, path); }
     });
 
     private sealed class PendingLogSource : IFeedbackLogSource

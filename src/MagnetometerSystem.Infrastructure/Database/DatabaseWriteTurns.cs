@@ -32,9 +32,32 @@ internal sealed class DatabaseWriteTurns(Func<string> connectionString)
         await _shortWrites.WaitAsync().ConfigureAwait(false);
         try
         {
-            return await RetryInTurnsAsync(write, elapsed, BusyTimeout).ConfigureAwait(false);
+            var result = await RetryInTurnsAsync(write, elapsed, BusyTimeout).ConfigureAwait(false);
+            NotifyWritten();
+            return result;
+        }
+        catch (SqliteException ex) when (SqliteStorageService.IsBusy(ex))
+        {
+            Volatile.Write(ref _gaveUp, 1);
+            throw;
         }
         finally { _shortWrites.Release(); }
+    }
+
+    private int _gaveUp;
+
+    /// <summary>有短写入因占用而放弃之后，数据库第一次写入成功时触发一次。在写入所在的线程上触发，订阅方不能阻塞。</summary>
+    public event Action? WritableAgain;
+
+    /// <summary>短写入或实时保存已提交。订阅方的异常只记录，不能让已提交的写入被当成失败。</summary>
+    public void NotifyWritten()
+    {
+        if (Interlocked.Exchange(ref _gaveUp, 0) == 0 || WritableAgain is not { } handlers) return;
+        foreach (Action handler in handlers.GetInvocationList())
+        {
+            try { handler(); }
+            catch (Exception ex) { Trace.TraceError($"数据库恢复可写订阅者异常: {ex}"); }
+        }
     }
 
     /// <summary>

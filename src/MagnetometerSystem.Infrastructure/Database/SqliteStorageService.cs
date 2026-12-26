@@ -691,6 +691,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                         }
                     }
                     batch.Completion.TrySetResult();
+                    _dbInit.WriteTurns.NotifyWritten();
                 }
                 catch (Exception ex)
                 {
