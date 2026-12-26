@@ -23,7 +23,7 @@ public class UserPreferencesService : IUserPreferencesService
         return json == null ? default : JsonSerializer.Deserialize<T>(json);
     }
 
-    public Task SetPreferenceAsync<T>(string key, T value)
+    public async Task SetPreferenceAsync<T>(string key, T value)
     {
         var json = JsonSerializer.Serialize(value);
         var sql = @"
@@ -37,6 +37,6 @@ public class UserPreferencesService : IUserPreferencesService
             Value = json,
             UpdatedAt = DateTime.UtcNow.ToString("O")
         };
-        return _dbInitializer.WriteTurns.WriteShortAsync((connection, tx) => connection.ExecuteAsync(sql, row, tx));
+        await _dbInitializer.WriteTurns.WriteShortAsync((connection, tx) => connection.ExecuteAsync(sql, row, tx)).ConfigureAwait(false);
     }
 }

@@ -122,6 +122,8 @@ public class ManualCalibrationGuideTests
             foreach (var vm in _models) vm.Cleanup();
             foreach (var item in _disposables) item.Dispose();
             _storage.Dispose();
+            // 设定在后台按顺序保存：再写一项并等它完成，前面的就都写完了。
+            new UserPreferencesService(_database).SetPreferenceAsync("test.end", 0).GetAwaiter().GetResult();
             SqliteConnection.ClearAllPools();
             foreach (var suffix in new[] { "", "-wal", "-shm" })
                 if (File.Exists(_path + suffix)) File.Delete(_path + suffix);

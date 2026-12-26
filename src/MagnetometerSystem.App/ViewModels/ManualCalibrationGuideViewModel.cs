@@ -285,13 +285,17 @@ public sealed partial class ManualCalibrationGuideViewModel : ObservableObject
     /// <summary>最近一次保存（测试等待它完成）。</summary>
     internal Task PendingSave { get; private set; } = Task.CompletedTask;
 
-    /// <summary>排在上一次保存之后写入，最后写入的总是最新设定。</summary>
+    /// <summary>
+    /// 立即发出：写入按发出的顺序完成，最后写入的总是最新设定；退出时保存设置排在后面，会等已发出的写入。
+    /// 结果按顺序显示。
+    /// </summary>
     private async Task SaveAsync(Task previous)
     {
         if (_preferences == null) return;
+        var saving = _preferences.SetPreferenceAsync(ManualGuideSettings.PreferenceKey, _settings);
         await previous;
         string? error = null;
-        try { await _preferences.SetPreferenceAsync(ManualGuideSettings.PreferenceKey, _settings); }
+        try { await saving; }
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"保存手动 48 点设定失败: {ex}");

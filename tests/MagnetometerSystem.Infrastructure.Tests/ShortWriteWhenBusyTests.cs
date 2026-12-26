@@ -76,6 +76,7 @@ public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
     {
         var session = await StartAsync();
         Task[] writes;
+        Task exit;
         using (Occupy())
         {
             // 界面命令直接调用：等待期间不能占住界面线程；连续修改时最后一次必须最后写入。
@@ -85,11 +86,14 @@ public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
                 .. Enumerable.Range(1, 10).Select(i => _preferences.SetPreferenceAsync("last", i)),
                 _storage.UpdateSessionAsync(session, "名称", null),
             ];
-            Assert.All(writes, w => Assert.False(w.IsCompleted));
+            exit = _settings.SaveSettingsAsync(new AppSettings());
+            Assert.All([.. writes, exit], w => Assert.False(w.IsCompleted));
         }
-        await Task.WhenAll(writes);
+        await exit; // 退出时最后保存设置：等到它完成，先前发出的修改都已写入，不会随进程退出丢失
         Assert.Equal(10, await _settings.GetAsync<int>("last"));
         Assert.Equal(10, await _preferences.GetPreferenceAsync<int>("last"));
+        Assert.Equal("名称", Assert.Single(await _storage.GetSessionsAsync()).Name);
+        await Task.WhenAll(writes);
     }
 
     [Fact]

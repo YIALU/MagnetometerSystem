@@ -56,6 +56,7 @@ public class UpdateSourceUiTests
                 vm.ResetToDefaultsCommand.Execute(null);
                 Assert.Equal(UpdateSource.Automatic, await coordinator.GetSourceAsync());
                 Assert.Equal("Automatic", await preferences.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
+                await coordinator.SetSourceAsync(UpdateSource.Automatic); // 等上一次切换清完旧平台的记录，再删除数据库
             }
             finally { window.Close(); }
         }
