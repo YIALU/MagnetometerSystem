@@ -1,0 +1,128 @@
+using System.Diagnostics;
+using Dapper;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Configuration;
+using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Services;
+using Microsoft.Data.Sqlite;
+
+namespace MagnetometerSystem.Infrastructure.Tests;
+
+/// <summary>设置、偏好、命令目录和会话名称备注：数据库正忙时等到写入为止，不占住调用线程，也不挤占实时保存。</summary>
+public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
+{
+    private readonly string _directory = Path.Combine(Path.GetTempPath(), "short-write-" + Guid.NewGuid().ToString("N"));
+    private DatabaseInitializer _database = null!;
+    private SqliteStorageService _storage = null!;
+    private AppConfigService _settings = null!;
+    private UserPreferencesService _preferences = null!;
+
+    public async Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_directory);
+        _database = new DatabaseInitializer(Path.Combine(_directory, "readings.db"));
+        await _database.InitializeAsync();
+        _storage = new SqliteStorageService(_database, new DataBus());
+        _settings = new AppConfigService(_database);
+        _preferences = new UserPreferencesService(_database);
+    }
+
+    public Task DisposeAsync()
+    {
+        _storage.Dispose();
+        TestPools.Clear(_database.DatabasePath);
+        Directory.Delete(_directory, recursive: true);
+        return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task EveryShortWrite_WaitsForAnotherProgramLongerThanTwoSeconds()
+    {
+        var session = await StartAsync();
+        await _settings.SetAsync("cas", "old");
+        Task<bool> changed, rejected;
+        Task[] writes;
+        using (Occupy())
+        {
+            changed = Task.Run(() => _settings.TrySetRawAsync("cas", "\"old\"", "\"new\""));
+            rejected = Task.Run(() => _settings.TrySetRawAsync("cas", "\"不是库中的内容\"", "\"wrong\""));
+            writes =
+            [
+                changed, rejected,
+                Task.Run(() => _settings.SetAsync("single", 7)),
+                Task.Run(() => _settings.SaveSettingsAsync(new AppSettings { ChartRefreshRate = 60, ThemeName = "Dark" })),
+                Task.Run(() => _preferences.SetPreferenceAsync("order", new[] { 2, 1 })),
+                Task.Run(() => _storage.UpdateSessionAsync(session, "新名称", "新备注")),
+            ];
+            await Task.Delay(3000); // 连接自带的等待上限是 2 秒
+        }
+        await Task.WhenAll(writes);
+
+        Assert.True(await changed);
+        Assert.False(await rejected); // 比较再写入的含义不变：内容不符就不写，也不重试
+        Assert.Equal("new", await _settings.GetAsync<string>("cas"));
+        Assert.Equal(7, await _settings.GetAsync<int>("single"));
+        var settings = await _settings.LoadSettingsAsync();
+        Assert.Equal((60, "Dark"), (settings.ChartRefreshRate, settings.ThemeName));
+        Assert.Equal([2, 1], await _preferences.GetPreferenceAsync<int[]>("order"));
+        var stored = Assert.Single(await _storage.GetSessionsAsync());
+        Assert.Equal(("新名称", "新备注"), (stored.Name, stored.Notes));
+    }
+
+    [Fact]
+    public async Task ShortWrites_ReturnToTheCallerWhileWaiting_AndKeepTheirOrder()
+    {
+        var session = await StartAsync();
+        Task[] writes;
+        using (Occupy())
+        {
+            // 界面命令直接调用：等待期间不能占住界面线程；连续修改时最后一次必须最后写入。
+            writes =
+            [
+                .. Enumerable.Range(1, 10).Select(i => _settings.SetAsync("last", i)),
+                .. Enumerable.Range(1, 10).Select(i => _preferences.SetPreferenceAsync("last", i)),
+                _storage.UpdateSessionAsync(session, "名称", null),
+            ];
+            Assert.All(writes, w => Assert.False(w.IsCompleted));
+        }
+        await Task.WhenAll(writes);
+        Assert.Equal(10, await _settings.GetAsync<int>("last"));
+        Assert.Equal(10, await _preferences.GetPreferenceAsync<int>("last"));
+    }
+
+    [Fact]
+    public async Task WriteGivesUpWithTheOriginalError_WhenTheDatabaseStaysLocked()
+    {
+        using var occupied = Occupy();
+        var clock = Stopwatch.StartNew();
+        var error = await Assert.ThrowsAsync<SqliteException>(() => Task.Run(() => _settings.SetAsync("never", 1)));
+        Assert.Equal(5, error.SqliteErrorCode);
+        Assert.InRange(clock.Elapsed.TotalSeconds, 4, 20); // 有总时限，关闭程序时不会一直等
+    }
+
+    [Fact]
+    public async Task OtherErrors_AreNotRetried_AndSettingsAreSavedAllOrNothing()
+    {
+        await _settings.SaveSettingsAsync(new AppSettings { ChartRefreshRate = 30, ThemeName = "Default" });
+        using (var connection = SqliteConnections.Open(_database.ConnectionString))
+            await connection.ExecuteAsync("CREATE TRIGGER refuse BEFORE UPDATE ON settings WHEN NEW.key = 'ui.theme' BEGIN SELECT RAISE(ABORT, 'disk'); END;");
+        var clock = Stopwatch.StartNew();
+        await Assert.ThrowsAsync<SqliteException>(() => _settings.SaveSettingsAsync(new AppSettings { ChartRefreshRate = 60, ThemeName = "Dark" }));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(4), "不是数据库忙，却在重试");
+        Assert.Equal(30, (await _settings.LoadSettingsAsync()).ChartRefreshRate);
+    }
+
+    /// <summary>另一个程序占着数据库写锁，释放时回滚。</summary>
+    private IDisposable Occupy()
+    {
+        var connection = SqliteConnections.Open($"Data Source={_database.DatabasePath}");
+        connection.BeginTransaction();
+        return connection;
+    }
+
+    private Task<string> StartAsync() => _storage.StartSessionAsync("会话", new SensorConfig
+    {
+        Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
+    }, new ConnectionConfig());
+}
