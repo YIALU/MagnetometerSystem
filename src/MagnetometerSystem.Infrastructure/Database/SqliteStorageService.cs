@@ -38,7 +38,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     private long? _drainStarted;
     private readonly StorageBusyLimits _busyLimits;
     /// <param name="Sequence">接收顺序；失败后保留的批次按它重写，不受谁先进入保留列表影响。</param>
-    private sealed record PendingBatch(MagnetometerReading[] Readings, long Sequence)
+    /// <param name="Receipts">各会话交来这批读数的时间；等待、重试时沿用。</param>
+    private sealed record PendingBatch(MagnetometerReading[] Readings, long Sequence, Receipt[] Receipts)
     {
         public long Bytes { get; } = Readings.Sum(StorageBusyLimits.EstimateBytes);
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -60,14 +61,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     private const int BatchSize = 500;
 
     // 本实例正在采集的会话：会话锁直到会话成功结束才释放，进程异常退出时由操作系统释放；计时用于得出结束时间。
-    private readonly Dictionary<string, (DatabaseLocks.Hold Hold, SessionClock Clock)> _activeSessions = new();
-    private readonly TimeProvider _time;
+    private readonly Dictionary<string, ActiveSession> _activeSessions = new();
 
     public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus) : this(dbInit, dataBus, StorageBusyLimits.Default) { }
 
-    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits, TimeProvider? time = null)
+    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits)
     {
-        _time = time ?? TimeProvider.System;
         _busyLimits = busyLimits;
         _dbInit = dbInit;
         _writeTurn = dbInit.WriteTurns.Turn;
@@ -77,6 +76,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             new UnboundedChannelOptions { SingleReader = true });
 
         _consumerTask = Task.Run(ConsumeWriteQueueAsync);
+        _dataBus.Clock.Jumped += OnClockJumped;
     }
 
     /// <inheritdoc />
@@ -99,42 +99,45 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 @ChannelCount, @ChannelNames, @ChannelUnits, @DeviceInfo, @ConnectionType)
             """;
 
-        var clock = new SessionClock(_time);
-        var row = new
-        {
-            Id = sessionId,
-            Name = name,
-            StartedAt = clock.StartedUtc.ToString("O"),
-            SensorType = sensorConfig.Type.ToString(),
-            SampleRate = sensorConfig.SampleRate,
-            ChannelCount = sensorConfig.ChannelCount,
-            ChannelNames = JsonSerializer.Serialize(channelNames),
-            ChannelUnits = JsonSerializer.Serialize(channelUnits),
-            DeviceInfo = sensorConfig.SerialNumber,
-            ConnectionType = connectionConfig.Type.ToString(),
-        };
-
         // 先持有会话锁再写入会话：其他实例看得到会话时，锁一定已被持有。
         var hold = DatabaseLocks.HoldNewSession(_dbInit.DatabasePath, sessionId);
+        ActiveSession? active = null;
         try
         {
-            await ExecuteInTurnAsync(sql, row);
+            active = new ActiveSession(sessionId, hold, _dataBus.Clock.BeginSession());
+            lock (_activeSessions) _activeSessions[sessionId] = active;
+            await ExecuteInTurnAsync(sql, new
+            {
+                Id = sessionId,
+                Name = name,
+                StartedAt = active.Clock.StartedUtc.ToString("O"),
+                SensorType = sensorConfig.Type.ToString(),
+                SampleRate = sensorConfig.SampleRate,
+                ChannelCount = sensorConfig.ChannelCount,
+                ChannelNames = JsonSerializer.Serialize(channelNames),
+                ChannelUnits = JsonSerializer.Serialize(channelUnits),
+                DeviceInfo = sensorConfig.SerialNumber,
+                ConnectionType = connectionConfig.Type.ToString(),
+            });
+            active.IsCreated = true;
+            if (active.Clock.Jumps.Count > 0) SaveClockJumps(); // 写入会话行期间发现的调整
+
+            lock (_channelNamesLock)
+            {
+                _channelNamesCache[sessionId] = channelNames;
+            }
+
+            _dataBus.PublishSessionStarted(sessionId);
+            return sessionId;
         }
         catch
         {
-            hold.DeleteFileOnRelease = true;
-            hold.Dispose();
+            // 调用方拿不到会话 ID，无法再结束它：在这里归还会话锁和采集时钟。会话行已写入时保留锁文件，以后按未正常结束处理。
+            lock (_activeSessions) _activeSessions.Remove(sessionId);
+            hold.DeleteFileOnRelease = active is not { IsCreated: true };
+            if (active is null) hold.Dispose(); else active.Dispose();
             throw;
         }
-        lock (_activeSessions) _activeSessions[sessionId] = (hold, clock);
-
-        lock (_channelNamesLock)
-        {
-            _channelNamesCache[sessionId] = channelNames;
-        }
-
-        _dataBus.PublishSessionStarted(sessionId);
-        return sessionId;
     }
 
     /// <inheritdoc />
@@ -144,12 +147,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var count = await CountReadingsAsync(conn, sessionId);
-        SessionClock? clock;
-        lock (_activeSessions) clock = _activeSessions.TryGetValue(sessionId, out var active) ? active.Clock : null;
-        clock ??= new SessionClock(_time);
+        var clock = _dataBus.Clock;
+        ActiveSession? active;
+        lock (_activeSessions) active = _activeSessions.GetValueOrDefault(sessionId);
         var endedAt = stoppedAtUtc?.ToUniversalTime() ?? clock.UtcNow;
         if (await LastReadingAsync(conn, sessionId) is { } last && last > endedAt) endedAt = last;
-        if (endedAt > clock.LatestUtc) endedAt = clock.UtcNow; // 设备时间可能超前于电脑时间
+        if (endedAt > (active is null ? clock.UtcNow : clock.LatestUtc(active.Clock))) endedAt = clock.UtcNow; // 设备时间可能超前于电脑时间
         if (await StartedAtAsync(conn, sessionId) is { } startedAt && endedAt < startedAt) endedAt = startedAt;
 
         const string sql = """
@@ -166,7 +169,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         };
         TimeSpan waited;
         lock (_writeLock) (waited, _drainWaited) = (_drainWaited, TimeSpan.Zero);
-        await _dbInit.WriteTurns.WriteSessionEndAsync((conn, tx) => conn.ExecuteAsync(sql, row, tx), waited);
+        await _dbInit.WriteTurns.WriteSessionEndAsync(async (conn, tx) =>
+        {
+            var updated = await conn.ExecuteAsync(sql, row, tx);
+            if (active != null) await WriteClockJumpsAsync(conn, tx, [active]);
+            return updated;
+        }, waited);
 
         // 结束信息已提交才释放；失败时继续持有，其他实例仍不能删除。
         lock (_activeSessions)
@@ -174,7 +182,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             if (_activeSessions.Remove(sessionId, out var ended))
             {
                 ended.Hold.DeleteFileOnRelease = true;
-                ended.Hold.Dispose();
+                ended.Dispose();
             }
         }
 
@@ -209,13 +217,14 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         ArgumentNullException.ThrowIfNull(readings);
         var snapshot = readings.Select(r => r.DeepClone()).ToArray();
         if (snapshot.Length == 0) return Task.CompletedTask;
+        var receipts = TakeReceipts(snapshot);
         var tasks = new List<Task>();
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             foreach (var chunk in snapshot.Chunk(BatchSize))
             {
-                var batch = new PendingBatch(chunk, _nextBatchSequence++);
+                var batch = new PendingBatch(chunk, _nextBatchSequence++, receipts);
                 _pendingReadings += chunk.Length;
                 _pendingBytes += batch.Bytes;
                 if (_writeError != null)
@@ -275,7 +284,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_failedBatches.Count > 0) _drainStarted = Stopwatch.GetTimestamp();
-            tasks = _failedBatches.OrderBy(old => old.Sequence).Select(old => new PendingBatch(old.Readings, old.Sequence)).Select(batch =>
+            tasks = _failedBatches.OrderBy(old => old.Sequence).Select(old => new PendingBatch(old.Readings, old.Sequence, old.Receipts)).Select(batch =>
             {
                 _writeChannel.Writer.TryWrite(batch);
                 Interlocked.Increment(ref _queuedBatches);
@@ -316,6 +325,9 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         var rows = await conn.QueryAsync(sql);
         var sessions = new List<SessionInfo>();
+        var clockJumps = (await conn.QueryAsync<(string SessionId, string OccurredAt, double ChangeSeconds)>(
+                "SELECT session_id, occurred_at, change_seconds FROM session_clock_events ORDER BY session_id, seq"))
+            .ToLookup(e => e.SessionId, e => new ClockJump(ParseUtc(e.OccurredAt), TimeSpan.FromSeconds(e.ChangeSeconds)));
 
         foreach (var row in rows)
         {
@@ -323,6 +335,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             // 不在这里统计条数：大库中每个未结束的会话都要扫描整段索引，开始采集前的列表刷新也会变慢。
             session.IsCollecting = session.EndedAt == null && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
             session.IsDeleting = session.IsDeletionPending && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
+            // 停止接收之后、保存完成之前才调整的，不属于采集途中。
+            session.ClockJumps = clockJumps[session.Id].Where(jump => session.EndedAtUtc is not { } end || jump.AtUtc <= end).ToArray();
             sessions.Add(session);
         }
 
@@ -444,11 +458,18 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             if (endedAt == null)
             {
                 var startedAt = (await StartedAtAsync(conn, sessionId, tx))!.Value;
-                // 真实结束时刻已不可知，取最后一条读数；设备时间可能偏离电脑时间，限制在开始与现在之间。
-                // 现在比会话开始还早，说明电脑时间在开始之后被往回调过，不能用它限制。
+                // 真实结束时刻已不可知，取最后一条读数；设备时间可能超前，不晚于采集时记下的接收时间，与现在的电脑时间无关。
                 var ended = await LastReadingAsync(conn, sessionId, tx) ?? startedAt;
-                var now = _time.GetUtcNow().UtcDateTime;
-                if (ended > now && now >= startedAt) ended = now;
+                if (await LastReceiptAsync(conn, tx, sessionId) is { } received)
+                {
+                    if (ended > received) ended = received;
+                }
+                else
+                {
+                    // 旧版本创建的会话没有记接收时间，只能用现在限制。现在比会话开始还早，说明电脑时间在开始之后被往回调过，不能用。
+                    var now = _dataBus.Clock.SystemUtcNow;
+                    if (ended > now && now >= startedAt) ended = now;
+                }
                 if (ended < startedAt) ended = startedAt;
                 await conn.ExecuteAsync(
                     "UPDATE sessions SET ended_at = @endedAt, total_readings = @count WHERE id = @sessionId",
@@ -689,7 +710,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                         if (_writeError != null)
                             throw new IOException("存储已暂停，待写批次保留到重试。", _writeError);
                     }
-                    await WriteBatchAsync(batch.Readings).ConfigureAwait(false);
+                    await WriteBatchAsync(batch).ConfigureAwait(false);
                     lock (_writeLock)
                     {
                         _pendingReadings -= batch.Readings.Length;
@@ -739,7 +760,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     /// 写一个批次。只有 busy/locked 才在原处等待并重试：后面的批次留在队列里，顺序不变；失败的事务已整体回滚，重做不会重复。
     /// 到达上限时抛出原来的错误，由消费者停止采集并保留数据。
     /// </summary>
-    private async Task WriteBatchAsync(IReadOnlyList<MagnetometerReading> batch)
+    private async Task WriteBatchAsync(PendingBatch batch)
     {
         long? busySince = null;
         while (true)
@@ -785,7 +806,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     /// <summary>实时保存占着轮次等其他程序的时间（秒），与短写入相同；到时让出轮次再试。</summary>
     private const int BusyAttemptSeconds = 1;
 
-    private async Task WriteBatchOnceAsync(IReadOnlyList<MagnetometerReading> batch)
+    private async Task WriteBatchOnceAsync(PendingBatch batch)
     {
         // 与批量任务轮流写入；等待轮次不占用数据库忙重试次数。
         await _writeTurn.WaitAsync();
@@ -793,12 +814,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         finally { _writeTurn.Release(); }
     }
 
-    private async Task WriteBatchInTurnAsync(IReadOnlyList<MagnetometerReading> batch)
+    private async Task WriteBatchInTurnAsync(PendingBatch batch)
     {
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var sessionToNames = new Dictionary<string, string[]>();
-        foreach (var r in batch)
+        foreach (var r in batch.Readings)
         {
             if (string.IsNullOrWhiteSpace(r.SessionId))
                 throw new ArgumentException("读数缺少采集会话 ID。");
@@ -816,7 +837,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             VALUES (@SessionId, @Timestamp, @Data)
             """;
 
-        foreach (var r in batch)
+        foreach (var r in batch.Readings)
         {
             if (r.ChannelValues.Length != sessionToNames[r.SessionId].Length)
                 throw new ArgumentException("读数通道数与会话不一致，数据已保留待处理。");
@@ -824,7 +845,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             await conn.ExecuteAsync(sql, param, tx);
         }
 
+        // 读数打时间之前就已发现的调整，都和读数一起提交。
+        var jumps = await WriteClockJumpsAsync(conn, tx, ActiveSessions().Where(s => sessionToNames.ContainsKey(s.Id)));
+        await WriteReceiptsAsync(conn, tx, batch.Receipts);
         tx.Commit();
+        MarkSaved(jumps);
     }
 
     #endregion
@@ -1079,10 +1104,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             _writeChannel.Writer.Complete();
         }
         _consumerTask.GetAwaiter().GetResult();
+        StopSavingClockJumps();
         // 未结束的会话保留锁文件，下次可识别为“未正常结束”。
         lock (_activeSessions)
         {
-            foreach (var active in _activeSessions.Values) active.Hold.Dispose();
+            foreach (var active in _activeSessions.Values) active.Dispose();
             _activeSessions.Clear();
         }
     }

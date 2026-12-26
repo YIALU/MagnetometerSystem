@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Protocol;
 
@@ -17,16 +18,18 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     /// <summary>当前行已因超长（或缓冲溢出）丢弃开头：直到行尾的剩余字节都属于它，不能当成新的一行。</summary>
     private bool _discardingLine;
     private readonly ProtocolConfig _config;
+    private readonly AcquisitionClock _clock;
     private int _remainingHeaderLines;
     public long RejectedFrameCount { get; private set; }
     public string? LastError { get; private set; }
     public ParseRecordLog Records { get; } = new();
 
-    public ConfigurableAsciiParser(ProtocolConfig config)
+    public ConfigurableAsciiParser(ProtocolConfig config, AcquisitionClock? clock = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         _config = ProtocolConfig.FromJson(config.ToJson())!;
         _config.Validate();
+        _clock = clock ?? new AcquisitionClock();
         // CRLF 配置兼容只发送 LF 的旧设备；CR 单独分帧也可显式配置。
         _lineEnd = _config.AsciiLineEnding == "\r" ? (byte)'\r' : (byte)'\n';
         Reset();
@@ -104,7 +107,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
                 continue;
             }
             Records.Accepted(bytes.Length, values.Length, bytes, hex: false);
-            reading = new MagnetometerReading { Timestamp = DateTime.Now, ChannelValues = values };
+            reading = new MagnetometerReading { Timestamp = _clock.Now, ChannelValues = values };
             return true;
         }
     }

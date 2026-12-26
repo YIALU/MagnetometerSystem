@@ -38,8 +38,7 @@ public partial class SessionListViewModel : ObservableObject
     private readonly SemaphoreSlim _editGate = new(1, 1);
     private bool _acceptingReadings;
     private DateTime? _stoppedAtUtc;
-    private SessionClock _sessionClock = new();
-    /// <summary>测试可替换。</summary>
+    /// <summary>由读数触发保存的节流所用的计时；测试可替换。</summary>
     internal TimeProvider Time { get; set; } = TimeProvider.System;
     private int _storageFaulted;
     private long _sessionGeneration;
@@ -252,11 +251,10 @@ public partial class SessionListViewModel : ObservableObject
             if (ActiveSessionId != null)
                 throw new InvalidOperationException("上一个会话尚未完成保存，请先重试存储。");
             _currentSensorConfig = config;
-            var name = DefaultSessionName(config.ProtocolType, DateTime.Now);
+            var name = DefaultSessionName(config.ProtocolType, _dataBus.Clock.Now);
             var connectionConfig = _dataBus.AcquisitionConnectionConfig ?? new ConnectionConfig();
             _savedBaseline = _storageService.WriteStatus.SavedReadings;
             var sessionId = await _storageService.StartSessionAsync(name, config, connectionConfig);
-            var clock = new SessionClock(Time);
             Serilog.Log.Information("采集会话已创建 {SessionId}（{SessionName}）", sessionId, name);
 
             OnUi(() =>
@@ -274,11 +272,13 @@ public partial class SessionListViewModel : ObservableObject
             {
                 Interlocked.Exchange(ref _acceptedReadingCount, 0);
                 _stoppedAtUtc = null;
-                _sessionClock = clock;
                 _acceptingReadings = true;
             }
-            _flushTimer = new System.Threading.Timer(_ => _ = ObserveWriteAsync(FlushBufferAsync, generation),
-                null, FlushIntervalMs, FlushIntervalMs);
+            _flushTimer = new System.Threading.Timer(_ =>
+            {
+                _dataBus.Clock.Check(); // 读数很久才来一条时，也能及时发现并记下时钟跳变
+                _ = ObserveWriteAsync(FlushBufferAsync, generation);
+            }, null, FlushIntervalMs, FlushIntervalMs);
             await RefreshSessionsAsync();
         }
         catch (Exception ex)
@@ -332,7 +332,7 @@ public partial class SessionListViewModel : ObservableObject
         lock (_bufferLock)
         {
             _acceptingReadings = false;
-            _stoppedAtUtc ??= _sessionClock.UtcNow;
+            _stoppedAtUtc ??= _dataBus.Clock.UtcNow;
         }
     }
 

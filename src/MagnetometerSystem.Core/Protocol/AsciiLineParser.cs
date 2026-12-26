@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Protocol;
 
@@ -21,6 +22,7 @@ public class AsciiLineParser : IDataParser
     private readonly char[] _delimiters;
     private readonly Encoding _encoding;
     private int _expectedChannels;
+    private readonly AcquisitionClock _clock;
 
     /// <summary>
     /// 创建 ASCII 行解析器
@@ -28,11 +30,13 @@ public class AsciiLineParser : IDataParser
     /// <param name="expectedChannels">期望的通道数（0 = 自动检测）</param>
     /// <param name="delimiters">字段分隔符，默认为逗号、空格、制表符</param>
     /// <param name="encoding">字符编码，默认 ASCII</param>
-    public AsciiLineParser(int expectedChannels = 0, char[]? delimiters = null, Encoding? encoding = null)
+    /// <param name="clock">给读数打时间的采集时钟，默认为系统时间</param>
+    public AsciiLineParser(int expectedChannels = 0, char[]? delimiters = null, Encoding? encoding = null, AcquisitionClock? clock = null)
     {
         _expectedChannels = expectedChannels;
         _delimiters = delimiters ?? [',', ' ', '\t'];
         _encoding = encoding ?? Encoding.ASCII;
+        _clock = clock ?? new AcquisitionClock();
     }
 
     public void Feed(byte[] data, int offset, int count)
@@ -111,7 +115,7 @@ public class AsciiLineParser : IDataParser
 
         reading = new MagnetometerReading
         {
-            Timestamp = DateTime.Now,
+            Timestamp = _clock.Now,
             ChannelValues = channelValues,
         };
 

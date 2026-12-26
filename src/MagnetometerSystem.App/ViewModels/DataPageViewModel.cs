@@ -68,6 +68,9 @@ public partial class DataPageViewModel : ObservableObject
         ? s.Duration is { } duration ? DurationText.Format(duration) : "进行中"
         : "";
 
+    /// <summary>采集途中调过电脑时间时的说明；没有调过时为空，详情里不显示这一行。</summary>
+    public string SelectedClockJumpText => ClockJumpText.Describe(Sessions.SelectedSession);
+
     internal const string UnfinishedDeletionReason = "上次没有删完，剩余数据不完整，不能回放、导出或修改。请再次点“删除”。";
 
     /// <summary>不能回放时说明原因；能回放时为空。</summary>
@@ -99,6 +102,7 @@ public partial class DataPageViewModel : ObservableObject
         OnPropertyChanged(nameof(IsSelectedDeleting));
         OnPropertyChanged(nameof(IsSelectedUsable));
         OnPropertyChanged(nameof(SelectedDurationText));
+        OnPropertyChanged(nameof(SelectedClockJumpText));
         OnPropertyChanged(nameof(PlaybackBlockedReason));
         OpenSelectedPlaybackCommand.NotifyCanExecuteChanged();
         ExportSessionCommand.NotifyCanExecuteChanged();

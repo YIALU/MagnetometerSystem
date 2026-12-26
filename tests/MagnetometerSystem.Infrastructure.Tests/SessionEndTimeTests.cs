@@ -12,6 +12,7 @@ public sealed class SessionEndTimeTests : IAsyncLifetime
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "session-end-" + Guid.NewGuid().ToString("N"));
     private readonly ManualClock _clock = new();
     private string DbPath => Path.Combine(_directory, "readings.db");
+    private DataBus _bus = null!;
     private SqliteStorageService _storage = null!;
     private string _session = "";
     private DateTime _started;
@@ -39,7 +40,8 @@ public sealed class SessionEndTimeTests : IAsyncLifetime
     {
         var database = new DatabaseInitializer(DbPath);
         await database.InitializeAsync();
-        return new SqliteStorageService(database, new DataBus(), StorageBusyLimits.Default, _clock);
+        _bus = new DataBus { Clock = new AcquisitionClock(_clock) };
+        return new SqliteStorageService(database, _bus, StorageBusyLimits.Default);
     }
 
     private Task SaveAsync(DateTime timestamp) => _storage.SaveReadingsAsync([new MagnetometerReading
@@ -73,7 +75,7 @@ public sealed class SessionEndTimeTests : IAsyncLifetime
         var before = _clock.UtcNow;
         await SaveAsync(before);
         _clock.Jump(TimeSpan.FromSeconds(jumpSeconds));
-        var after = _clock.UtcNow;
+        var after = _bus.Clock.UtcNow; // 解析器打时间用的时钟
         await SaveAsync(after);
         await _storage.EndSessionAsync(_session);
 

@@ -1,5 +1,6 @@
 using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Protocol;
 
@@ -35,6 +36,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     private byte[]? _acceptedFrame;
     private const int MaxPreviewSource = 1024;
     private readonly ProtocolConfig _config;
+    private readonly AcquisitionClock _clock;
     private readonly byte[] _headerBytes;
     private readonly byte[] _tailBytes;
     private readonly bool _useSegments;
@@ -56,9 +58,10 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     /// <summary>位置不随长度字段变化的固定值段分界：之前的在读长度前核对，之后的在长度通过后核对。</summary>
     private readonly int _prefixEnd;
 
-    public ConfigurableBinaryParser(ProtocolConfig config)
+    public ConfigurableBinaryParser(ProtocolConfig config, AcquisitionClock? clock = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
+        _clock = clock ?? new AcquisitionClock();
         config.ValidateRequiredChecksum();
         _useSegments = config.UsesSegments;
 
@@ -407,7 +410,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
         reading = new MagnetometerReading
         {
-            Timestamp = DateTime.Now,
+            Timestamp = _clock.Now,
             ChannelValues = values,
         };
 
@@ -607,7 +610,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
         reading = new MagnetometerReading
         {
-            Timestamp = DateTime.Now,
+            Timestamp = _clock.Now,
             ChannelValues = values,
         };
 

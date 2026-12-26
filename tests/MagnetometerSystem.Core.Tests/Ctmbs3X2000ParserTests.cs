@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Protocol;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Tests;
 
@@ -665,7 +666,7 @@ public class Ctmbs3X2000ParserTests
     public void Parse_HhmmssUsesDateNearestReceipt(string receivedAt, string hhmmss, string expectedTimestamp)
     {
         var clock = new ManualTimeProvider(DateTimeOffset.Parse(receivedAt, CultureInfo.InvariantCulture));
-        var parser = new Ctmbs3X2000Parser(ProtocolConfig.CreateCtmbs3X2000(), clock);
+        var parser = new Ctmbs3X2000Parser(ProtocolConfig.CreateCtmbs3X2000(), new AcquisitionClock(clock));
         byte[] frame = Frame(Payload.Replace("120000", hhmmss));
         parser.Feed(frame, 0, frame.Length);
         // Decode scheduling does not replace the packet's actual receipt date.
@@ -679,7 +680,7 @@ public class Ctmbs3X2000ParserTests
     public void Parse_ConsecutiveFramesAcrossUtcMidnight_StayInTimeOrder()
     {
         var clock = new ManualTimeProvider(new DateTimeOffset(2026, 10, 5, 0, 0, 1, TimeSpan.Zero));
-        var parser = new Ctmbs3X2000Parser(ProtocolConfig.CreateCtmbs3X2000(), clock);
+        var parser = new Ctmbs3X2000Parser(ProtocolConfig.CreateCtmbs3X2000(), new AcquisitionClock(clock));
         byte[] delayedPrevious = Frame(Payload.Replace("120000", "235959"));
         byte[] current = Frame(Payload.Replace("120000", "000000"));
         byte[] stream = [.. delayedPrevious, .. current];

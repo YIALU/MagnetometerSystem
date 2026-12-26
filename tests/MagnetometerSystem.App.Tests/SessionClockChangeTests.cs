@@ -24,7 +24,7 @@ public class SessionClockChangeTests
     {
         var started = clock.UtcNow;
         await StartAsync(bus);
-        Publish(bus, clock);
+        Publish(bus);
         clock.Advance(TimeSpan.FromMinutes(10));
         clock.Jump(TimeSpan.FromSeconds(whileRecording));
         clock.Advance(TimeSpan.FromMinutes(10));
@@ -45,11 +45,11 @@ public class SessionClockChangeTests
     public Task ReadingsKeepTriggeringSavesAfterTheClockIsChanged(int jumpSeconds) => RunAsync(async (bus, sessions, storage, clock) =>
     {
         await StartAsync(bus);
-        Publish(bus, clock);
+        Publish(bus);
         clock.Jump(TimeSpan.FromSeconds(jumpSeconds));
         clock.Advance(TimeSpan.FromMilliseconds(250));
         var before = storage.SavedByReading;
-        Publish(bus, clock); // 满 0.2 秒：由这条读数直接提交，不等定时器
+        Publish(bus); // 满 0.2 秒：由这条读数直接提交，不等定时器
         Assert.Equal(before + 1, storage.SavedByReading);
         await bus.PublishAcquisitionStoppingAsync();
         Assert.Equal(2, Assert.Single(await storage.GetSessionsAsync()).TotalReadings);
@@ -58,15 +58,15 @@ public class SessionClockChangeTests
     private static Task StartAsync(DataBus bus) => bus.PublishAcquisitionStartingAsync(new SensorConfig
     { Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"] });
 
-    private static void Publish(DataBus bus, ManualClock clock) =>
-        bus.PublishReading(new MagnetometerReading { Timestamp = clock.UtcNow, SensorType = SensorType.Generic, ChannelValues = [1] });
+    private static void Publish(DataBus bus) =>
+        bus.PublishReading(new MagnetometerReading { Timestamp = bus.Clock.Now, SensorType = SensorType.Generic, ChannelValues = [1] });
 
     private static Task RunAsync(Func<DataBus, SessionListViewModel, ObservedStorage, ManualClock, Task> test) => WpfTestHost.RunAsync(async () =>
     {
         var path = Path.Combine(Path.GetTempPath(), $"session-clock-{Guid.NewGuid():N}.db");
         var database = new DatabaseInitializer(path); await database.InitializeAsync();
-        var bus = new DataBus(); var clock = new ManualClock();
-        using var inner = new SqliteStorageService(database, bus, StorageBusyLimits.Default, clock);
+        var clock = new ManualClock(); var bus = new DataBus { Clock = new AcquisitionClock(clock) };
+        using var inner = new SqliteStorageService(database, bus, StorageBusyLimits.Default);
         var storage = new ObservedStorage(inner);
         try
         {

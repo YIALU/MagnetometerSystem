@@ -17,7 +17,7 @@ namespace MagnetometerSystem.Infrastructure.Security;
 /// </summary>
 public sealed class TrustedTimeSource
 {
-    /// <param name="Signer">签名证书主题中的组织名。不是这家签的就不算，所以两家答复一定来自两个机构。</param>
+    /// <param name="Signer">签名证书主题中应有的组织名，不同的不算。相同只说明匹配预期的名称；两家答复匹配两个名称，不等于证明两个机构互相独立。</param>
     internal sealed record Service(string Address, string Signer);
 
     internal static readonly IReadOnlyList<Service> Services = Array.AsReadOnly(new Service[]
@@ -94,7 +94,8 @@ public sealed class TrustedTimeSource
         {
             using var deadline = new CancellationTokenSource(_timeout);
             var limit = Task.Delay(_timeout);
-            var pending = Services.Select(service => Task.Run(() => AskAsync(service, deadline.Token))).ToList();
+            var token = deadline.Token; // 排队的任务可能在 deadline 释放之后才开始，不能到那时再取
+            var pending = Services.Select(service => Task.Run(() => AskAsync(service, token))).ToList();
             var answers = new List<Answer>();
             var decided = false;
             while (!decided && pending.Count > 0 && await Task.WhenAny(pending.Append<Task>(limit)).ConfigureAwait(false) != limit)
@@ -126,7 +127,8 @@ public sealed class TrustedTimeSource
 
     /// <summary>
     /// 已收到的时间能否得出结论：有两家相差不超过一分钟就采用，不等其余的；只要有矛盾就不采用。
-    /// 每个时间都只会偏晚不会偏早，取最晚的，刚过期的证书才不会通过。
+    /// 每个时间都从发出请求前推算，只会偏晚；取最晚的，尽量不让刚过期的证书通过。
+    /// 重试用的是连接前取的一次快照，在那之后才过期的证书仍可能通过。
     /// </summary>
     internal static bool Agree(IReadOnlyCollection<DateTimeOffset> times, out DateTimeOffset? agreed)
     {
@@ -167,20 +169,34 @@ public sealed class TrustedTimeSource
             return utc.UtcDateTime < _builtUtc ? Failed("时间早于软件的构建时间") : new Answer(service, utc, sent, null);
         }
         // 答复来自普通 HTTP，内容可以是任何东西：无论怎样失败，都当作没有答复。
-        catch (Exception ex) { return Failed(ex.Message); }
+        // 原因会写进日志，日志可能随反馈提交：只写固定的文字，不写异常消息，其中可能有对方给出的内容。
+        catch (Exception ex)
+        {
+            return Failed(ex switch
+            {
+                RejectedAnswerException => ex.Message,
+                OperationCanceledException => "没有及时答复",
+                HttpRequestException http => $"连接失败（{http.HttpRequestError}）",
+                _ => $"答复无法识别（{ex.GetType().Name}）"
+            });
+        }
 
         Answer Failed(string problem) => new(service, null, sent, problem);
     }
+
+    /// <summary>答复没有通过核对。消息是固定的文字，不含答复里的内容。</summary>
+    private sealed class RejectedAnswerException(string reason) : CryptographicException(reason);
 
     /// <summary>核对答复与请求对应、签名有效，且签名证书由系统信任、用途是时间戳、属于预期的机构；否则抛出异常。</summary>
     /// <param name="policy">完整校验的规则；这里只补上时间、用途和答复里带的中间证书。</param>
     internal static DateTimeOffset Verify(Rfc3161TimestampRequest request, byte[] answer, string signer, X509ChainPolicy policy)
     {
-        var token = request.ProcessResponse(answer, out _); // 核对随机数和摘要
+        var token = request.ProcessResponse(answer, out var read); // 核对随机数和摘要
+        if (read != answer.Length) throw new RejectedAnswerException("答复尾部有多余内容");
         if (!token.VerifySignatureForHash(request.GetMessageHash().Span, HashAlgorithmName.SHA256, out var certificate))
-            throw new CryptographicException("签名无效");
+            throw new RejectedAnswerException("签名无效");
         if (Organization(certificate.SubjectName) is not { } organization || organization != Normalize(signer))
-            throw new CryptographicException($"签名机构不是 {signer}：{certificate.Subject}");
+            throw new RejectedAnswerException("签名机构与预期不符");
 
         var time = token.TokenInfo.Timestamp;
         using var chain = new X509Chain { ChainPolicy = policy };
@@ -188,7 +204,7 @@ public sealed class TrustedTimeSource
         policy.ApplicationPolicy.Add(new Oid(TimeStamping));
         policy.ExtraStore.AddRange(token.AsSignedCms().Certificates);
         if (!chain.Build(certificate))
-            throw new CryptographicException("签名证书没有通过校验：" + string.Join("、", chain.ChainStatus.Select(s => s.Status)));
+            throw new RejectedAnswerException("签名证书没有通过校验：" + string.Join("、", chain.ChainStatus.Select(s => s.Status)));
         return time;
     }
 

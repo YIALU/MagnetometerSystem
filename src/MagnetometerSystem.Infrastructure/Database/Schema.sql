@@ -59,6 +59,22 @@ CREATE TABLE IF NOT EXISTS session_deletions (
     started_at  TEXT NOT NULL
 );
 
+-- 每个会话最后一批读数交给存储时的采集时钟时间，与那批读数同时提交；会话没有正常结束时，用它限制结束时间。
+-- 没有这一行的会话由旧版本创建。
+CREATE TABLE IF NOT EXISTS session_receipts (
+    session_id       TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    last_received_at TEXT NOT NULL  -- UTC，只增不减
+);
+
+-- 采集途中电脑时钟被调整的记录，只用于显示；读数时间本身已保持连续。随会话行级联清除，旧版本程序删除会话时也一样。
+CREATE TABLE IF NOT EXISTS session_clock_events (
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,   -- 会话内第几次调整，从 0 开始；重复写入靠它忽略
+    occurred_at     TEXT NOT NULL,      -- 发现的时刻，按读数时间（UTC）
+    change_seconds  REAL NOT NULL,      -- 往前调为正，往回调为负
+    PRIMARY KEY (session_id, seq)
+);
+
 -- 触发器对任何版本的程序都生效：旧版本若仍在写这个会话，写入失败并留在它的待写队列，而不是写进去再被删掉。
 CREATE TRIGGER IF NOT EXISTS readings_reject_deleting BEFORE INSERT ON readings
 WHEN EXISTS (SELECT 1 FROM session_deletions WHERE session_id = NEW.session_id)

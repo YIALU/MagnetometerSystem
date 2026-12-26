@@ -1,5 +1,6 @@
 using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Protocol;
 
@@ -19,13 +20,15 @@ public class BinaryFrameParser : IDataParser
     private readonly byte _header2;
     private readonly byte _tail;
     private readonly bool _useDouble;  // true = 8 字节 double, false = 4 字节 float
+    private readonly AcquisitionClock _clock;
 
-    public BinaryFrameParser(byte header1 = 0xAA, byte header2 = 0x55, byte tail = 0x0D, bool useDouble = false)
+    public BinaryFrameParser(byte header1 = 0xAA, byte header2 = 0x55, byte tail = 0x0D, bool useDouble = false, AcquisitionClock? clock = null)
     {
         _header1 = header1;
         _header2 = header2;
         _tail = tail;
         _useDouble = useDouble;
+        _clock = clock ?? new AcquisitionClock();
     }
 
     public void Feed(byte[] data, int offset, int count)
@@ -112,7 +115,7 @@ public class BinaryFrameParser : IDataParser
 
         reading = new MagnetometerReading
         {
-            Timestamp = DateTime.Now,
+            Timestamp = _clock.Now,
             ChannelValues = values,
         };
 
