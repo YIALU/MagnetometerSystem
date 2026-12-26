@@ -288,6 +288,25 @@ public sealed class CommandPageTests
         Assert.Equal(expected, restarted.Commands.Groups.Select(g => g.Name));
     });
 
+    [Fact]
+    public Task Exit_WaitsForEveryCatalogChangeAlreadyMade() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using var app = await files.StartAsync();
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Config.BeforeCatalogSave = busy.Task; // 数据库正忙：第一次保存在等，第二次还没有发出
+        var first = app.Commands.AddUserGroupAsync("A");
+        var second = app.Commands.AddUserGroupAsync("B");
+        var exiting = App.PrepareForExitAsync(app.Main, app.Config);
+        await Task.Delay(300);
+        Assert.False(exiting.IsCompleted);
+        busy.SetResult();
+        await exiting;
+        var saved = System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>((await files.ReadRawCatalogAsync())!)!;
+        Assert.Equal(["A", "B"], saved.Groups.Select(g => g.Name).TakeLast(2));
+        await Task.WhenAll(first, second);
+    });
+
     private static CommandCatalog CustomCatalog() => new()
     { Groups = [new() { Name = "Custom", Commands = [new() { Name = "Ping", Template = "PING" }] }] };
 
@@ -510,12 +529,17 @@ public sealed class CommandPageTests
     private sealed class FaultableConfig(IAppConfigService inner) : IAppConfigService
     {
         public bool FailReads { get; set; }
+        public Task BeforeCatalogSave { get; set; } = Task.CompletedTask;
         public Task<T?> GetAsync<T>(string key) => FailReads
             ? Task.FromException<T?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetAsync<T>(key);
         public Task SetAsync<T>(string key, T value) => inner.SetAsync(key, value);
         public Task<string?> GetRawAsync(string key) => FailReads
             ? Task.FromException<string?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetRawAsync(key);
-        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => inner.TrySetRawAsync(key, expected, json);
+        public async Task<bool> TrySetRawAsync(string key, string? expected, string json)
+        {
+            await BeforeCatalogSave;
+            return await inner.TrySetRawAsync(key, expected, json);
+        }
         public Task<AppSettings> LoadSettingsAsync() => inner.LoadSettingsAsync();
         public Task SaveSettingsAsync(AppSettings settings) => inner.SaveSettingsAsync(settings);
     }

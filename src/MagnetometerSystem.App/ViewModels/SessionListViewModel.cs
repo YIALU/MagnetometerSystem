@@ -553,6 +553,13 @@ public partial class SessionListViewModel : ObservableObject
         finally { _editGate.Release(); }
     }
 
+    /// <summary>退出前等已提交的名称和备注写完。</summary>
+    internal async Task WaitForEditsAsync()
+    {
+        await _editGate.WaitAsync();
+        _editGate.Release();
+    }
+
     /// <summary>
     /// 名称或备注没有写入：输入期间可能已开始删除，先换成最新状态；因此而失败时由列表和详情说明，其他原因弹窗说明。
     /// </summary>

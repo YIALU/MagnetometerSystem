@@ -73,12 +73,14 @@ public class SessionNamingTests
             await sessions.RefreshSessionsCommand.ExecuteAsync(null); // 等待期间列表换成了新读取的对象，仍是原名称
             dialogs.TextAnswer = "新备注";
             var editing = sessions.EditNotesCommand.ExecuteAsync(sessions.Sessions.Single());
+            var exiting = sessions.WaitForEditsAsync(); // 此时退出软件，要等两项都写完
+            Assert.False(exiting.IsCompleted);
             slow.Release.SetResult();
-            await Task.WhenAll(renaming, editing);
-
-            Assert.Empty(dialogs.Notifications);
+            await exiting;
             var stored = Assert.Single(await storage.GetSessionsAsync());
             Assert.Equal(("新名称", "新备注"), (stored.Name, stored.Notes));
+            await Task.WhenAll(renaming, editing);
+            Assert.Empty(dialogs.Notifications);
             var shown = Assert.Single(sessions.Sessions);
             Assert.Equal(("新名称", "新备注"), (shown.Name, shown.Notes));
         }
