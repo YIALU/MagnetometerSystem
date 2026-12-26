@@ -232,7 +232,7 @@ public sealed class CertificateTimeRetryHandlerTests
         sites.Add(Host, JustIssued, 7 * Day, request => TlsSites.Ok(request.Contains("SHA256SUMS") ? $"{hash}  {file}\n" : package));
         var directory = Path.Combine(Path.GetTempPath(), "magnetometer-update-" + Guid.NewGuid());
         using var service = new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable, DownloadDirectory = directory }, Handler(sites));
-        var info = new UpdateInfo { Version = "9.0.0", TagName = "v9.0.0", DownloadUrl = $"https://{Host}/{file}", FileName = file, ChecksumsUrl = $"https://{Host}/SHA256SUMS.txt" };
+        var info = new UpdateInfo { Version = "9.0.0", TagName = "v9.0.0", HtmlUrl = $"https://{Host}/release", DownloadUrl = $"https://{Host}/{file}", FileName = file, ChecksumsUrl = $"https://{Host}/SHA256SUMS.txt" };
         try
         {
             if (rightHash) Assert.Equal(package.Length, new FileInfo(await service.DownloadAsync(info, null)).Length);
