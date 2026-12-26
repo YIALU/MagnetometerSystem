@@ -227,7 +227,8 @@ public class AcquisitionClockTests(ITestOutputHelper output)
         clock.Jumped += _ => Interlocked.Increment(ref jumps);
         clock.BeginSession();
         using var stop = new CancellationTokenSource();
-        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        // 用独立线程，不占线程池：否则同时运行的其他用例会等不到线程而超时。
+        var readers = Enumerable.Range(0, 3).Select(_ => Task.Factory.StartNew(() =>
         {
             var last = DateTime.MinValue;
             while (!stop.IsCancellationRequested)
@@ -237,12 +238,12 @@ public class AcquisitionClockTests(ITestOutputHelper output)
                 last = now;
             }
             return true;
-        })).ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
         for (int i = 0; i < 2000; i++)
         {
             _system.Advance(TimeSpan.FromMilliseconds(1));
             if (i == 1000) _system.Jump(-Hours8);
-            if (i % 100 == 0) await Task.Delay(1);
+            if (i % 100 == 0) Thread.Sleep(1);
         }
         clock.Check();
         stop.Cancel();
