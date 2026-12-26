@@ -5,6 +5,7 @@ using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.App.Views.Dialogs;
 using Microsoft.Extensions.DependencyInjection;
 using MagnetometerSystem.Infrastructure.Configuration;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App;
 
@@ -52,7 +53,9 @@ public partial class MainWindow : Window
     /// <summary>关闭前没有保存完时弹窗的说明。</summary>
     internal static string ExitFailureMessage(Exception error) =>
         "数据或设置未能全部保存，暂时无法关闭。\n\n" +
-        "请检查磁盘空间和保存位置是否可写。如果采集工作台提示保存失败，请先点击重试保存，再重新关闭。\n\n" +
+        (DatabaseErrorText.FindBusy(error) is { } busy
+            ? DatabaseErrorText.Describe(busy) + "数据库空出来后，如果采集工作台提示保存失败，请先点击“重试写入”，再重新关闭。\n\n"
+            : "请检查磁盘空间和保存位置是否可写。如果采集工作台提示保存失败，请先点击“重试写入”，再重新关闭。\n\n") +
         "请保留此窗口，避免强制结束程序。详细原因已记录在日志中。";
 
     /// <summary>保存成功后暂时封锁操作，直到退出或安装失败后明确恢复。</summary>

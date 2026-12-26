@@ -624,7 +624,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         return true;
     }
 
-    private const string LiveSaveMessage = "实时采集还没有保存完，完成后才能回放。如果保存失败，请先点“重试保存”。";
+    private const string LiveSaveMessage = "实时采集还没有保存完，完成后才能回放。如果保存失败，请先点“重试写入”。";
 
     private void OnLiveAcquisitionActiveChanged() => RunOnUi(() =>
     {

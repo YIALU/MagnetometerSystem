@@ -124,7 +124,7 @@ public partial class UpdateDialog : Window
             {
                 var mainWindow = Application.Current.MainWindow as MainWindow
                     ?? throw new InvalidOperationException("无法找到主窗口，未启动安装。");
-                failureMessage = "更新暂未开始：数据或设置未能全部保存。请检查保存位置和磁盘空间，在采集工作台重试保存后再更新。";
+                failureMessage = "更新暂未开始：数据或设置未能全部保存。请检查保存位置和磁盘空间，在采集工作台点击“重试写入”后再更新。";
                 StatusText.Text = "正在保存采集数据，完成后会关闭软件并开始安装…";
                 await mainWindow.PrepareForExitAsync();
                 preparedWindow = mainWindow;

@@ -27,35 +27,50 @@ internal sealed class DatabaseWriteTurns(Func<string> connectionString)
     /// </summary>
     public async Task<T> WriteShortAsync<T>(Func<SqliteConnection, SqliteTransaction, Task<T>> write)
     {
-        var elapsed = Stopwatch.StartNew();
+        var elapsed = Stopwatch.StartNew(); // 排队的时间也算在总时限内
         // 在调用线程上排队，不能放进 Task.Run，否则先后顺序不定。
         await _shortWrites.WaitAsync().ConfigureAwait(false);
         try
         {
-            return await Task.Run(async () =>
-            {
-                while (true)
-                {
-                    await Turn.WaitAsync().ConfigureAwait(false);
-                    try
-                    {
-                        using var conn = SqliteConnections.Open(connectionString());
-                        conn.DefaultTimeout = AttemptTimeoutSeconds;
-                        using var tx = conn.BeginTransaction();
-                        var result = await write(conn, tx).ConfigureAwait(false);
-                        tx.Commit();
-                        return result;
-                    }
-                    catch (SqliteException ex)
-                        when (SqliteStorageService.IsBusy(ex) && elapsed.Elapsed < BusyTimeout)
-                    {
-                        Trace.TraceWarning($"短写入等待数据库写锁: {ex.Message}");
-                    }
-                    finally { Turn.Release(); }
-                    await Task.Delay(50).ConfigureAwait(false);
-                }
-            }).ConfigureAwait(false);
+            return await RetryInTurnsAsync(write, elapsed, BusyTimeout).ConfigureAwait(false);
         }
         finally { _shortWrites.Release(); }
     }
+
+    /// <summary>
+    /// 结束会话：与短写入一样重试，但不排在设置、改名等短写入后面，停止和退出不用等它们逐个超时。
+    /// <paramref name="alreadyWaited"/> 是停止时为保存尾批已经等过的时间，从时限中扣除，但至少留 <see cref="MinimumTimeout"/>。
+    /// </summary>
+    public Task<T> WriteSessionEndAsync<T>(Func<SqliteConnection, SqliteTransaction, Task<T>> write, TimeSpan alreadyWaited)
+    {
+        var remaining = BusyTimeout - alreadyWaited;
+        return RetryInTurnsAsync(write, Stopwatch.StartNew(), remaining < MinimumTimeout ? MinimumTimeout : remaining);
+    }
+
+    private static readonly TimeSpan MinimumTimeout = TimeSpan.FromSeconds(2);
+
+    private Task<T> RetryInTurnsAsync<T>(Func<SqliteConnection, SqliteTransaction, Task<T>> write, Stopwatch elapsed, TimeSpan timeout) =>
+        Task.Run(async () =>
+        {
+            while (true)
+            {
+                await Turn.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    using var conn = SqliteConnections.Open(connectionString());
+                    conn.DefaultTimeout = AttemptTimeoutSeconds;
+                    using var tx = conn.BeginTransaction();
+                    var result = await write(conn, tx).ConfigureAwait(false);
+                    tx.Commit();
+                    return result;
+                }
+                catch (SqliteException ex)
+                    when (SqliteStorageService.IsBusy(ex) && elapsed.Elapsed < timeout)
+                {
+                    Trace.TraceWarning($"短写入等待数据库写锁: {ex.Message}");
+                }
+                finally { Turn.Release(); }
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+        });
 }

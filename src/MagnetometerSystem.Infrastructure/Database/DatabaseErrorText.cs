@@ -19,6 +19,13 @@ public static class DatabaseErrorText
 
     public static bool IsBusy(Exception error) => error is SqliteException sqlite && SqliteStorageService.IsBusy(sqlite);
 
+    /// <summary>失败的根本原因是数据库被占用时返回那个错误（可能包在“尚未全部保存”等错误里面），否则为 null。</summary>
+    public static Exception? FindBusy(Exception? error)
+    {
+        while (error != null && !IsBusy(error)) error = error.InnerException;
+        return error;
+    }
+
     /// <summary>与 <see cref="Describe"/> 相同但不写日志，用于调用方已记录原始错误的地方。</summary>
     internal static string Text(Exception error) => IsBusy(error) ? Busy : error.Message;
 }
