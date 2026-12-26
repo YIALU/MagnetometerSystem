@@ -43,7 +43,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public event Action<StorageWriteStatus>? WriteStatusChanged;
     public StorageWriteStatus WriteStatus
     {
-        get { lock (_writeLock) return new(_savedReadings, _pendingReadings, _writeError?.Message, _databaseBusy); }
+        get { lock (_writeLock) return new(_savedReadings, _pendingReadings, _writeError is null ? null : DatabaseErrorText.Text(_writeError), _databaseBusy); }
     }
 
     // 仅用于等待失败队列转入保留列表；落库确认依据待保存读数计数。
@@ -131,12 +131,15 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     }
 
     /// <inheritdoc />
-    public async Task EndSessionAsync(string sessionId)
+    public async Task EndSessionAsync(string sessionId, DateTime? stoppedAtUtc = null)
     {
         await WaitForPendingWritesAsync();
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var count = await CountReadingsAsync(conn, sessionId);
+        var endedAt = stoppedAtUtc?.ToUniversalTime() ?? DateTime.UtcNow;
+        if (await LastReadingAsync(conn, sessionId) is { } last && last > endedAt) endedAt = last;
+        if (endedAt > DateTime.UtcNow) endedAt = DateTime.UtcNow; // 读数时间可能超前于电脑时间
 
         const string sql = """
             UPDATE sessions
@@ -147,7 +150,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         await ExecuteInTurnAsync(sql, new
         {
             Id = sessionId,
-            EndedAt = DateTime.UtcNow.ToString("O"),
+            EndedAt = endedAt.ToString("O"),
             TotalReadings = count,
         });
 
@@ -163,6 +166,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         _dataBus.PublishSessionEnded(sessionId);
     }
+
+    /// <summary>会话最后一条读数的时间（UTC）；没有读数时为 null。</summary>
+    private static async Task<DateTime?> LastReadingAsync(SqliteConnection conn, string sessionId, SqliteTransaction? tx = null) =>
+        await conn.ExecuteScalarAsync<string?>(
+            "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId }, tx)
+            is { } last ? ParseUtc(last) : null;
 
     /// <summary>与批量任务轮流执行一条写入。整个过程在后台线程，不会因界面线程繁忙而占着轮次。</summary>
     private Task ExecuteInTurnAsync(string sql, object parameters) => Task.Run(async () =>
@@ -222,7 +231,9 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 if (saved != _savedReadings) elapsed.Restart();
                 saved = _savedReadings;
                 if (_writeError != null)
-                    throw new IOException("读数尚未全部保存，请修复存储问题后重试。", _writeError);
+                    throw new IOException(DatabaseErrorText.IsBusy(_writeError)
+                        ? "读数尚未全部保存：" + DatabaseErrorText.Text(_writeError)
+                        : "读数尚未全部保存，请修复存储问题后重试。", _writeError);
                 if (_pendingReadings == 0) return;
                 _drainStarted ??= Stopwatch.GetTimestamp();
             }
@@ -414,10 +425,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             {
                 var startedAt = ParseUtc((await conn.ExecuteScalarAsync<string>(
                     "SELECT started_at FROM sessions WHERE id = @sessionId", new { sessionId }, tx))!);
-                var last = await conn.ExecuteScalarAsync<string?>(
-                    "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId }, tx);
                 // 真实结束时刻已不可知，取最后一条读数；设备时间可能偏离电脑时间，限制在开始与现在之间。
-                var ended = last == null ? startedAt : ParseUtc(last);
+                var ended = await LastReadingAsync(conn, sessionId, tx) ?? startedAt;
                 if (ended > DateTime.UtcNow) ended = DateTime.UtcNow;
                 if (ended < startedAt) ended = startedAt;
                 await conn.ExecuteAsync(
@@ -450,7 +459,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             try { await DeleteMarkedSessionAsync(sessionId, progress); }
             catch (Exception ex)
             {
-                throw new IOException($"会话没有删完，已标为“{DeletionPendingText}”，剩余数据不完整、不能使用。请再次删除，会从中断处继续。原因：{ex.Message}", ex);
+                throw new IOException($"会话没有删完，已标为“{DeletionPendingText}”，剩余数据不完整、不能使用。请再次删除，会从中断处继续。原因：{DatabaseErrorText.Describe(ex)}", ex);
             }
             hold.DeleteFileOnRelease = true;
         });

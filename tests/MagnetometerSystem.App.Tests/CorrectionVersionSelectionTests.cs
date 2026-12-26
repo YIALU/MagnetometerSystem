@@ -141,7 +141,7 @@ public class CorrectionVersionSelectionTests
         }
 
         public Task<string> StartSessionAsync(string name, SensorConfig config, ConnectionConfig connection) => throw new NotSupportedException();
-        public Task EndSessionAsync(string id) => throw new NotSupportedException();
+        public Task EndSessionAsync(string id, DateTime? stoppedAtUtc = null) => throw new NotSupportedException();
         public Task SaveReadingsAsync(IEnumerable<MagnetometerReading> readings) => throw new NotSupportedException();
         public Task WaitForPendingWritesAsync(int timeoutMs = 5000) => throw new NotSupportedException();
         public Task RetryPendingWritesAsync() => throw new NotSupportedException();

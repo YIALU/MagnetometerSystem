@@ -9,7 +9,7 @@ internal class StorageDecorator(IDataStorageService inner) : IDataStorageService
     public virtual StorageWriteStatus WriteStatus => inner.WriteStatus;
     public event Action<StorageWriteStatus>? WriteStatusChanged { add => inner.WriteStatusChanged += value; remove => inner.WriteStatusChanged -= value; }
     public virtual Task<string> StartSessionAsync(string name, SensorConfig sensorConfig, ConnectionConfig connectionConfig) => inner.StartSessionAsync(name, sensorConfig, connectionConfig);
-    public virtual Task EndSessionAsync(string sessionId) => inner.EndSessionAsync(sessionId);
+    public virtual Task EndSessionAsync(string sessionId, DateTime? stoppedAtUtc = null) => inner.EndSessionAsync(sessionId, stoppedAtUtc);
     public virtual Task SaveReadingsAsync(IEnumerable<MagnetometerReading> readings) => inner.SaveReadingsAsync(readings);
     public virtual Task WaitForPendingWritesAsync(int timeoutMs = 5000) => inner.WaitForPendingWritesAsync(timeoutMs);
     public virtual Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();

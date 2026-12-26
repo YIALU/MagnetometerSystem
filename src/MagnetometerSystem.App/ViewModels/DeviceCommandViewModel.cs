@@ -15,6 +15,7 @@ using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Protocol;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Configuration;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -257,7 +258,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "读取命令目录失败，暂停保存命令目录");
-            CatalogNotice = $"自定义命令读取失败，暂时不能新增或导入，以免覆盖已保存的命令。（{ex.Message}）";
+            CatalogNotice = $"自定义命令读取失败，暂时不能新增或导入，以免覆盖已保存的命令。（{DatabaseErrorText.Describe(ex)}）";
             return;
         }
 
@@ -342,8 +343,8 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            AddNote($"保存命令目录失败：{ex.Message}", "err");
-            CatalogNotice = $"自定义命令没有保存，本窗口的修改仍在，下次修改时会再次保存。（{ex.Message}）";
+            AddNote($"保存命令目录失败：{DatabaseErrorText.Describe(ex)}", "err");
+            CatalogNotice = $"自定义命令没有保存，本窗口的修改仍在，下次修改时会再次保存。（{DatabaseErrorText.Describe(ex)}）";
         }
         finally { _catalogSaveGate.Release(); }
     }

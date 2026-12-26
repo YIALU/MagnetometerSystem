@@ -71,7 +71,7 @@ public sealed class ChartFrameBuilder(DisplaySeriesPipeline pipeline, ComputedCh
             if (!config.Visible) continue;
 
             int ch = config.ChannelIndex;
-            if (ch >= data.ChannelCount) break;
+            if (ch >= data.ChannelCount) continue;
 
             ChartCurve? curve = null;
             string? statistics = null;

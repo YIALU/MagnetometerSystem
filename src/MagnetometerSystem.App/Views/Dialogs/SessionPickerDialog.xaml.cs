@@ -1,6 +1,7 @@
 using System.Windows;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Storage;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.Views.Dialogs;
 
@@ -30,7 +31,7 @@ public partial class SessionPickerDialog : Window
         }
         catch (System.Exception ex)
         {
-            StatusText.Text = $"加载失败: {ex.Message}";
+            StatusText.Text = $"加载失败: {DatabaseErrorText.Describe(ex)}";
         }
     }
 

@@ -426,7 +426,7 @@ public class OrthogonalityFittingLayoutTests
         public StorageWriteStatus WriteStatus => inner.WriteStatus;
         public event Action<StorageWriteStatus>? WriteStatusChanged { add => inner.WriteStatusChanged += value; remove => inner.WriteStatusChanged -= value; }
         public Task<string> StartSessionAsync(string name, SensorConfig sensorConfig, ConnectionConfig connectionConfig) => inner.StartSessionAsync(name, sensorConfig, connectionConfig);
-        public Task EndSessionAsync(string sessionId) => inner.EndSessionAsync(sessionId);
+        public Task EndSessionAsync(string sessionId, DateTime? stoppedAtUtc = null) => inner.EndSessionAsync(sessionId, stoppedAtUtc);
         public Task SaveReadingsAsync(IEnumerable<MagnetometerReading> readings) => inner.SaveReadingsAsync(readings);
         public Task WaitForPendingWritesAsync(int timeoutMs = 5000) => inner.WaitForPendingWritesAsync(timeoutMs);
         public Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();

@@ -8,6 +8,7 @@ using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -1110,16 +1111,17 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             await Library.LoadSavedProfilesAsync();
 
             // 保存校准记录到历史
-            await SaveCalibrationRecordAsync(parameters);
+            var recordError = await SaveCalibrationRecordAsync(parameters);
 
             // 保存只写入配置库，不会自动作用于采集；在采集页“校正”面板选用后才影响曲线显示。
             SaveStatus = SavedSecondProfile is { } second
                 ? $"已保存“{parameters.Name}”和“{second.Name}”到配置库。在采集页右侧「校正」中选用。"
                 : $"已保存“{parameters.Name}”到配置库。在采集页右侧「校正」中选用。";
+            if (recordError != null) SaveStatus += $"\n参数已保存，历史记录没有保存：{recordError}";
         }
         catch (Exception ex)
         {
-            SaveStatus = $"保存失败: {ex.Message}";
+            SaveStatus = $"保存失败: {DatabaseErrorText.Describe(ex)}";
         }
     }
 
@@ -1129,7 +1131,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     [ObservableProperty]
     private OrthogonalityParams? _savedSecondProfile;
 
-    private async Task SaveCalibrationRecordAsync(OrthogonalityParams parameters)
+    /// <summary>保存校准历史记录；没有保存时返回给用户看的原因。参数此时已保存，不当成整体失败。</summary>
+    private async Task<string?> SaveCalibrationRecordAsync(OrthogonalityParams parameters)
     {
         try
         {
@@ -1144,10 +1147,12 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
                 Notes = ProfileNotes
             };
             await _calibrationRepository.SaveOrthogonalityCalibrationAsync(record);
+            return null;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"保存校准记录失败: {ex.Message}");
+            return DatabaseErrorText.Describe(ex);
         }
     }
 
@@ -1248,7 +1253,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            CollectionStatus = $"加载会话失败：{ex.Message}";
+            CollectionStatus = $"加载会话失败：{DatabaseErrorText.Describe(ex)}";
         }
     }
 }

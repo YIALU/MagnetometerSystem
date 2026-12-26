@@ -358,7 +358,7 @@ public class StorageFaultAcquisitionTests
             await inner.SaveReadingsAsync(readings);
         }
         public Task<string> StartSessionAsync(string name, SensorConfig config, ConnectionConfig connection) => inner.StartSessionAsync(name, config, connection);
-        public Task EndSessionAsync(string id) => inner.EndSessionAsync(id);
+        public Task EndSessionAsync(string id, DateTime? stoppedAtUtc = null) => inner.EndSessionAsync(id, stoppedAtUtc);
         public Task WaitForPendingWritesAsync(int timeoutMs = 5000) => inner.WaitForPendingWritesAsync(timeoutMs);
         public Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();
         public Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => inner.GetSessionsAsync();
@@ -392,7 +392,7 @@ public class StorageFaultAcquisitionTests
             return inner.SaveReadingsAsync(readings);
         }
         public Task<string> StartSessionAsync(string name, SensorConfig config, ConnectionConfig connection) => inner.StartSessionAsync(name, config, connection);
-        public Task EndSessionAsync(string id) => inner.EndSessionAsync(id);
+        public Task EndSessionAsync(string id, DateTime? stoppedAtUtc = null) => inner.EndSessionAsync(id, stoppedAtUtc);
         public Task WaitForPendingWritesAsync(int timeoutMs = 5000) => inner.WaitForPendingWritesAsync(timeoutMs);
         public Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();
         public Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => inner.GetSessionsAsync();
@@ -498,8 +498,7 @@ public class StorageFaultAcquisitionTests
             fixture.Transport.Feed("0,0,0\n1,0,0\n");
             stopped = DateTime.UtcNow;
             await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null); // 已连接时这个按钮是“停止并断开”
-            for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Storage.WriteStatus.LastError == null && DateTime.UtcNow < until;) await Task.Delay(20);
-            await WpfTestHost.PumpAsync();
+            for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Sessions.StorageError?.Contains("占用") != true && DateTime.UtcNow < until;) await Task.Delay(20);
             Assert.DoesNotContain(shown, text => text.Contains("连接失败"));
             Assert.Contains(shown, text => text.Contains("停止时保存没有完成") && text.Contains("数据仍保留") && text.Contains("重试"));
             Assert.Contains("占用", fixture.Sessions.StorageError);

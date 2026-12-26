@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
 
 namespace MagnetometerSystem.App.ViewModels;
@@ -51,7 +52,7 @@ public partial class CalibrationLibraryViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"加载校正配置列表失败: {ex.Message}");
-            LibraryStatus = $"加载配置列表失败：{ex.Message}";
+            LibraryStatus = $"加载配置列表失败：{DatabaseErrorText.Describe(ex)}";
         }
     }
 
@@ -69,7 +70,7 @@ public partial class CalibrationLibraryViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"删除配置失败: {ex.Message}");
-            LibraryStatus = $"删除失败：{ex.Message}";
+            LibraryStatus = $"删除失败：{DatabaseErrorText.Describe(ex)}";
         }
     }
 

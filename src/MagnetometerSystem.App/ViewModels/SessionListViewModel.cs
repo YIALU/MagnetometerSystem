@@ -10,6 +10,7 @@ using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
+using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
 
 namespace MagnetometerSystem.App.ViewModels;
@@ -126,7 +127,7 @@ public partial class SessionListViewModel : ObservableObject
             AvailableCorrectionVersions.Clear();
             SelectedCorrectionVersion = null;
             _correctionVersionSessionId = null;
-            CorrectionVersionsStatus = $"读取改正版本失败：{ex.Message}";
+            CorrectionVersionsStatus = $"读取改正版本失败：{DatabaseErrorText.Describe(ex)}";
         }
     }
 
@@ -267,6 +268,7 @@ public partial class SessionListViewModel : ObservableObject
             lock (_bufferLock)
             {
                 Interlocked.Exchange(ref _acceptedReadingCount, 0);
+                _stoppedAtUtc = null;
                 _acceptingReadings = true;
             }
             _flushTimer = new System.Threading.Timer(_ => _ = ObserveWriteAsync(FlushBufferAsync, generation),
@@ -291,13 +293,13 @@ public partial class SessionListViewModel : ObservableObject
         try
         {
             if (expectedSessionId != null && ActiveSessionId != expectedSessionId) return;
-            lock (_bufferLock) _acceptingReadings = false;
+            StopAccepting();
             var flushTimer = Interlocked.Exchange(ref _flushTimer, null);
             if (flushTimer != null) await flushTimer.DisposeAsync();
             OnUi(() => IsRecording = false);
             if (ActiveSessionId is not { } sessionId) return;
             await FlushAndWaitAsync();
-            await _storageService.EndSessionAsync(sessionId);
+            await _storageService.EndSessionAsync(sessionId, _stoppedAtUtc);
             // 接纳 = 进入本会话缓冲的条数；已提交 = 本会话期间存储服务确认写入数据库的条数。
             Serilog.Log.Information("采集会话已结束 {SessionId}: 接纳 {Accepted} 条，已提交 {Saved} 条",
                 sessionId, Interlocked.Read(ref _acceptedReadingCount),
@@ -316,6 +318,16 @@ public partial class SessionListViewModel : ObservableObject
             throw;
         }
         finally { _lifecycleGate.Release(); }
+    }
+
+    /// <summary>停止接收读数，并记下首次停收的时间：之后才重试保存成功时，会话仍在这一刻结束。</summary>
+    private void StopAccepting()
+    {
+        lock (_bufferLock)
+        {
+            _acceptingReadings = false;
+            _stoppedAtUtc ??= DateTime.UtcNow;
+        }
     }
 
     private bool TryAcceptReading(MagnetometerReading reading)
@@ -404,7 +416,7 @@ public partial class SessionListViewModel : ObservableObject
     {
         if (ActiveSessionId == null || Interlocked.Exchange(ref _storageFaulted, 1) != 0) return;
         // This must run on the faulting thread, even while the UI is busy.
-        lock (_bufferLock) _acceptingReadings = false;
+        StopAccepting();
         // Keep the timer reference: the stop path awaits DisposeAsync so any
         // callback already taking a tail batch must finish enqueueing it first.
         try { _flushTimer?.Change(Timeout.Infinite, Timeout.Infinite); }
@@ -423,7 +435,7 @@ public partial class SessionListViewModel : ObservableObject
         {
             if (generation != Volatile.Read(ref _sessionGeneration) || ActiveSessionId == null) return;
             IsRecording = false;
-            StorageError = ex.Message;
+            StorageError = DatabaseErrorText.Describe(ex);
             StorageStatus = "保存失败 · 采集已停止，数据待重试";
         }
         if (Application.Current?.Dispatcher is { } dispatcher) dispatcher.BeginInvoke(Update);
@@ -491,7 +503,7 @@ public partial class SessionListViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            _dialogs.Notify($"读取会话状态失败: {ex.Message}", "错误");
+            _dialogs.Notify($"读取会话状态失败: {DatabaseErrorText.Describe(ex)}", "错误");
             return false;
         }
         await RefreshSessionsAsync();
@@ -583,7 +595,7 @@ public partial class SessionListViewModel : ObservableObject
     {
         await RefreshSessionsAsync();
         if (Sessions.FirstOrDefault(s => s.Id == sessionId) is { } current && !CanUseSession(current)) return;
-        _dialogs.Notify($"{what}没有保存：{ex.Message}", "没有保存");
+        _dialogs.Notify($"{what}没有保存：{DatabaseErrorText.Describe(ex)}", "没有保存");
     }
 
     [RelayCommand(CanExecute = nameof(CanUseSession))]
@@ -670,7 +682,7 @@ public partial class SessionListViewModel : ObservableObject
         catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "删除会话 {SessionId} 未完成", session.Id);
-            _dialogs.Notify($"删除会话失败: {ex.Message}", "错误");
+            _dialogs.Notify($"删除会话失败: {DatabaseErrorText.Describe(ex)}", "错误");
         }
     }
 
@@ -691,7 +703,7 @@ public partial class SessionListViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"导出失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"导出失败: {DatabaseErrorText.Describe(ex)}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -804,7 +816,7 @@ public partial class SessionListViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"批量校正失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"批量校正失败: {DatabaseErrorText.Describe(ex)}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {

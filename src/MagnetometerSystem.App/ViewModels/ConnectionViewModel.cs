@@ -12,6 +12,7 @@ using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Protocol;
 using MagnetometerSystem.Core.Sensors;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -238,10 +239,11 @@ public partial class ConnectionViewModel : ObservableObject
     {
         await _connectionGate.WaitAsync();
         IsConnecting = true;
+        bool stopping = _connection != null || _sessionPrepared;
         try
         {
             // 包含 TCP 自动重连期间，避免把“当前断线”误判成可以创建第二个采集会话。
-            if (_connection != null || _sessionPrepared)
+            if (stopping)
             {
                 await DisconnectCoreAsync();
                 return;
@@ -299,11 +301,23 @@ public partial class ConnectionViewModel : ObservableObject
             IsConnected = connection.IsConnected;
             StatusMessage = "已连接 · 原始数据自动保存";
         }
+        catch (Exception ex) when (stopping)
+        {
+            System.Diagnostics.Trace.TraceWarning($"停止采集没有完成，再试一次: {ex.Message}");
+            try { await DisconnectCoreAsync(); }
+            catch (Exception again)
+            {
+                // 连接已断开时只剩会话没有保存完；它仍在等待重试，不是连接问题。
+                ReportError((_connection == null ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
+                    + DatabaseErrorText.Describe(again));
+                _stopFailed = true;
+            }
+        }
         catch (Exception ex)
         {
-            var message = ex.Message;
+            var message = DatabaseErrorText.Describe(ex);
             try { await DisconnectCoreAsync(); }
-            catch (Exception cleanup) { message += $"；结束会话失败: {cleanup.Message}"; }
+            catch (Exception cleanup) { message += $"；结束会话失败: {DatabaseErrorText.Describe(cleanup)}"; }
             ReportError("连接失败: " + message);
         }
         finally { IsConnecting = false; _connectionGate.Release(); }
@@ -326,7 +340,7 @@ public partial class ConnectionViewModel : ObservableObject
         // publishing to storage. Every next frame checks this gate without UI work.
         Volatile.Write(ref _rejectIncomingData, 1);
         if (Interlocked.Exchange(ref _faultStopRequested, 1) != 0) return;
-        ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + error.Message, generation);
+        ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + DatabaseErrorText.Describe(error), generation);
         _ = Task.Run(() => StopFaultedAcquisitionAsync(failedConnection, generation));
     }
 
@@ -343,7 +357,7 @@ public partial class ConnectionViewModel : ObservableObject
         catch (Exception ex)
         {
             if (generation == Volatile.Read(ref _acquisitionGeneration))
-                ReportError("采集已停止，未保存数据仍待重试: " + ex.Message, generation);
+                ReportError("采集已停止，未保存数据仍待重试: " + DatabaseErrorText.Describe(ex), generation);
         }
         finally { _connectionGate.Release(); }
     }
@@ -364,14 +378,18 @@ public partial class ConnectionViewModel : ObservableObject
         finally { _connectionGate.Release(); }
     }
 
+    /// <summary>停止时报告过失败；之后保存完成时撤下那条提示。</summary>
+    private bool _stopFailed;
+
     private void CompleteAcquisitionStop()
     {
         bool notifyStopped = _sessionPrepared;
         _sessionPrepared = false;
         _preparedSessionId = null;
         IsAcquiring = false;
-        if (notifyStopped && Volatile.Read(ref _faultStopRequested) != 0)
+        if (notifyStopped && (_stopFailed || Volatile.Read(ref _faultStopRequested) != 0))
         {
+            _stopFailed = false;
             LastError = "";
             _lastReportedError = null;
         }
@@ -914,7 +932,7 @@ public partial class ConnectionViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusMessage = $"加载正交度配置失败: {ex.Message}";
+            StatusMessage = $"加载正交度配置失败: {DatabaseErrorText.Describe(ex)}";
         }
     }
 

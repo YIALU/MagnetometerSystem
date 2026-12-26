@@ -104,20 +104,30 @@ public sealed class UpdateCoordinator
 
     private int _sourceRequests;
     private UpdateSource? _unsavedSource;
+    /// <summary>还没有写入的“启动时检查”选择；写入之前以它为准。</summary>
+    private bool? _unsavedAutoCheck;
 
     /// <summary>
-    /// 退出前保存还没有写入的平台选择。切换可能在等数据库或联网检查，退出时不等它们，直接写入最后一次选择；
+    /// 退出前保存还没有写入的更新设置。切换平台可能在等数据库或联网检查，退出时不等它们，直接写入最后一次选择；
     /// 旧平台的记录由下次启动按平台核对后清除。
     /// </summary>
-    public async Task SavePendingSourceAsync()
+    public Task SavePendingAsync()
     {
-        if (_unsavedSource is not { } source) return;
-        try { await _preferences.SetPreferenceAsync(KeySource, source.ToString()); }
-        catch (Exception ex) { Log.Warning(ex, "退出前保存更新平台失败"); }
+        return Task.WhenAll(
+            _unsavedSource is { } source ? SaveAsync(KeySource, source.ToString()) : Task.CompletedTask,
+            _unsavedAutoCheck is { } enabled ? SaveAsync(KeyAutoCheck, enabled) : Task.CompletedTask);
+
+        async Task SaveAsync<T>(string key, T value)
+        {
+            try { await _preferences.SetPreferenceAsync(key, value); }
+            catch (Exception ex) { Log.Warning(ex, "退出前保存更新设置 {Key} 失败", key); }
+        }
     }
 
-    public async Task SetSourceAsync(UpdateSource source)
+    /// <summary>切换平台并保存。没有写入时返回原因；选择仍在本次运行中生效，退出前再保存一次。</summary>
+    public async Task<Exception?> SetSourceAsync(UpdateSource source)
     {
+        Exception? error = null;
         if (!Enum.IsDefined(source)) throw new ArgumentOutOfRangeException(nameof(source));
         var request = Interlocked.Increment(ref _sourceRequests);
         _unsavedSource = source;
@@ -126,7 +136,7 @@ public sealed class UpdateCoordinator
         await _checkGate.WaitAsync();
         try
         {
-            if (request != Volatile.Read(ref _sourceRequests)) return; // 等待期间又换了平台，以最后一次为准
+            if (request != Volatile.Read(ref _sourceRequests)) return null; // 等待期间又换了平台，以最后一次为准
             var changed = false;
             var hadUpdate = false;
             await _sourceGate.WaitAsync();
@@ -151,10 +161,11 @@ public sealed class UpdateCoordinator
                 await _preferences.SetPreferenceAsync(KeySource, source.ToString());
                 if (request == Volatile.Read(ref _sourceRequests)) _unsavedSource = null;
             }
-            catch (Exception ex) { Log.Warning(ex, "保存更新平台失败"); }
+            catch (Exception ex) { Log.Warning(ex, "保存更新平台失败"); error = ex; }
             finally { _sourceGate.Release(); }
 
             if (changed) await InvalidateKnownUpdateAsync(hadUpdate);
+            return error;
         }
         finally { _checkGate.Release(); }
     }
@@ -173,6 +184,7 @@ public sealed class UpdateCoordinator
 
     public async Task<bool> IsAutoCheckEnabledAsync()
     {
+        if (_unsavedAutoCheck is { } unsaved) return unsaved;
         try
         {
             return await _preferences.GetPreferenceAsync<bool?>(KeyAutoCheck) ?? true;
@@ -184,15 +196,23 @@ public sealed class UpdateCoordinator
         }
     }
 
-    public async Task SetAutoCheckEnabledAsync(bool enabled)
+    private int _autoCheckRequests;
+
+    /// <summary>保存“启动时检查”。没有写入时返回原因；选择仍在本次运行中生效，退出前再保存一次。</summary>
+    public async Task<Exception?> SetAutoCheckEnabledAsync(bool enabled)
     {
+        var request = Interlocked.Increment(ref _autoCheckRequests);
+        _unsavedAutoCheck = enabled;
         try
         {
             await _preferences.SetPreferenceAsync(KeyAutoCheck, enabled);
+            if (request == Volatile.Read(ref _autoCheckRequests)) _unsavedAutoCheck = null;
+            return null;
         }
         catch (Exception ex)
         {
             Log.Warning(ex, "保存自动检查更新开关失败");
+            return ex;
         }
     }
 
