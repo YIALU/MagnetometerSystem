@@ -1,6 +1,5 @@
 using System.Text.Json;
 using Dapper;
-using Microsoft.Data.Sqlite;
 using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.Infrastructure.Configuration;
@@ -20,8 +19,7 @@ public class AppConfigService : IAppConfigService
 
     public async Task<T?> GetAsync<T>(string key)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var json = await conn.QueryFirstOrDefaultAsync<string>(
             "SELECT value FROM settings WHERE key = @Key",
@@ -38,8 +36,7 @@ public class AppConfigService : IAppConfigService
         var json = JsonSerializer.Serialize(value);
         var updatedAt = DateTime.UtcNow.ToString("O");
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         const string sql = """
             INSERT INTO settings (key, value, updated_at) VALUES (@Key, @Value, @UpdatedAt)
@@ -51,15 +48,13 @@ public class AppConfigService : IAppConfigService
 
     public async Task<string?> GetRawAsync(string key)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         return await conn.QueryFirstOrDefaultAsync<string>("SELECT value FROM settings WHERE key = @Key", new { Key = key });
     }
 
     public async Task<bool> TrySetRawAsync(string key, string? expected, string json)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         const string sql = """
             INSERT INTO settings (key, value, updated_at) VALUES (@Key, @Value, @UpdatedAt)
@@ -75,8 +70,7 @@ public class AppConfigService : IAppConfigService
         var settings = new AppSettings();
 
         // 一次性查询所有配置键，避免 8 次独立连接
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync<(string Key, string Value)>(
             "SELECT key, value FROM settings WHERE key IN @Keys",
