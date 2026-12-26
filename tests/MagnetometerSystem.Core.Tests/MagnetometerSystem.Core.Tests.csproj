@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../MagnetometerSystem.Infrastructure.Tests/ManualClock.cs" Link="ManualClock.cs" />
   </ItemGroup>
 
   <ItemGroup>

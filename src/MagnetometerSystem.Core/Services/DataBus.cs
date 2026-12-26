@@ -33,6 +33,9 @@ public sealed class ManualOrthoState : INotifyPropertyChanged
 /// </summary>
 public class DataBus
 {
+    /// <summary>采集时钟：解析器、会话开始和结束、校准采样共用，读数时间不受中途调整电脑时钟影响。</summary>
+    public AcquisitionClock Clock { get; init; } = new();
+
     private readonly object _acquisitionAcceptanceGate = new();
     private Func<MagnetometerReading, bool>? _acquisitionReadingAcceptor;
     // Standalone parsers/components may publish without a storage/session lifecycle.

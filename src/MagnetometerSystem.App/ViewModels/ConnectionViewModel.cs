@@ -272,7 +272,7 @@ public partial class ConnectionViewModel : ObservableObject
             _activeEndpoint = DescribeEndpoint(connConfig);
             lock (_receiveGate)
             {
-                _parser = ParserFactory.Create(protocol);
+                _parser = ParserFactory.Create(protocol, _dataBus.Clock);
                 _sensorAdapter = SensorAdapterFactory.Create(sensorConfig);
                 _activeChannelUnits = sensorConfig.ChannelUnits.ToArray();
                 Interlocked.Increment(ref _acquisitionGeneration);

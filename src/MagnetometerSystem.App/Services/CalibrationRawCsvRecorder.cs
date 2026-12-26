@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using System.Text;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.App.Services;
 
@@ -20,7 +21,14 @@ public sealed class CalibrationRawCsvRecorder
     private int _rows;      // 已成功写入的数据行数
     private string? _error; // 创建或写入失败的原因
 
-    public CalibrationRawCsvRecorder(string outputDirectory) => OutputDirectory = outputDirectory;
+    private readonly AcquisitionClock _clock;
+
+    /// <param name="clock">注释行的时间与数据行的读数时间一致；不传时用系统时间。</param>
+    public CalibrationRawCsvRecorder(string outputDirectory, AcquisitionClock? clock = null)
+    {
+        OutputDirectory = outputDirectory;
+        _clock = clock ?? new AcquisitionClock();
+    }
 
     /// <summary>保存目录；测试改为临时目录，不写入用户数据。</summary>
     public string OutputDirectory { get; set; }
@@ -54,7 +62,8 @@ public sealed class CalibrationRawCsvRecorder
             _rows = 0;
             _error = null;
             var directory = OutputDirectory;
-            var baseName = $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}_raw";
+            var startedAt = _clock.Now;
+            var baseName = $"{safeName}_{startedAt:yyyyMMdd_HHmmss}_raw";
             _filePath = Path.Combine(directory, baseName + ".csv");
             StreamWriter? writer = null;
             try
@@ -75,7 +84,7 @@ public sealed class CalibrationRawCsvRecorder
                 writer.WriteLine($"# Sensor Type         : {header.SensorType}");
                 writer.WriteLine($"# Unit                : {header.Unit}");
                 writer.WriteLine($"# Collection Mode     : {header.Mode}");
-                writer.WriteLine($"# Recorded At         : {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+                writer.WriteLine($"# Recorded At         : {startedAt:yyyy-MM-dd HH:mm:ss}");
                 var channelNames = header.SourceChannels.Count == 6 ? "X1,Y1,Z1,X2,Y2,Z2" : "X,Y,Z";
                 // 列名按轴排列；对应的协议通道写在注释里（名称中的换行替换为空格）。
                 var axes = channelNames.Split(',');
@@ -127,7 +136,7 @@ public sealed class CalibrationRawCsvRecorder
             if (_writer == null) return;
             try
             {
-                _writer.WriteLine($"# {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {text}");
+                _writer.WriteLine($"# {_clock.Now:yyyy-MM-dd HH:mm:ss.fff} {text}");
                 _writer.Flush();
             }
             catch (Exception ex) { Fail(ex); }

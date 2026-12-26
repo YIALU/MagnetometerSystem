@@ -60,14 +60,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     private const int BatchSize = 500;
 
     // 本实例正在采集的会话：会话锁直到会话成功结束才释放，进程异常退出时由操作系统释放；计时用于得出结束时间。
-    private readonly Dictionary<string, (DatabaseLocks.Hold Hold, SessionClock Clock)> _activeSessions = new();
-    private readonly TimeProvider _time;
+    private readonly Dictionary<string, ActiveSession> _activeSessions = new();
 
     public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus) : this(dbInit, dataBus, StorageBusyLimits.Default) { }
 
-    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits, TimeProvider? time = null)
+    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits)
     {
-        _time = time ?? TimeProvider.System;
         _busyLimits = busyLimits;
         _dbInit = dbInit;
         _writeTurn = dbInit.WriteTurns.Turn;
@@ -77,6 +75,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             new UnboundedChannelOptions { SingleReader = true });
 
         _consumerTask = Task.Run(ConsumeWriteQueueAsync);
+        _dataBus.Clock.Jumped += OnClockJumped;
     }
 
     /// <inheritdoc />
@@ -99,7 +98,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 @ChannelCount, @ChannelNames, @ChannelUnits, @DeviceInfo, @ConnectionType)
             """;
 
-        var clock = new SessionClock(_time);
+        // 先持有会话锁再写入会话：其他实例看得到会话时，锁一定已被持有。
+        var hold = DatabaseLocks.HoldNewSession(_dbInit.DatabasePath, sessionId);
+        var clock = _dataBus.Clock.BeginSession();
+        var active = new ActiveSession(hold, clock);
+        lock (_activeSessions) _activeSessions[sessionId] = active;
         var row = new
         {
             Id = sessionId,
@@ -114,19 +117,20 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             ConnectionType = connectionConfig.Type.ToString(),
         };
 
-        // 先持有会话锁再写入会话：其他实例看得到会话时，锁一定已被持有。
-        var hold = DatabaseLocks.HoldNewSession(_dbInit.DatabasePath, sessionId);
         try
         {
             await ExecuteInTurnAsync(sql, row);
         }
         catch
         {
+            lock (_activeSessions) _activeSessions.Remove(sessionId);
+            _dataBus.Clock.EndSession();
             hold.DeleteFileOnRelease = true;
             hold.Dispose();
             throw;
         }
-        lock (_activeSessions) _activeSessions[sessionId] = (hold, clock);
+        lock (_activeSessions) active.IsCreated = true;
+        if (HasUnsavedClockJumps()) _ = SaveClockJumpsAsync(); // 写入会话行期间发现的跳变
 
         lock (_channelNamesLock)
         {
@@ -144,12 +148,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var count = await CountReadingsAsync(conn, sessionId);
-        SessionClock? clock;
-        lock (_activeSessions) clock = _activeSessions.TryGetValue(sessionId, out var active) ? active.Clock : null;
-        clock ??= new SessionClock(_time);
+        var clock = _dataBus.Clock;
+        ActiveSession? active;
+        lock (_activeSessions) active = _activeSessions.GetValueOrDefault(sessionId);
         var endedAt = stoppedAtUtc?.ToUniversalTime() ?? clock.UtcNow;
         if (await LastReadingAsync(conn, sessionId) is { } last && last > endedAt) endedAt = last;
-        if (endedAt > clock.LatestUtc) endedAt = clock.UtcNow; // 设备时间可能超前于电脑时间
+        if (endedAt > (active is null ? clock.UtcNow : clock.LatestUtc(active.Clock))) endedAt = clock.UtcNow; // 设备时间可能超前于电脑时间
         if (await StartedAtAsync(conn, sessionId) is { } startedAt && endedAt < startedAt) endedAt = startedAt;
 
         const string sql = """
@@ -168,6 +172,9 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         lock (_writeLock) (waited, _drainWaited) = (_drainWaited, TimeSpan.Zero);
         await _dbInit.WriteTurns.WriteSessionEndAsync((conn, tx) => conn.ExecuteAsync(sql, row, tx), waited);
 
+        // 此时数据库刚写入成功，补写之前没写成的跳变记录；仍不成功也照常结束。
+        if (HasUnsavedClockJumps()) await SaveClockJumpsAsync();
+
         // 结束信息已提交才释放；失败时继续持有，其他实例仍不能删除。
         lock (_activeSessions)
         {
@@ -175,6 +182,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             {
                 ended.Hold.DeleteFileOnRelease = true;
                 ended.Hold.Dispose();
+                clock.EndSession(); // 之后的新会话从当时的系统时间开始
             }
         }
 
@@ -316,6 +324,9 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         var rows = await conn.QueryAsync(sql);
         var sessions = new List<SessionInfo>();
+        var clockJumps = (await conn.QueryAsync<(string SessionId, string OccurredAt, double ChangeSeconds)>(
+                "SELECT session_id, occurred_at, change_seconds FROM session_clock_events ORDER BY id"))
+            .ToLookup(e => e.SessionId, e => new ClockJump(ParseUtc(e.OccurredAt), TimeSpan.FromSeconds(e.ChangeSeconds)));
 
         foreach (var row in rows)
         {
@@ -323,6 +334,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             // 不在这里统计条数：大库中每个未结束的会话都要扫描整段索引，开始采集前的列表刷新也会变慢。
             session.IsCollecting = session.EndedAt == null && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
             session.IsDeleting = session.IsDeletionPending && DatabaseLocks.IsSessionHeld(_dbInit.DatabasePath, session.Id);
+            // 停止接收之后、保存完成之前才调整的，不属于采集途中。
+            session.ClockJumps = clockJumps[session.Id].Where(jump => session.EndedAtUtc is not { } end || jump.AtUtc <= end).ToArray();
             sessions.Add(session);
         }
 
@@ -445,10 +458,12 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             {
                 var startedAt = (await StartedAtAsync(conn, sessionId, tx))!.Value;
                 // 真实结束时刻已不可知，取最后一条读数；设备时间可能偏离电脑时间，限制在开始与现在之间。
-                // 现在比会话开始还早，说明电脑时间在开始之后被往回调过，不能用它限制。
+                // 采集途中往回调过，或现在比会话开始还早，说明现在的时间可能比读数时间慢，不能用它限制。
                 var ended = await LastReadingAsync(conn, sessionId, tx) ?? startedAt;
-                var now = _time.GetUtcNow().UtcDateTime;
-                if (ended > now && now >= startedAt) ended = now;
+                var now = _dataBus.Clock.UtcNow;
+                var movedBack = await conn.ExecuteScalarAsync<long>(
+                    "SELECT EXISTS(SELECT 1 FROM session_clock_events WHERE session_id = @sessionId AND change_seconds < 0)", new { sessionId }, tx) != 0;
+                if (ended > now && now >= startedAt && !movedBack) ended = now;
                 if (ended < startedAt) ended = startedAt;
                 await conn.ExecuteAsync(
                     "UPDATE sessions SET ended_at = @endedAt, total_readings = @count WHERE id = @sessionId",
@@ -704,6 +719,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                     }
                     batch.Completion.TrySetResult();
                     _dbInit.WriteTurns.NotifyWritten();
+                    if (ShouldRetryClockJumps()) _ = SaveClockJumpsAsync();
                 }
                 catch (Exception ex)
                 {
@@ -1079,6 +1095,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             _writeChannel.Writer.Complete();
         }
         _consumerTask.GetAwaiter().GetResult();
+        StopSavingClockJumps();
         // 未结束的会话保留锁文件，下次可识别为“未正常结束”。
         lock (_activeSessions)
         {

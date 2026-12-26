@@ -35,7 +35,8 @@ public sealed class ChartSampleBuffer
     private readonly CircularBuffer<double> _times;
     private CircularBuffer<double>[] _display = [];
     private CircularBuffer<double>[] _raw = [];
-    private DateTime _startUtc;
+    private DateTime _startUtc, _lastUtc;
+    private double _lastStep;
     private ChartChannelLayout _layout = ChartChannelLayout.Empty;
     private long _version;
 
@@ -82,6 +83,7 @@ public sealed class ChartSampleBuffer
     /// <see cref="MagnetometerReading.OriginalChannelValues"/>（未校正时与显示值相同），读数缺的通道补 NaN。
     /// 读数的通道多于当前布局（读数先于采集开始事件到达，或实际通道数多于协议）时，新通道先补 NaN 到与时间轴等长，
     /// 布局扩展到读数的通道数（名称补 CHn，单位留空），并返回 true。
+    /// 读数时间倒退时（设备自己的时钟被往回调）新开一段：横轴接着上一段的末尾继续，不会倒退；读数本身不变。
     /// </summary>
     public bool Append(MagnetometerReading reading)
     {
@@ -89,7 +91,11 @@ public sealed class ChartSampleBuffer
         {
             // 按 UTC 计算经过时间：钟面时间在夏令时切换时会回退或跳过一小时。
             var utc = reading.TimestampUtc;
-            if (_times.Count == 0) _startUtc = utc;
+            if (_times.Count == 0) (_startUtc, _lastUtc, _lastStep) = (utc, utc, 0);
+            // 两段之间留出与上一条读数相同的间隔，最多 1 秒。
+            if (utc < _lastUtc) _startUtc = utc - (_lastUtc - _startUtc) - TimeSpan.FromSeconds(Math.Min(_lastStep, 1));
+            else _lastStep = (utc - _lastUtc).TotalSeconds;
+            _lastUtc = utc;
             var elapsed = (utc - _startUtc).TotalSeconds;
             int needed = reading.ChannelValues.Length;
             if (needed > _display.Length)

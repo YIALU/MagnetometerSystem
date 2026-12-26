@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Protocol;
 
@@ -22,22 +23,22 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
     private const int MaxFrameLength = 131072;
     // 留出一次 TCP 读取（16 KiB）的余量：最长的帧跨块时也不必扩容。
     private readonly ByteRingBuffer _ring = new(MaxFrameLength + 16 * 1024);
-    private readonly TimeProvider _timeProvider;
+    private readonly AcquisitionClock _clock;
     private DateTime _receivedAtUtc;
 
     private static readonly byte[] AckTail = Encoding.ASCII.GetBytes("\nack\n");
 
-    public Ctmbs3X2000Parser(ProtocolConfig config, TimeProvider? timeProvider = null)
+    public Ctmbs3X2000Parser(ProtocolConfig config, AcquisitionClock? clock = null)
     {
         // 配置保留以备将来按通道命名/缩放；当前帧格式由协议固定，无须读取 Segments。
         _ = config;
-        _timeProvider = timeProvider ?? TimeProvider.System;
+        _clock = clock ?? new AcquisitionClock();
     }
 
     public void Feed(byte[] data, int offset, int count)
     {
         if (count <= 0) return;
-        _receivedAtUtc = _timeProvider.GetUtcNow().UtcDateTime;
+        _receivedAtUtc = _clock.UtcNow;
         // 取尽后最多剩一个不完整的帧，再加本次数据即为所需空间，因此不论怎样拆块都不会丢合法帧。
         // 剩余超过一帧说明它不可能成帧，或调用方没有取数：丢弃旧数据，内存占用不超过一帧加一次收包。
         if (_ring.Count > MaxFrameLength)

@@ -1,4 +1,5 @@
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Storage;
 
@@ -103,6 +104,9 @@ public class SessionInfo
 
     /// <summary>会话时长，按 UTC 时刻计算（跨夏令时切换不多也不少一小时）；未结束为 null。</summary>
     public TimeSpan? Duration => EndedAtUtc is { } end ? end - StartedAtUtc : null;
+
+    /// <summary>采集途中电脑时钟被调整的记录，按先后排列；读数时间已保持连续。没有调整过，或由不记录的旧版本采集时为空。</summary>
+    public IReadOnlyList<ClockJump> ClockJumps { get; set; } = [];
 
     public SensorType SensorType { get; set; }
     /// <summary>连接时记录的标称采样率，不代表设备实际输出频率；回放使用读数时间戳。</summary>

@@ -58,9 +58,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     // 拟合样本连同单位、来源与代号：实时采集、导入文件和会话都填充这一份。换一批时代号加一，旧批次的回调与计算不能混入。
     private readonly CalibrationSampleSet _samples = new();
-    private readonly CalibrationRawCsvRecorder _rawRecorder = new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MagnetometerSystem", "statistics", "calibration_raw"));
+    private readonly CalibrationRawCsvRecorder _rawRecorder;
     private readonly LiveCalibrationCollector _collector;
 
     /// <summary>导入 CSV 时数值的磁场单位（不自动猜测或换算）；实时采集与会话导入按协议通道单位自动设置。</summary>
@@ -237,6 +235,9 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         _dataBus = dataBus;
         _storageService = storageService;
         _dialogs = dialogs ?? new WpfDialogService();
+        _rawRecorder = new CalibrationRawCsvRecorder(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MagnetometerSystem", "statistics", "calibration_raw"), dataBus.Clock);
         Library = new CalibrationLibraryViewModel(calibrationRepository, _dialogs);
         Fitting = new FittingChannelSelectorViewModel(CurrentFittingSource, () => FittingGroups);
         Fitting.Changed += UpdateStepNavigation;

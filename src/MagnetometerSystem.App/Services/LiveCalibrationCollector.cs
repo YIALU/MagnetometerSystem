@@ -287,7 +287,7 @@ public sealed class LiveCalibrationCollector : IDisposable
             var map = plan.Map;
             int n = map.Length, validCount = 0;
             var sums = new double[n];
-            DateTime lastTs = DateTime.Now;
+            DateTime lastTs = _dataBus.Clock.Now;
             foreach (var r in _recentReadings)
             {
                 if (r.ChannelValues.Length != plan.LayoutUnits.Count) continue;

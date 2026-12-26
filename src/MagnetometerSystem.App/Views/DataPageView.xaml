@@ -138,6 +138,10 @@
                                     <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource InfoValue}" Text="{Binding Selected.Notes, TargetNullValue=—}"/>
                                 </Grid>
 
+                                <!-- 采集途中调过电脑时间 -->
+                                <TextBlock x:Name="ClockJumpLine" Text="{Binding SelectedClockJumpText}" Foreground="{DynamicResource Ink2Brush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                                           Visibility="{Binding SelectedClockJumpText, Converter={StaticResource NullToCollapsed}}"/>
+
                                 <!-- 回放 -->
                                 <Border Style="{StaticResource Callout}" Margin="0,0,0,18">
                                     <DockPanel>
