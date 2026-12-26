@@ -436,6 +436,8 @@ public class ShutdownUpdateTests
         public async ValueTask DisposeAsync()
         {
             Settings.ReleaseSave.TrySetResult();
+            // 断言在占用期间失败时读数还没有保存：先重试写入，不用清理错误盖住断言，也不留下窗口影响其他测试。
+            if (Storage.WriteStatus.LastError != null) await Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
             await Main.ConnectionVM.StopAcquisitionAsync();
             Dialog.Close();
             Window.DataContext = null;

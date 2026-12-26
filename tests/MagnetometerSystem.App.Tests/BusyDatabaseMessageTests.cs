@@ -241,16 +241,20 @@ public class BusyDatabaseMessageTests
             await connection.ExecuteAsync(sql);
         }
 
-        public ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
             Main.OrthoCalibVM.Cleanup();
             Main.DeviceCommandVM.Dispose();
             Main.HistoryPlaybackVM.Dispose();
             Main.RealtimeChartVM.Dispose();
             Storage.Dispose();
-            SqliteConnection.ClearAllPools();
-            foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(_path + suffix);
-            return ValueTask.CompletedTask;
+            // 断言失败时可能还有排队的设置写入；等它们结束再删除，不用清理错误盖住断言。
+            for (var until = DateTime.UtcNow.AddSeconds(10); ;)
+            {
+                SqliteConnection.ClearAllPools();
+                try { foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(_path + suffix); break; }
+                catch (IOException) when (DateTime.UtcNow < until) { await Task.Delay(50); }
+            }
         }
     }
 }
