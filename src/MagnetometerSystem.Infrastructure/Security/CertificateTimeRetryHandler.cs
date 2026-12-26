@@ -23,7 +23,6 @@ public sealed class CertificateTimeRetryHandler : DelegatingHandler
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        if (_time is not null) return await base.SendAsync(request, ct).ConfigureAwait(false); // 尚未实现
         var (uri, method, content) = (request.RequestUri, request.Method, request.Content);
         try { return await base.SendAsync(request, ct).ConfigureAwait(false); }
         // 跳转会换掉请求地址。带正文的请求跳转过，说明正文已经发给了前一个网站，不能再发一遍。

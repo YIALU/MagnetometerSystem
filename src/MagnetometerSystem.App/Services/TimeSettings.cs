@@ -17,7 +17,7 @@ internal static class TimeSettings
     public const string SiteCertificateHint = "网站的证书已过期或尚未生效，这是网站的问题，请稍后重试。";
 
     public static string Hint(CertificateDateProblem problem) =>
-        CertificateDateHint; // 尚未实现
+        problem == CertificateDateProblem.SiteCertificate ? SiteCertificateHint : CertificateDateHint;
 
     /// <summary>测试可替换，避免真的打开系统设置。</summary>
     internal static Action<string> Launch { get; set; } = uri => Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true });

@@ -45,7 +45,7 @@ public sealed class TrustedTimeSource
     /// <summary>现在的时间；不足两个独立的网站互相印证时为 null。同时调用时共用一次核对，取消只影响自己。</summary>
     public async Task<DateTimeOffset?> GetUtcNowAsync(CancellationToken ct = default)
     {
-        if (_time is not null) return null; // 尚未实现
+        if (_builtUtc is null) return null;
         Task asking;
         lock (_gate)
         {
@@ -98,7 +98,6 @@ public sealed class TrustedTimeSource
     /// </summary>
     internal static DateTimeOffset? Agree(IEnumerable<SiteTime> answers, DateTime builtUtc)
     {
-        if (builtUtc.Year > 1) return null; // 尚未实现
         var sites = answers.Where(a => a.Utc.UtcDateTime >= builtUtc).OrderBy(a => a.Utc).ToArray();
         var groups = sites.Select((first, i) => sites.Skip(i).TakeWhile(s => s.Utc - first.Utc <= Agreement).ToArray())
             .Where(g => g.Any(a => g.Any(b => a.Issuer != b.Issuer && a.Root != b.Root))).ToArray();
