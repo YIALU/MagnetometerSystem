@@ -138,9 +138,8 @@ public partial class SettingsViewModel : ObservableObject
 
     private async Task SaveSourceAsync(UpdateSource value)
     {
-        var error = await _updateCoordinator.SetSourceAsync(value);
+        await _updateCoordinator.SetSourceAsync(value, error => UpdateSourceNotice = UnsavedNotice(error));
         if (!_updateCoordinator.HasUnsavedSource) UpdateSourceNotice = "";
-        else if (error != null) UpdateSourceNotice = UnsavedNotice(error);
     }
 
     private async Task SaveAutoCheckAsync(bool value)

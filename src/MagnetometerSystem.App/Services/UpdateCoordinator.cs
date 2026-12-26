@@ -132,10 +132,12 @@ public sealed class UpdateCoordinator
     public bool HasUnsavedSource => _unsavedSource != null;
     public bool HasUnsavedAutoCheck => _unsavedAutoCheck != null;
 
-    /// <summary>切换平台并保存。没有写入时返回原因；选择仍在本次运行中生效，退出前再保存一次。</summary>
-    public async Task<Exception?> SetSourceAsync(UpdateSource source)
+    /// <summary>
+    /// 切换平台并保存。没有写入时立即用 <paramref name="saveFailed"/> 说明原因，不等后面清除旧平台的记录（占用时还要十几秒）；
+    /// 选择仍在本次运行中生效，之后再补存。
+    /// </summary>
+    public async Task SetSourceAsync(UpdateSource source, Action<Exception>? saveFailed = null)
     {
-        Exception? error = null;
         if (!Enum.IsDefined(source)) throw new ArgumentOutOfRangeException(nameof(source));
         var request = Interlocked.Increment(ref _sourceRequests);
         _unsavedSource = source;
@@ -144,7 +146,7 @@ public sealed class UpdateCoordinator
         await _checkGate.WaitAsync();
         try
         {
-            if (request != Volatile.Read(ref _sourceRequests)) return null; // 等待期间又换了平台，以最后一次为准
+            if (request != Volatile.Read(ref _sourceRequests)) return; // 等待期间又换了平台，以最后一次为准
             var changed = false;
             var hadUpdate = false;
             await _sourceGate.WaitAsync();
@@ -169,11 +171,14 @@ public sealed class UpdateCoordinator
                 await _preferences.SetPreferenceAsync(KeySource, source.ToString());
                 if (request == Volatile.Read(ref _sourceRequests)) _unsavedSource = null;
             }
-            catch (Exception ex) { Log.Warning(ex, "保存更新平台失败"); error = ex; }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "保存更新平台失败");
+                if (request == Volatile.Read(ref _sourceRequests)) saveFailed?.Invoke(ex);
+            }
             finally { _sourceGate.Release(); }
 
             if (changed) await InvalidateKnownUpdateAsync(hadUpdate);
-            return error;
         }
         finally { _checkGate.Release(); }
     }
