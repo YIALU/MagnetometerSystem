@@ -550,6 +550,29 @@ public class UpdateStartupTests
     }
 
     [Fact]
+    public async Task ExitWhileAnEarlierSwitchIsStillWaiting_SavesTheLastSelectedSource()
+    {
+        var stored = new Preferences();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 第一次切换已写入平台，正在清除旧平台的记录；之后又连换两次，都还在等它。
+        var slow = new BlockingSetPreferences(stored, UpdateCoordinator.KeyKnownUpdate, release.Task);
+        var coordinator = new UpdateCoordinator(new RecordingService(), slow);
+        var first = coordinator.SetSourceAsync(UpdateSource.GitHub);
+        await slow.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        var second = coordinator.SetSourceAsync(UpdateSource.Automatic);
+        var third = coordinator.SetSourceAsync(UpdateSource.Gitee);
+        Assert.Equal("GitHub", await stored.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
+
+        await coordinator.SavePendingSourceAsync().WaitAsync(TimeSpan.FromSeconds(15)); // 不等前面的切换
+        Assert.Equal("Gitee", await stored.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
+
+        release.SetResult();
+        await Task.WhenAll(first, second, third).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal("Gitee", await stored.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
+        Assert.Equal(UpdateSource.Gitee, await coordinator.GetSourceAsync());
+    }
+
+    [Fact]
     public async Task PromptCooldownLoadsEvenWhenAutoCheckDisabledAtStartup()
     {
         var preferences = new Preferences();

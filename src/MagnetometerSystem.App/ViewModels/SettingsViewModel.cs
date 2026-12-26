@@ -92,6 +92,9 @@ public partial class SettingsViewModel : ObservableObject
         if (!_suppressUpdatePreferenceWrite) _ = _updateCoordinator.SetSourceAsync(value);
     }
 
+    /// <summary>退出前保存还没有写入的更新平台选择。</summary>
+    internal Task SavePendingUpdateSourceAsync() => _updateCoordinator.SavePendingSourceAsync();
+
     /// <summary>加载阶段给属性赋值不应触发回写。</summary>
     private bool _suppressUpdatePreferenceWrite;
 

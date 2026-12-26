@@ -106,14 +106,31 @@ public sealed class UpdateCoordinator
         finally { _sourceGate.Release(); }
     }
 
+    private int _sourceRequests;
+    private UpdateSource? _unsavedSource;
+
+    /// <summary>
+    /// 退出前保存还没有写入的平台选择。切换可能在等数据库或联网检查，退出时不等它们，直接写入最后一次选择；
+    /// 旧平台的记录由下次启动按平台核对后清除。
+    /// </summary>
+    public async Task SavePendingSourceAsync()
+    {
+        if (_unsavedSource is not { } source) return;
+        try { await _preferences.SetPreferenceAsync(KeySource, source.ToString()); }
+        catch (Exception ex) { Log.Warning(ex, "退出前保存更新平台失败"); }
+    }
+
     public async Task SetSourceAsync(UpdateSource source)
     {
         if (!Enum.IsDefined(source)) throw new ArgumentOutOfRangeException(nameof(source));
+        var request = Interlocked.Increment(ref _sourceRequests);
+        _unsavedSource = source;
         // 等进行中的检查写完、且切换和清缓存做完之前不让新检查开始，
         // 旧平台的结果不会在清除之后写回，新平台的结果也不会被清掉。
         await _checkGate.WaitAsync();
         try
         {
+            if (request != Volatile.Read(ref _sourceRequests)) return; // 等待期间又换了平台，以最后一次为准
             var changed = false;
             var hadUpdate = false;
             await _sourceGate.WaitAsync();
@@ -136,6 +153,7 @@ public sealed class UpdateCoordinator
                 _updateService.Options.PreferredSource = source;
                 _sourceLoaded = true;
                 await _preferences.SetPreferenceAsync(KeySource, source.ToString());
+                if (request == Volatile.Read(ref _sourceRequests)) _unsavedSource = null;
             }
             catch (Exception ex) { Log.Warning(ex, "保存更新平台失败"); }
             finally { _sourceGate.Release(); }

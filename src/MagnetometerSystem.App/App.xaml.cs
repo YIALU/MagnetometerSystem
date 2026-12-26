@@ -259,6 +259,7 @@ public partial class App : Application
         }
         await mainVm.DeviceCommandVM.WaitForCatalogSavesAsync();
         await mainVm.SessionListVM.WaitForEditsAsync();
+        await mainVm.SettingsVM.SavePendingUpdateSourceAsync();
         await SaveCurrentSettingsAsync(mainVm, configService);
     }
 
