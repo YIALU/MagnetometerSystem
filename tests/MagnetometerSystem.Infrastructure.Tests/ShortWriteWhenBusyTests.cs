@@ -72,6 +72,36 @@ public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CalibrationWrites_WaitForAnotherProgramToo()
+    {
+        var calibration = new SqliteCalibrationRepository(_database);
+        await calibration.SaveOrthogonalityProfileAsync(new OrthogonalityParams { Id = "old", Name = "旧", Unit = "nT" });
+        await calibration.SaveCalibrationProfileAsync(new CalibrationParams { Id = "old", Name = "旧" });
+        var record = new OrthogonalityCalibrationRecord { DeviceId = "探头", SessionId = "s", MatrixJson = "[]", CreatedAt = DateTime.UtcNow };
+        var first = await calibration.SaveOrthogonalityCalibrationAsync(record);
+        Task<int> second;
+        Task[] writes;
+        using (Occupy())
+        {
+            writes =
+            [
+                Task.Run(() => calibration.SaveOrthogonalityProfileAsync(new OrthogonalityParams { Id = "new", Name = "新", Unit = "nT" })),
+                Task.Run(() => calibration.DeleteOrthogonalityProfileAsync("old")),
+                Task.Run(() => calibration.SaveCalibrationProfileAsync(new CalibrationParams { Id = "new", Name = "新" })),
+                Task.Run(() => calibration.DeleteCalibrationProfileAsync("old")),
+                second = Task.Run(() => calibration.SaveOrthogonalityCalibrationAsync(record)),
+            ];
+            await Task.Delay(3000); // 连接自带的等待上限是 2 秒
+        }
+        await Task.WhenAll(writes);
+
+        Assert.Equal("新", Assert.Single(await calibration.GetOrthogonalityProfilesAsync()).Name);
+        Assert.Equal("新", Assert.Single(await calibration.GetCalibrationProfilesAsync()).Name);
+        Assert.Equal(first + 1, await second);
+        Assert.Equal(2, (await calibration.GetOrthogonalityHistoryAsync("探头")).Count);
+    }
+
+    [Fact]
     public async Task ShortWrites_ReturnToTheCallerWhileWaiting_AndKeepTheirOrder()
     {
         var session = await StartAsync();

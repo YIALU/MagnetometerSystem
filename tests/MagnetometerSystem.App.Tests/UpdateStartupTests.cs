@@ -563,7 +563,7 @@ public class UpdateStartupTests
         var third = coordinator.SetSourceAsync(UpdateSource.Gitee);
         Assert.Equal("GitHub", await stored.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
 
-        await coordinator.SavePendingSourceAsync().WaitAsync(TimeSpan.FromSeconds(15)); // 不等前面的切换
+        await coordinator.SavePendingAsync().WaitAsync(TimeSpan.FromSeconds(15)); // 不等前面的切换
         Assert.Equal("Gitee", await stored.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
 
         release.SetResult();

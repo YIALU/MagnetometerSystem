@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Processing;
 using MagnetometerSystem.Core.Storage;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -105,7 +106,7 @@ public partial class AnalysisViewModel : ObservableObject
                 Sessions.Add(s);
             SelectedSession = Sessions.FirstOrDefault(s => s.Id == keep) ?? Sessions.FirstOrDefault();
         }
-        catch (Exception ex) { Report($"读取会话列表失败：{ex.Message}", true); }
+        catch (Exception ex) { Report($"读取会话列表失败：{DatabaseErrorText.Describe(ex)}", true); }
     }
 
     partial void OnSelectedSessionChanged(SessionInfo? value)
@@ -226,7 +227,7 @@ public partial class AnalysisViewModel : ObservableObject
             Report($"已分析 {times.Count:N0} 个时间点，{rows.Length} 个通道。{(processedOnly > 0 ? "注意：" + DescribeProcessedOnly(processedOnly) : "")}", false);
         }
         catch (OperationCanceledException) { Report("已取消分析。", false); }
-        catch (Exception ex) { Report($"分析失败：{ex.Message}", true); }
+        catch (Exception ex) { Report($"分析失败：{DatabaseErrorText.Describe(ex)}", true); }
         finally
         {
             IsBusy = false;

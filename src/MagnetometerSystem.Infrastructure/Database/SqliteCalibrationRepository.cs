@@ -18,6 +18,10 @@ public class SqliteCalibrationRepository : ICalibrationRepository
         _dbInit = dbInit;
     }
 
+    /// <summary>与其他设置一样参加短写入轮次：数据库正忙时等到写入为止，仍写不进去才报原始错误。</summary>
+    private Task WriteAsync(string sql, object row) =>
+        _dbInit.WriteTurns.WriteShortAsync((conn, tx) => conn.ExecuteAsync(sql, row, tx));
+
     // === 正交度配置 ===
 
     public async Task SaveOrthogonalityProfileAsync(OrthogonalityParams profile)
@@ -37,9 +41,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
              @ResidualMean, @ResidualStd, @SampleCount, @Notes)
             """;
 
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
-        await conn.ExecuteAsync(sql, new
+        await WriteAsync(sql, new
         {
             profile.Id,
             profile.Name,
@@ -93,9 +95,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
     {
         const string sql = "DELETE FROM orthogonality_profiles WHERE id = @Id";
 
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
-        await conn.ExecuteAsync(sql, new { Id = id });
+        await WriteAsync(sql, new { Id = id });
     }
 
     // === 通用校准配置 ===
@@ -111,9 +111,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
              @OffsetValues, @GainValues, @Notes)
             """;
 
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
-        await conn.ExecuteAsync(sql, new
+        await WriteAsync(sql, new
         {
             profile.Id,
             profile.Name,
@@ -145,9 +143,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
     {
         const string sql = "DELETE FROM calibration_profiles WHERE id = @Id";
 
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
-        await conn.ExecuteAsync(sql, new { Id = id });
+        await WriteAsync(sql, new { Id = id });
     }
 
     // === 私有映射方法 ===
@@ -201,9 +197,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             SELECT last_insert_rowid();
             """;
 
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
-        return await conn.ExecuteScalarAsync<int>(sql, new
+        var row = new
         {
             record.DeviceId,
             record.SessionId,
@@ -211,7 +205,8 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             CreatedAt = record.CreatedAt.ToString("O"),
             record.Operator,
             record.Notes
-        });
+        };
+        return await _dbInit.WriteTurns.WriteShortAsync((conn, tx) => conn.ExecuteScalarAsync<int>(sql, row, tx));
     }
 
     public async Task<List<OrthogonalityCalibrationRecord>> GetOrthogonalityHistoryAsync(string deviceId)

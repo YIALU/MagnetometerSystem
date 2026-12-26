@@ -54,11 +54,11 @@
                             <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
                             <TextBlock Text="绘图刷新率" Style="{StaticResource RowLabel}"/>
                             <StackPanel Grid.Column="1" Margin="0,0,0,14">
-                                <StackPanel Orientation="Horizontal">
-                                    <ComboBox Width="110" ItemsSource="{Binding RefreshRateOptions}" SelectedItem="{Binding ChartRefreshRate}">
+                                <DockPanel>
+                                    <ComboBox DockPanel.Dock="Left" Width="110" VerticalAlignment="Top" ItemsSource="{Binding RefreshRateOptions}" SelectedItem="{Binding ChartRefreshRate}">
                                         <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding StringFormat={}{0} Hz}"/></DataTemplate></ComboBox.ItemTemplate>
                                     </ComboBox>
-                                    <TextBlock Text="{Binding StatusMessage}" VerticalAlignment="Center" Margin="10,0,0,0">
+                                    <TextBlock Text="{Binding StatusMessage}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="10,0,0,0">
                                         <TextBlock.Style>
                                             <Style TargetType="TextBlock">
                                                 <Setter Property="Foreground" Value="{DynamicResource OkBrush}"/>
@@ -70,7 +70,7 @@
                                             </Style>
                                         </TextBlock.Style>
                                     </TextBlock>
-                                </StackPanel>
+                                </DockPanel>
                                 <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0" Text="只决定曲线多久重绘一次，与设备输出频率、标称采样率无关。修改后立即生效。"/>
                             </StackPanel>
                             <TextBlock Grid.Row="1" Text="曲线缓存" Style="{StaticResource RowLabel}" Margin="0,0,16,0"/>

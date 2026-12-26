@@ -116,6 +116,24 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
         Assert.False(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
     }
 
+    [Theory]
+    [InlineData(-10, -60, -10)] // 停收后过了一阵才保存成功：记停收的时间
+    [InlineData(-60, -10, -10)] // 不早于最后一条读数
+    [InlineData(-10, 3600, 0)]  // 设备时间超前：不晚于现在
+    [InlineData(null, -60, 0)]  // 没有给出停收时间：现在，与以前相同
+    public async Task EndedAt_IsWhenAcquisitionStopped(int? stopped, int reading, int expected)
+    {
+        await StartAsync();
+        var now = DateTime.UtcNow;
+        await _storage.SaveReadingsAsync([new MagnetometerReading
+            { SessionId = _session, Timestamp = now.AddSeconds(reading), SensorType = SensorType.Generic, ChannelValues = [0] }]);
+        await _storage.EndSessionAsync(_session, stopped is { } s ? now.AddSeconds(s) : null);
+
+        var ended = Assert.Single(await _storage.GetSessionsAsync()).EndedAtUtc!.Value;
+        if (expected == 0) Assert.InRange(ended, now, DateTime.UtcNow);
+        else Assert.InRange(ended, now.AddSeconds(expected).AddMilliseconds(-2), now.AddSeconds(expected).AddMilliseconds(2));
+    }
+
     [Fact]
     public async Task ShortWrites_GetTheirTurnWhileTheLiveSaveIsWaiting()
     {

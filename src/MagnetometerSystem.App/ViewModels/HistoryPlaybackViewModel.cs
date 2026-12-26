@@ -9,6 +9,7 @@ using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -251,7 +252,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
             LoadedSession = null;
             TotalReadings = 0;
             CurrentTime = TotalDuration = ElapsedTime = "";
-            StatusMessage = $"加载失败：{ex.Message}";
+            StatusMessage = $"加载失败：{DatabaseErrorText.Describe(ex)}";
             State = PlaybackState.Ready;
         }
         finally

@@ -89,11 +89,26 @@ public partial class SettingsViewModel : ObservableObject
 
     partial void OnUpdateSourceChanged(UpdateSource value)
     {
-        if (!_suppressUpdatePreferenceWrite) _ = _updateCoordinator.SetSourceAsync(value);
+        if (!_suppressUpdatePreferenceWrite) _ = ReportUpdateChoiceAsync("更新平台", _updateCoordinator.SetSourceAsync(value));
     }
 
-    /// <summary>退出前保存还没有写入的更新平台选择。</summary>
-    internal Task SavePendingUpdateSourceAsync() => _updateCoordinator.SavePendingSourceAsync();
+    /// <summary>退出前保存还没有写入的更新设置。</summary>
+    internal Task SavePendingUpdateChoicesAsync() => _updateCoordinator.SavePendingAsync();
+
+    /// <summary>没有写入时说明原因。选择仍然生效，退出时再保存，因此不把界面改回旧值。</summary>
+    private async Task ReportUpdateChoiceAsync(string name, Task<Exception?> saving)
+    {
+        if (await saving is { } error)
+        {
+            StatusMessage = $"{name}已生效，但没有保存，退出软件时会再保存一次。原因：{DatabaseErrorText.Describe(error)}";
+            IsStatusError = true;
+        }
+        else if (IsStatusError && StatusMessage.StartsWith(name)) // 重新选择后已保存
+        {
+            StatusMessage = "";
+            IsStatusError = false;
+        }
+    }
 
     /// <summary>加载阶段给属性赋值不应触发回写。</summary>
     private bool _suppressUpdatePreferenceWrite;
@@ -101,7 +116,7 @@ public partial class SettingsViewModel : ObservableObject
     partial void OnAutoCheckUpdateEnabledChanged(bool value)
     {
         if (_suppressUpdatePreferenceWrite) return;
-        _ = _updateCoordinator.SetAutoCheckEnabledAsync(value);
+        _ = ReportUpdateChoiceAsync("“启动时检查”", _updateCoordinator.SetAutoCheckEnabledAsync(value));
     }
 
     // ---- 状态 ----
@@ -158,7 +173,9 @@ public partial class SettingsViewModel : ObservableObject
         catch (Exception ex)
         {
             Log.Warning(ex, "保存设置失败");
-            StatusMessage = "设置未能保存，请检查磁盘空间和保存位置后重试。";
+            StatusMessage = DatabaseErrorText.IsBusy(ex)
+                ? $"绘图刷新率已生效，但没有保存，退出软件时会再保存一次。原因：{DatabaseErrorText.Describe(ex)}"
+                : "设置未能保存，请检查磁盘空间和保存位置后重试。";
             IsStatusError = true;
         }
     }

@@ -4,6 +4,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -89,7 +90,7 @@ public partial class SensorCalibrationViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            SetStatus($"加载失败: {ex.Message}", isError: true);
+            SetStatus($"加载失败: {DatabaseErrorText.Describe(ex)}", isError: true);
         }
     }
 
@@ -176,7 +177,7 @@ public partial class SensorCalibrationViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            SetStatus($"保存失败: {ex.Message}", isError: true);
+            SetStatus($"保存失败: {DatabaseErrorText.Describe(ex)}", isError: true);
         }
     }
 
@@ -203,7 +204,7 @@ public partial class SensorCalibrationViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            SetStatus($"删除失败: {ex.Message}", isError: true);
+            SetStatus($"删除失败: {DatabaseErrorText.Describe(ex)}", isError: true);
         }
     }
 

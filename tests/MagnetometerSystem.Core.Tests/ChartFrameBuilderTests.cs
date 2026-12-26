@@ -135,6 +135,17 @@ public class ChartFrameBuilderTests
     }
 
     [Fact]
+    public void MultiPlotSkipsOnlyTheChannelThatTheDataDoesNotHave()
+    {
+        // 拖动排序后，编号超出当前通道数的通道可能排在正常通道前面。
+        var missing = new ChannelDisplayConfig { Name = "旧通道", ChannelIndex = 3, Unit = "nT" };
+
+        var frame = Builder().Build(Window(), Axes, Display(multiPlot: true), [missing, .. ReorderedChannels()], []);
+
+        Assert.Equal(new[] { "温度 (°C)", "X (nT)", "Y (µT)" }, frame.Panels.Select(p => p.AxisLabel));
+    }
+
+    [Fact]
     public void DownsamplingThinsTheCurveButWindowStatisticsUseEveryDisplayedPoint()
     {
         var times = Enumerable.Range(0, 100).Select(i => (double)i).ToArray();

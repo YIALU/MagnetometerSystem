@@ -13,8 +13,11 @@ public interface IDataStorageService
     /// <summary>开始新的采集会话</summary>
     Task<string> StartSessionAsync(string name, SensorConfig sensorConfig, ConnectionConfig connectionConfig);
 
-    /// <summary>结束采集会话</summary>
-    Task EndSessionAsync(string sessionId);
+    /// <summary>
+    /// 结束采集会话。<paramref name="stoppedAtUtc"/> 是采集停止接收的时间，省略时取当前时间；
+    /// 记录的结束时间不早于最后一条读数，也不晚于现在。
+    /// </summary>
+    Task EndSessionAsync(string sessionId, DateTime? stoppedAtUtc = null);
 
     /// <summary>批量入队；返回任务在事务成功提交后完成，失败时抛出并保留待写数据。</summary>
     Task SaveReadingsAsync(IEnumerable<MagnetometerReading> readings);

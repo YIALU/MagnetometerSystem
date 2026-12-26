@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.App.Controls;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
+using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Services;
 
 namespace MagnetometerSystem.App.ViewModels;
@@ -299,7 +300,7 @@ public sealed partial class ManualCalibrationGuideViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"保存手动 48 点设定失败: {ex}");
-            error = $"设定未能保存，本次仍可使用：{ex.Message}";
+            error = $"设定未能保存，本次仍可使用：{DatabaseErrorText.Describe(ex)}";
         }
         if (error == _saveError) return;
         _saveError = error;
