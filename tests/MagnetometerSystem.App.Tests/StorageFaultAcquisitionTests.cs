@@ -481,6 +481,64 @@ public class StorageFaultAcquisitionTests
         await fixture.AssertSessionCompleteAsync(3);
     });
 
+    [Fact]
+    public Task StopThatCannotSave_SaysSo_AndTheSessionEndsWhenAcquisitionStopped() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        var shown = new List<string>();
+        fixture.ConnectionVm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(ConnectionViewModel.StatusMessage)) shown.Add(fixture.ConnectionVm.StatusMessage);
+        };
+        DateTime stopped;
+        using (fixture.OccupyDatabase())
+        {
+            fixture.Transport.Feed("0,0,0\n1,0,0\n");
+            stopped = DateTime.UtcNow;
+            await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null); // 已连接时这个按钮是“停止并断开”
+            for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Storage.WriteStatus.LastError == null && DateTime.UtcNow < until;) await Task.Delay(20);
+            await WpfTestHost.PumpAsync();
+            Assert.DoesNotContain(shown, text => text.Contains("连接失败"));
+            Assert.Contains(shown, text => text.Contains("停止时保存没有完成") && text.Contains("数据仍保留") && text.Contains("重试"));
+            Assert.Contains("占用", fixture.Sessions.StorageError);
+            Assert.DoesNotContain("SQLite", fixture.Sessions.StorageError);
+            Assert.DoesNotContain(shown, text => text.Contains("SQLite"));
+        }
+        Assert.True(DateTime.UtcNow - stopped > TimeSpan.FromSeconds(4)); // 停止约 5 秒后才报告失败
+        await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        await fixture.AssertSessionCompleteAsync(2);
+        Assert.Contains("会话已保存", fixture.ConnectionVm.StatusMessage);
+        Assert.Empty(fixture.ConnectionVm.LastError);
+        var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        var last = (await fixture.Storage.GetReadingsAsync(session.Id)).Max(r => r.Timestamp).ToUniversalTime();
+        Assert.InRange(session.EndedAtUtc!.Value, last, stopped.AddSeconds(3));
+    });
+
+    [Fact]
+    public Task SessionStoppedByASaveFailure_EndsWhenItStoppedAccepting_NotWhenRetried() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        await fixture.ExecuteAsync("CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
+        var fault = new TaskCompletionSource<DateTime>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Bus.AcquisitionFaulted += _ => fault.TrySetResult(DateTime.UtcNow); // 在会话停收之后订阅，最后收到
+        fixture.Transport.Feed("0,0,0\n");
+        var stopped = await fault.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(1500);
+        await WpfTestHost.PumpAsync();
+        Assert.Contains("disk failure", fixture.Sessions.StorageError); // 不是占用：保留原始错误
+        await fixture.ExecuteAsync("DROP TRIGGER refuse;");
+        await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+        await fixture.AssertSessionCompleteAsync(1);
+        var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        var last = (await fixture.Storage.GetReadingsAsync(session.Id)).Max(r => r.Timestamp).ToUniversalTime();
+        Assert.InRange(session.EndedAtUtc!.Value, last, stopped);
+    });
+
     private sealed class Fixture : IAsyncDisposable
     {
         public required DatabaseInitializer Database { get; init; }
