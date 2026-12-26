@@ -1,7 +1,12 @@
 using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using Dapper;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.ViewModels;
+using MagnetometerSystem.App.Views;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
@@ -56,6 +61,77 @@ public class BusyDatabaseMessageTests
         Assert.False(await app.Preferences.GetPreferenceAsync<bool?>(UpdateCoordinator.KeyAutoCheck) ?? true, "关掉的“启动时检查”没有保存");
         Assert.Contains("占用", settings.StatusMessage);
     });
+
+    [Theory]
+    [InlineData(1000, true)]
+    [InlineData(640, false)]
+    public Task UnsavedSettings_AreShownNextToEachSetting_AndSavedOnceTheDatabaseIsWritable(double width, bool byLiveSave) => WpfTestHost.RunAsync(async () =>
+    {
+        await using var app = await RunningApp.StartAsync();
+        var session = await app.Storage.StartSessionAsync("会话", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
+        }, new ConnectionConfig());
+        var settings = app.Main.SettingsVM;
+        var view = new SettingsView { DataContext = settings };
+        var window = new Window { Content = view, Width = width, Height = 900, Left = -10000, Top = -10000, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            window.Show();
+            await WpfTestHost.PumpAsync();
+            using (app.OccupyDatabase())
+            {
+                settings.ChartRefreshRate = 60;
+                settings.AutoCheckUpdateEnabled = false;
+                settings.UpdateSource = UpdateSource.GitHub;
+                // 另发一次同样的写入并等它结束：前面几项此时也已失败。
+                await Assert.ThrowsAsync<SqliteException>(() => app.Preferences.SetPreferenceAsync("after", 1));
+                await Task.Delay(500);
+                window.UpdateLayout();
+
+                var notices = Notices(view);
+                Assert.Equal(3, notices.Count);
+                double Top(FrameworkElement e) => e.TranslatePoint(new Point(), view).Y;
+                var rate = Descendants<ComboBox>(view).Single(c => c.ItemsSource == (object)settings.RefreshRateOptions);
+                var autoCheck = Descendants<ToggleButton>(view).Single(c => c.Content as string == "启动时检查");
+                var source = Descendants<ComboBox>(view).Single(c => c.ItemsSource == (object)settings.UpdateSources);
+                Assert.InRange(Top(notices[0]), Top(rate) - 5, Top(autoCheck) - 60);       // 仍在刷新率那一行
+                Assert.InRange(Top(notices[1]), Top(autoCheck) + 5, Top(source) - 5);     // “启动时检查”下方
+                Assert.InRange(Top(notices[2]), Top(source) + 5, Top(source) + 80);       // 更新平台下方
+                Assert.All(notices, n =>
+                {
+                    Assert.Null(LayoutInformation.GetLayoutClip(n));
+                    Assert.True(n.TranslatePoint(new Point(n.ActualWidth, 0), view).X <= view.ActualWidth, "提示超出了页面右侧");
+                    Assert.Equal(TextTrimming.None, n.TextTrimming);
+                    if (width >= 1000) Assert.True(n.ActualHeight < 30, $"常用宽度下应为一行：{n.Text}");
+                });
+            }
+            // 没有退出，也没有再改这些设置：实时保存或另一项写入成功后补存。
+            if (byLiveSave)
+                await app.Storage.SaveReadingsAsync([new MagnetometerReading
+                    { SessionId = session, Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [1] }]);
+            else await app.Preferences.SetPreferenceAsync("other", 1);
+            await WaitForAsync(() => Notices(view).Count == 0);
+            Assert.Equal(60, (await app.Config.LoadSettingsAsync()).ChartRefreshRate);
+            Assert.Equal("GitHub", await app.Preferences.GetPreferenceAsync<string>(UpdateCoordinator.KeySource));
+            Assert.False(await app.Preferences.GetPreferenceAsync<bool?>(UpdateCoordinator.KeyAutoCheck));
+        }
+        finally { window.Close(); }
+    });
+
+    /// <summary>页面上看得见的占用提示，从上到下。</summary>
+    private static List<TextBlock> Notices(FrameworkElement view) => Descendants<TextBlock>(view)
+        .Where(t => t.IsVisible && t.Text.Contains("占用")).OrderBy(t => t.TranslatePoint(new Point(), view).Y).ToList();
+
+    private static IEnumerable<T> Descendants<T>(DependencyObject root) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) yield return match;
+            foreach (var inner in Descendants<T>(child)) yield return inner;
+        }
+    }
 
     [Theory]
     [InlineData(true)]
@@ -143,7 +219,7 @@ public class BusyDatabaseMessageTests
                 new SessionListViewModel(app.Storage, new CsvExporter(app.Storage), app.Bus, corrector, app.Repository, app.Dialogs),
                 new HistoryPlaybackViewModel(app.Storage, app.Bus, corrector, app.Repository),
                 new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), app.Repository, app.Bus, app.Storage),
-                new SensorCalibrationViewModel(app.Repository), new SettingsViewModel(app.Config, updates),
+                new SensorCalibrationViewModel(app.Repository), new SettingsViewModel(app.Config, updates, database),
                 new DeviceCommandViewModel(app.Bus, app.Config), app.Bus);
             await app.Main.SettingsVM.EnsureLoadedAsync();
             return app;
