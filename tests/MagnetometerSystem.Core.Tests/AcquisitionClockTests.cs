@@ -15,12 +15,13 @@ public class AcquisitionClockTests(ITestOutputHelper output)
     private static readonly TimeSpan Hours8 = TimeSpan.FromHours(8);
     private readonly ManualClock _system = new();
     private readonly List<ClockJump> _jumps = [];
+    private ClockSession _session = null!;
 
     private AcquisitionClock Started()
     {
         var clock = new AcquisitionClock(_system);
         clock.Jumped += _jumps.Add;
-        clock.BeginSession();
+        _session = clock.BeginSession();
         return clock;
     }
 
@@ -98,6 +99,7 @@ public class AcquisitionClockTests(ITestOutputHelper output)
             at.Add(started + elapsed);
             Step();
         }
+        Assert.Equal(_jumps, _session.Jumps);
         Assert.Equal(jumpSeconds.Select(s => TimeSpan.FromSeconds(s)), _jumps.Select(j => j.Change));
         Assert.Equal(at, _jumps.Select(j => j.AtUtc));
     }
@@ -177,13 +179,34 @@ public class AcquisitionClockTests(ITestOutputHelper output)
         Assert.Equal(-Hours8, Assert.Single(_jumps).Change);
     }
 
+    [Theory]
+    [InlineData(5, 0, 5)]  // 一次检查的全部重读都被打断
+    [InlineData(0, 5, 5)]
+    [InlineData(5, 0, 7)]
+    [InlineData(3, 3, 25)] // 接连几次检查都没有可靠的取样
+    public void AJumpDuringUnreliableReadsIsMeasuredExactlyOnceReadsAreReliableAgain(int secondsBefore, int secondsAfter, int times)
+    {
+        var clock = Started();
+        _system.Advance(TimeSpan.FromSeconds(1));
+        _system.Jump(-Hours8);
+        _system.Suspend(TimeSpan.FromSeconds(secondsBefore), TimeSpan.FromSeconds(secondsAfter), times);
+        for (int i = 0; i < 10; i++)
+        {
+            var now = clock.UtcNow;
+            Assert.Equal(_system.UtcNow + Hours8, now);
+            _system.Advance(TimeSpan.FromSeconds(1));
+        }
+        Assert.Equal(-Hours8, Assert.Single(_jumps).Change);
+    }
+
     [Fact]
     public void ANewSessionStartsFromTheCorrectedSystemTime()
     {
         var clock = Started();
         _system.Jump(Hours8); // 用户把慢 8 小时的时钟改对
         Assert.Equal(_system.UtcNow - Hours8, clock.UtcNow); // 进行中的会话保持连续
-        clock.EndSession();
+        Assert.Equal(_system.UtcNow, clock.SystemUtcNow);    // 与会话无关的地方不受影响
+        _session.Dispose();
         Assert.Equal(_system.UtcNow, clock.UtcNow);          // 停止之后就是系统时间
 
         _system.Jump(-Hours8); // 没有会话时调整：不报告，新会话也不带着它
@@ -199,10 +222,12 @@ public class AcquisitionClockTests(ITestOutputHelper output)
         var clock = Started();
         var started = clock.UtcNow;
         _system.Jump(-Hours8);
-        Assert.Equal(started, clock.BeginSession().StartedUtc);
-        clock.EndSession();
+        var second = clock.BeginSession();
+        Assert.Equal(started, second.StartedUtc);
+        Assert.Empty(second.Jumps); // 开始之前的调整不属于它
+        for (int i = 0; i < 3; i++) second.Dispose(); // 重复释放不影响另一个会话
         Assert.Equal(started, clock.UtcNow);
-        clock.EndSession();
+        _session.Dispose();
         Assert.Equal(started - Hours8, clock.UtcNow);
     }
 

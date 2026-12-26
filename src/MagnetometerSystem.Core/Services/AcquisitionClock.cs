@@ -5,8 +5,26 @@ namespace MagnetometerSystem.Core.Services;
 /// <param name="Change">调整量：往前调为正，往回调为负。</param>
 public readonly record struct ClockJump(DateTime AtUtc, TimeSpan Change);
 
-/// <summary>会话开始时的时间与计时，用于 <see cref="AcquisitionClock.LatestUtc"/>。</summary>
-public sealed record ClockSession(DateTime StartedUtc, long StartedTimestamp);
+/// <summary>一个进行中的会话。会话结束或没有建成时释放；重复释放无害。</summary>
+public sealed class ClockSession : IDisposable
+{
+    private readonly AcquisitionClock _clock;
+
+    internal ClockSession(AcquisitionClock clock, DateTime startedUtc, long startedTimestamp) =>
+        (_clock, StartedUtc, StartedTimestamp) = (clock, startedUtc, startedTimestamp);
+
+    /// <summary>会话开始时间（UTC）。</summary>
+    public DateTime StartedUtc { get; }
+    internal long StartedTimestamp { get; }
+    internal List<ClockJump> Found { get; } = [];
+
+    /// <summary>
+    /// 会话期间发现的跳变，按先后排列，释放之后仍可读取。从时钟取到时间之前，它依据的跳变已经在这里。
+    /// </summary>
+    public IReadOnlyList<ClockJump> Jumps => _clock.JumpsOf(this);
+
+    public void Dispose() => _clock.End(this);
+}
 
 /// <summary>
 /// 采集用的时间：给读数打时间，以及任何要与读数时间比较的“现在”，都从这里取。
@@ -21,7 +39,7 @@ public sealed class AcquisitionClock(TimeProvider? time = null)
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
-    private int _sessions;
+    private readonly List<ClockSession> _sessions = [];
     private DateTime _lastSystemUtc;
     private long _lastTimestamp;
     private TimeSpan _lastGap;
@@ -48,11 +66,14 @@ public sealed class AcquisitionClock(TimeProvider? time = null)
     /// <summary>现在（本地时间）。没有跳变时与 <see cref="DateTime.Now"/> 相同，包括夏令时重叠一小时的标志。</summary>
     public DateTime Now => UtcNow.ToLocalTime();
 
+    /// <summary>不减去跳变量的系统时间（UTC）。用于与采集无关、不能受进行中的会话影响的地方。</summary>
+    public DateTime SystemUtcNow => _time.GetUtcNow().UtcDateTime;
+
     /// <summary>检查一次跳变。读数很久才来一条时由定时器调用：间隔短，容差就小，发生时间也记得准。</summary>
     public void Check() => _ = UtcNow;
 
     /// <summary>
-    /// 开始一个会话。没有其他会话在进行时，之前累计的跳变量归零，新会话从现在的系统时间开始；自动重连不经过这里，跳变量保留。
+    /// 开始一个会话，释放返回值表示结束（保存完成）。没有其他会话在进行时，之前累计的跳变量归零，新会话从现在的系统时间开始；自动重连不经过这里，跳变量保留。
     /// </summary>
     public ClockSession BeginSession()
     {
@@ -60,28 +81,27 @@ public sealed class AcquisitionClock(TimeProvider? time = null)
         ClockSession session;
         lock (_gate)
         {
-            if (_sessions == 0)
+            if (_sessions.Count == 0)
             {
                 _shift = TimeSpan.Zero;
                 (_lastSystemUtc, _lastTimestamp, _lastGap) = Sample();
-                session = new ClockSession(_lastSystemUtc, _lastTimestamp);
+                session = new ClockSession(this, _lastSystemUtc, _lastTimestamp);
             }
             else
             {
                 var now = Read(out jump);
-                session = new ClockSession(now, _lastTimestamp);
+                session = new ClockSession(this, now, _time.GetTimestamp());
             }
-            _sessions++;
+            _sessions.Add(session);
         }
         Notify(jump);
         return session;
     }
 
-    /// <summary>会话已经结束（保存完成）。最后一个会话结束后恢复为系统时间。</summary>
-    public void EndSession()
-    {
-        lock (_gate) if (_sessions > 0) _sessions--;
-    }
+    /// <summary>最后一个会话结束后恢复为系统时间。</summary>
+    internal void End(ClockSession session) { lock (_gate) _sessions.Remove(session); }
+
+    internal IReadOnlyList<ClockJump> JumpsOf(ClockSession session) { lock (_gate) return session.Found.Count == 0 ? [] : session.Found.ToArray(); }
 
     /// <summary>
     /// 现在，与会话开始加上已过时间，取较晚的一个。小幅对时往回一两秒时，之前的读数仍不晚于它；
@@ -98,8 +118,10 @@ public sealed class AcquisitionClock(TimeProvider? time = null)
     private DateTime Read(out ClockJump? jump)
     {
         jump = null;
-        if (_sessions == 0) return _time.GetUtcNow().UtcDateTime;
+        if (_sessions.Count == 0) return _time.GetUtcNow().UtcDateTime;
         var (system, timestamp, gap) = Sample();
+        // 每次重读都被打断，系统时间和计时对不上：不判断，从上一次检查推算，下一次可靠时再判断。
+        if (gap > MaxReadGap) return _lastSystemUtc + _time.GetElapsedTime(_lastTimestamp) - _shift;
         // 与上一次检查比，不与会话开始比：容差不会随采集时间越放越大。容差以内是自动对时或计时误差，照常跟随系统时间。
         // 计时包含电脑休眠的时间，休眠后两者仍一致。
         var elapsed = _time.GetElapsedTime(_lastTimestamp, timestamp);
@@ -108,12 +130,13 @@ public sealed class AcquisitionClock(TimeProvider? time = null)
         {
             _shift += change;
             jump = new ClockJump(system - _shift, change);
+            foreach (var session in _sessions) session.Found.Add(jump.Value);
         }
         (_lastSystemUtc, _lastTimestamp, _lastGap) = (system, timestamp, gap);
         return system - _shift;
     }
 
-    /// <summary>读一次系统时间和对应的计时；重读几次仍被打断时，取间隔最短的一次，并由调用方把间隔计入这一次和下一次比较的容差。</summary>
+    /// <summary>读一次系统时间和对应的计时；重读几次仍被打断时，取间隔最短的一次；会话开始时只能用它，间隔计入下一次比较的容差。</summary>
     private (DateTime SystemUtc, long Timestamp, TimeSpan Gap) Sample()
     {
         (DateTime SystemUtc, long Timestamp, TimeSpan Gap) best = default;

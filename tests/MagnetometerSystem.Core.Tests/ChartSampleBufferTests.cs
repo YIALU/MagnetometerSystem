@@ -215,31 +215,4 @@ public class ChartSampleBufferTests
 
         Assert.Equal([0d, 1], buffer.Capture(0).Times);
     }
-
-    /// <summary>设备自己的时钟被往回调：接着上一段往后画，不倒退；窗口、统计和十字准线都按这条横轴。</summary>
-    [Theory]
-    [InlineData(-8 * 3600)]
-    [InlineData(-1)]
-    public void ADeviceClockMovedBackStartsANewSegmentAfterThePreviousOne(int change)
-    {
-        var buffer = new ChartSampleBuffer();
-        buffer.Reset(1, ["Bx"], ["nT"]);
-        for (int i = 0; i < 40; i++) buffer.Append(Reading(i * 0.5, [i]));
-        var moved = Reading(20 + change, [40]);
-        buffer.Append(moved);
-        for (int i = 41; i < 80; i++) buffer.Append(Reading(i * 0.5 + change, [i]));
-
-        var all = buffer.Capture(0);
-        Assert.Equal(Enumerable.Range(0, 80).Select(i => i * 0.5), all.Times);
-        Assert.Equal(Enumerable.Range(0, 80).Select(i => (double)i), all.Raw[0]);
-        Assert.Equal(Start.AddSeconds(20 + change), moved.TimestampUtc); // 读数本身不变
-        Assert.Equal(Enumerable.Range(69, 11).Select(i => i * 0.5), buffer.Capture(5).Times);
-        Assert.NotNull(CrosshairReadout.Format(all.Times, all.Raw, 30, []));
-
-        // 重新开始后仍从 0 秒算起，即使时间比之前早。
-        buffer.Clear();
-        buffer.Append(Reading(-100, [1]));
-        buffer.Append(Reading(-99, [2]));
-        Assert.Equal([0d, 1], buffer.Capture(0).Times);
-    }
 }

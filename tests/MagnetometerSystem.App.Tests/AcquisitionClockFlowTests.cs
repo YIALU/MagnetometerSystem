@@ -84,6 +84,15 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
             Assert.Equal(0, analysis.Quality.GapCount);
             Assert.Equal(1, analysis.Quality.ActualRateHz, 1e-9);
             Assert.Equal(3600, analysis.DriftPerHour, 1e-6); // 每秒加 1
+
+            var csv = Path.Combine(Path.GetTempPath(), $"clock-flow-{Guid.NewGuid():N}.csv");
+            try
+            {
+                await new CsvExporter(app.Storage).ExportAsync(session.Id, csv, new ExportOptions());
+                Assert.Equal(Enumerable.Range(0, sent).Select(i => string.Create(CultureInfo.InvariantCulture, $"{started.AddSeconds(i).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff},{i},1,2")),
+                    File.ReadAllLines(csv).Skip(1));
+            }
+            finally { File.Delete(csv); }
         }
 
         Assert.Equal(small ? [] : changes.Select((c, i) => new ClockJump(jumpTimes[i], TimeSpan.FromSeconds(c))), session.ClockJumps);

@@ -36,6 +36,24 @@ public class IntervalSourceTests
         vm.ApplyIntervalSelection();
     }
 
+    /// <summary>设备补来一帧更早的数据：只有这一帧往回，后面的横轴、统计和导出不变。</summary>
+    [Fact]
+    public async Task AFrameArrivingLateDoesNotMoveTheRowsAfterIt()
+    {
+        var buffer = new ChartSampleBuffer();
+        buffer.Reset(1, ["D"], ["nT"]);
+        double[] seconds = [0, 1, 2, 1, 3, 4];
+        for (int i = 0; i < seconds.Length; i++)
+            buffer.Append(new MagnetometerReading { Timestamp = Start.AddSeconds(seconds[i]), ChannelValues = [i + 1] });
+        var all = buffer.Capture(0);
+        Assert.Equal(seconds, all.Times);
+
+        var vm = new IntervalAnalysisViewModel(() => new ChartRawSnapshot(all.Times, all.Raw, ["D"], ["nT"]), new FakeDialogService());
+        Select(vm, "3", "4");
+        Assert.Equal((2, 5.5), (vm.IntervalStatistics!.SampleCount, vm.IntervalStatistics.ChannelStats[0].Mean));
+        Assert.Equal(["ElapsedSeconds,\"D (nT)\"", "3,5", "4,6"], await ExportAsync(vm));
+    }
+
     [Fact]
     public async Task ExportAfterTheSnapshotChangesUsesTheRowsBehindTheStatistics()
     {

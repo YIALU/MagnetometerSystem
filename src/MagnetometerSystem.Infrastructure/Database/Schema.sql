@@ -59,15 +59,14 @@ CREATE TABLE IF NOT EXISTS session_deletions (
     started_at  TEXT NOT NULL
 );
 
--- 采集途中电脑时钟被调整的记录，发现时立即写入；读数时间本身已保持连续。随会话行级联清除，旧版本程序删除会话时也一样。
+-- 采集途中电脑时钟被调整的记录；读数时间本身已保持连续。随会话行级联清除，旧版本程序删除会话时也一样。
 CREATE TABLE IF NOT EXISTS session_clock_events (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    occurred_at     TEXT NOT NULL,  -- 发现的时刻，按读数时间（UTC）
-    change_seconds  REAL NOT NULL   -- 往前调为正，往回调为负
+    seq             INTEGER NOT NULL,   -- 会话内第几次调整，从 0 开始；重复写入靠它忽略
+    occurred_at     TEXT NOT NULL,      -- 发现的时刻，按读数时间（UTC）
+    change_seconds  REAL NOT NULL,      -- 往前调为正，往回调为负
+    PRIMARY KEY (session_id, seq)
 );
-
-CREATE INDEX IF NOT EXISTS idx_clock_events_session ON session_clock_events(session_id);
 
 -- 触发器对任何版本的程序都生效：旧版本若仍在写这个会话，写入失败并留在它的待写队列，而不是写进去再被删掉。
 CREATE TRIGGER IF NOT EXISTS readings_reject_deleting BEFORE INSERT ON readings
