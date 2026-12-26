@@ -143,16 +143,26 @@ public class MultiPlatformUpdateServiceTests
         using var fixture = new Fixture(); fixture.GiteeError = CertificateDate();
         var partial = await fixture.Service.CheckForUpdateAsync();
         Assert.Equal(UpdateCheckStatus.UpdateAvailable, partial.Status);
-        Assert.False(partial.IsCertificateDateError);
+        Assert.Equal(CertificateDateProblem.None, partial.CertificateDate);
         Assert.Contains("NotTimeValid", partial.WarningMessage); // 日志里能看出原因
 
         fixture.GitHubVersion = "not-json"; // 另一个平台因别的原因失败
         var failed = await fixture.Service.CheckForUpdateAsync();
         Assert.Equal(UpdateCheckStatus.Failed, failed.Status);
-        Assert.True(failed.IsCertificateDateError);
+        Assert.Equal(CertificateDateProblem.Unconfirmed, failed.CertificateDate);
 
         fixture.GiteeError = new HttpRequestException("offline");
-        Assert.False((await fixture.Service.CheckForUpdateAsync()).IsCertificateDateError);
+        Assert.Equal(CertificateDateProblem.None, (await fixture.Service.CheckForUpdateAsync()).CertificateDate);
+    }
+
+    [Fact]
+    public async Task ACheckedSiteCertificateIsReportedOnlyWhenNoPlatformIsLeftUnconfirmed()
+    {
+        using var fixture = new Fixture();
+        fixture.GiteeError = fixture.GitHubError = new Infrastructure.Security.SiteCertificateDateException("gitee.com", CertificateDate());
+        Assert.Equal(CertificateDateProblem.SiteCertificate, (await fixture.Service.CheckForUpdateAsync()).CertificateDate);
+        fixture.GitHubError = CertificateDate();
+        Assert.Equal(CertificateDateProblem.Unconfirmed, (await fixture.Service.CheckForUpdateAsync()).CertificateDate);
     }
 
     [Fact]

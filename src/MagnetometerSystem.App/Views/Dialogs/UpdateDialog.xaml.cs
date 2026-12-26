@@ -165,12 +165,12 @@ public partial class UpdateDialog : Window
         {
             Log.Error(ex, "下载或安装更新失败");
             SetDownloadingState(false);
-            var certificateDate = CertificateDateError.IsOnlyProblem(ex);
-            if (certificateDate) failureMessage = "新版本未能下载。" + TimeSettings.CertificateDateHint;
+            var certificateDate = CertificateDateError.Classify(ex);
+            if (certificateDate != CertificateDateProblem.None) failureMessage = "新版本未能下载。" + TimeSettings.Hint(certificateDate);
             ShowFailure(DatabaseErrorText.FindBusy(ex) is { } busy
                 ? "更新暂未开始：数据或设置未能全部保存。" + DatabaseErrorText.Describe(busy) + "数据库空出来后，如果采集工作台提示保存失败，请先点击“重试写入”，再更新。"
                 : failureMessage);
-            if (certificateDate) TimeSettingsButton.Visibility = Visibility.Visible;
+            if (certificateDate == CertificateDateProblem.Unconfirmed) TimeSettingsButton.Visibility = Visibility.Visible;
         }
         finally
         {

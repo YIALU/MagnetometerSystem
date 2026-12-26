@@ -61,6 +61,17 @@ public enum UpdateCheckStatus
     Failed
 }
 
+/// <summary>连接失败与网站证书日期的关系。</summary>
+public enum CertificateDateProblem
+{
+    /// <summary>不是证书日期的问题，或无法确认。</summary>
+    None,
+    /// <summary>证书日期没有通过检查，也没有取到可信的网络时间：可能是电脑时间不准，也可能是证书过期。</summary>
+    Unconfirmed,
+    /// <summary>已用网络时间核对过，是网站的证书不在有效期内。</summary>
+    SiteCertificate
+}
+
 /// <summary>
 /// 检查更新的结果。用状态而非 null 区分"已是最新"和"检查失败"——
 /// 这两种情况在 UI 上要给出完全不同的提示。
@@ -72,8 +83,8 @@ public sealed record UpdateCheckResult(
 {
     /// <summary>部分平台检查失败时保留诊断，不将单平台结果描述为两边均已确认。</summary>
     public string? WarningMessage { get; init; }
-    /// <summary>检查失败，且至少一个平台的唯一问题是网站证书的日期（电脑时间不准，或证书已过期）。</summary>
-    public bool IsCertificateDateError { get; init; }
+    /// <summary>检查失败，且至少一个平台的唯一问题是网站证书的日期。</summary>
+    public CertificateDateProblem CertificateDate { get; init; }
     public static UpdateCheckResult UpToDate() => new(UpdateCheckStatus.UpToDate);
     public static UpdateCheckResult Available(UpdateInfo info) => new(UpdateCheckStatus.UpdateAvailable, info);
     public static UpdateCheckResult Failed(string message) => new(UpdateCheckStatus.Failed, null, message);

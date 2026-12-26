@@ -1,10 +1,14 @@
 using System.IO;
+using System.Net.Http;
+using System.Reflection;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.ViewModels;
+using MagnetometerSystem.Core.Feedback;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Processing;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Security;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -35,6 +39,35 @@ public class ServiceRegistrationTests
         Assert.Contains(optional, p => p.Owner == nameof(RealtimeChartViewModel)); // 确认检查到了可选参数
         Assert.Empty(optional.Where(p => !CreatedByTheConstructor.Contains(p.Service) && !registered.IsService(p.Service))
             .Select(p => $"{p.Owner}: {p.Service.FullName}"));
+    }
+
+    [Fact]
+    public void UpdatesAndFeedback_ShareOneCheckOfTheRealTime()
+    {
+        var services = new ServiceCollection();
+        App.ConfigureServices(services, () => false);
+        using var provider = services.BuildServiceProvider();
+        var time = provider.GetRequiredService<TrustedTimeSource>();
+        // 三个连接：Gitee、GitHub 和反馈。
+        var handlers = Reachable(provider.GetRequiredService<IUpdateService>()).Concat(Reachable(provider.GetRequiredService<IFeedbackClient>()))
+            .OfType<CertificateTimeRetryHandler>().ToArray();
+        Assert.Equal(3, handlers.Length);
+        Assert.All(handlers, h => Assert.Contains(time, Reachable(h)));
+    }
+
+    /// <summary>对象的私有字段里能找到的本项目对象和 HTTP 连接。</summary>
+    private static HashSet<object> Reachable(object start)
+    {
+        var found = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<object>([start]);
+        while (pending.TryPop(out var item))
+        {
+            if (!found.Add(item)) continue;
+            for (var type = item.GetType(); type != null; type = type.BaseType)
+                foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly))
+                    if (field.GetValue(item) is { } value && (IsOurs(value.GetType()) || value is HttpMessageInvoker or HttpMessageHandler)) pending.Push(value);
+        }
+        return found;
     }
 
     private static bool IsOurs(Type type) => type.Namespace?.StartsWith("MagnetometerSystem", StringComparison.Ordinal) == true;

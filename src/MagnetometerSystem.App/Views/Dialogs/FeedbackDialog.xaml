@@ -36,7 +36,7 @@
                            Text="您填写的使用场景、描述和软件版本会公开显示在项目反馈页面，请勿填写密码或其他敏感信息。姓名和联系方式为选填，仅用于维护者与您联系，不会公开。附带的日志已去掉 Windows 用户名和计算机名，只保存在反馈服务器上供维护者排查，不会公开。"/>
                 <TextBlock x:Name="StatusText" Text="{Binding Status}" TextWrapping="Wrap" Margin="0,12,0,0" Foreground="{DynamicResource AccentBrush}"/>
                 <Button x:Name="TimeSettingsButton" Content="打开时间设置" Padding="10,4" Margin="0,8,0,0"
-                    HorizontalAlignment="Left" Visibility="{Binding IsCertificateDateError, Converter={StaticResource BoolToVis}}" Click="TimeSettings_Click"/>
+                    HorizontalAlignment="Left" Visibility="{Binding ShowTimeSettings, Converter={StaticResource BoolToVis}}" Click="TimeSettings_Click"/>
                 <TextBlock Margin="0,8,0,0">
                     <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Visible"/>
                         <Style.Triggers><DataTrigger Binding="{Binding IssueUrl}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
