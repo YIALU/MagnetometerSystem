@@ -142,11 +142,12 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
     {
         await StartAsync();
         await SaveNext(2);
+        Task[] queued;
         using (Occupy())
         {
             // 前面排着很多设置写入时也不多等。
             var settings = new AppConfigService(_database);
-            foreach (var i in Enumerable.Range(0, 10)) Observe(settings.SetAsync($"queued.{i}", i));
+            queued = Enumerable.Range(0, 10).Select(i => settings.SetAsync($"queued.{i}", i)).ToArray();
             var clock = Stopwatch.StartNew();
             var error = await Assert.ThrowsAsync<SqliteException>(() => _storage.EndSessionAsync(_session));
             Assert.Equal(5, error.SqliteErrorCode);
@@ -157,6 +158,8 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
         await _storage.EndSessionAsync(_session);
         Assert.NotNull(Assert.Single(await _storage.GetSessionsAsync()).EndedAt);
         Assert.False(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
+        // 设置有没有写入不是这里要核对的；等它们结束再删除临时数据库。
+        foreach (var setting in queued) try { await setting; } catch (SqliteException) { }
     }
 
     [Theory]
