@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MagnetometerSystem.Core.Feedback;
 using MagnetometerSystem.Infrastructure.Feedback;
 using MagnetometerSystem.Feedback.Server;
@@ -13,7 +15,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MagnetometerSystem.Feedback.Server.Tests;
 
-public sealed class FeedbackFlowTests : IDisposable
+public sealed class FeedbackFlowTests(Xunit.Abstractions.ITestOutputHelper output) : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "feedback-test-" + Guid.NewGuid());
     private string Database => Path.Combine(_directory, "feedback.db");
@@ -104,6 +106,110 @@ public sealed class FeedbackFlowTests : IDisposable
         using var connection = new SqliteConnection($"Data Source={Database}"); connection.Open();
         using var command = connection.CreateCommand(); command.CommandText = "SELECT COUNT(*) FROM feedback";
         Assert.Equal(1L, command.ExecuteScalar());
+    }
+
+    [Fact]
+    public void ConcurrentSubmissionsAndReadsKeepEveryFeedbackWithoutErrors()
+    {
+        // 直接调用 FeedbackStore：HTTP 入口对同一来源每小时只接受 10 次提交。
+        const int threads = 8, rounds = 25;
+        var store = new FeedbackStore(Database);
+        var submitted = new ConcurrentDictionary<Guid, FeedbackSubmission>(); var errors = new ConcurrentQueue<Exception>();
+        using var together = new Barrier(threads);
+        var workers = Enumerable.Range(0, threads).Select(thread => new Thread(() =>
+        {
+            for (var round = 0; round < rounds; round++)
+            {
+                var request = Request() with { Description = $"线程 {thread} 第 {round} 条" };
+                together.SignalAndWait();
+                try
+                {
+                    submitted[request.FeedbackId] = request;
+                    Assert.Equal(request.FeedbackId, store.AcceptAsync(request).GetAwaiter().GetResult().FeedbackId);
+                    Assert.Equal("pending", store.ReceiptAsync(request.FeedbackId).GetAwaiter().GetResult()?.State);
+                    Assert.NotNull(store.NextAsync(default).GetAwaiter().GetResult());
+                }
+                catch (Exception ex) { errors.Enqueue(ex); }
+            }
+        }) { IsBackground = true }).ToArray();
+        foreach (var worker in workers) worker.Start();
+        foreach (var worker in workers) worker.Join();
+
+        Assert.Empty(errors);
+        using var connection = new SqliteConnection($"Data Source={Database}"); connection.Open();
+        using var command = connection.CreateCommand(); command.CommandText = "SELECT payload FROM feedback";
+        using var reader = command.ExecuteReader(); var stored = new List<FeedbackSubmission>();
+        while (reader.Read()) stored.Add(JsonSerializer.Deserialize<FeedbackSubmission>(reader.GetString(0))!);
+        Assert.Equal(threads * rounds, stored.Count);
+        Assert.All(stored, item => Assert.Equal(submitted[item.FeedbackId], item));
+    }
+
+    [Fact]
+    public void ServerCodeOpensDatabaseOnlyThroughTheLockedEntry()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "build.ps1"))) root = root.Parent ?? throw new FileNotFoundException("找不到 build.ps1");
+        var source = Path.Combine(root.FullName, "src", "MagnetometerSystem.Feedback.Server");
+        var code = Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories)
+            .Where(f => !Path.GetRelativePath(source, f).Replace('\\', '/').Split('/').Any(part => part is "obj" or "bin"))
+            .Select(File.ReadAllText).Where(text => text.Contains("Sqlite")).ToArray();
+        string[] Find(string pattern) => code.SelectMany(text => Regex.Matches(text, pattern).Select(match => match.Value)).ToArray();
+
+        Assert.Single(Find(@"new\s+SqliteConnection\s*\(|SqliteConnection\??\s+\w+\s*=\s*new\s*\("));
+        Assert.Equal(["lock (OpenGate) connection.Open("], Find(@"(lock \(OpenGate\) )?\w+\.Open(Async)?\s*\("));
+        Assert.Empty(Find(@"SqliteFactory|ClearAllPools|ClearPool\b"));
+    }
+
+    // 临时取证：统计修复前后共用底层连接的次数，取得结果后删除。
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    [InlineData(4, true)]
+    [InlineData(8, true)]
+    [InlineData(2, false)]
+    [InlineData(4, false)]
+    public void Evidence_ConcurrentOpensShareAHandle(int threads, bool memory)
+    {
+        var path = memory ? "file:race?mode=memory" : Database;
+        var store = new FeedbackStore(path);
+        var open = typeof(FeedbackStore).GetMethod("Open", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .CreateDelegate<Func<SqliteConnection>>(store);
+        int rounds = 0, shared = 0, failed = 0, started = 0, finished = 0; var stop = false;
+        var opened = new SqliteConnection?[threads];
+        void OpenOne(int index)
+        {
+            try { opened[index] = open(); }
+            catch (Exception ex) when (ex is SqliteException or ObjectDisposedException) { opened[index] = null; }
+            Interlocked.Increment(ref finished);
+        }
+        var racers = Enumerable.Range(1, threads - 1).Select(index => new Thread(() =>
+        {
+            for (var seen = 0; ;)
+            {
+                var wait = new SpinWait(); int next;
+                while ((next = Volatile.Read(ref started)) == seen) wait.SpinOnce(-1);
+                if (Volatile.Read(ref stop)) return;
+                seen = next; OpenOne(index);
+            }
+        }) { IsBackground = true }).ToArray();
+        foreach (var racer in racers) racer.Start();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        for (; clock.Elapsed < TimeSpan.FromSeconds(8); rounds++)
+        {
+            Volatile.Write(ref finished, 0); Volatile.Write(ref started, started + 1);
+            OpenOne(0);
+            var wait = new SpinWait(); while (Volatile.Read(ref finished) != threads) wait.SpinOnce(-1);
+            failed += opened.Count(c => c == null);
+            var handles = opened.Where(c => c != null).Select(c => (object)c!.Handle!).ToArray();
+            shared += handles.Length - handles.Distinct(ReferenceEqualityComparer.Instance).Count();
+            foreach (var connection in opened) connection?.Dispose();
+            SqliteConnection.ClearAllPools(); // 此时没有线程在打开连接
+        }
+        Volatile.Write(ref stop, true); Volatile.Write(ref started, started + 1);
+        foreach (var racer in racers) racer.Join();
+        var result = $"{threads} 线程，{(memory ? "内存库" : "文件库")}：{rounds} 轮，{shared} 次共用底层连接，{failed} 次打开失败";
+        output.WriteLine(result);
+        Assert.True((shared, failed) == (0, 0), result);
     }
 
     [Fact]
