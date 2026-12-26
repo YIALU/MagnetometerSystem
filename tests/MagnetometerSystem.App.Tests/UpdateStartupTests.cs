@@ -247,22 +247,31 @@ public class UpdateStartupTests
             UtcNow = () => new DateTime(Interlocked.Read(ref ticks), DateTimeKind.Utc)
         };
         var prompts = new SemaphoreSlim(0);
+        var badges = new SemaphoreSlim(0);
         using var cts = new CancellationTokenSource();
-        var loop = coordinator.RunAutoCheckLoopAsync(_ => { prompts.Release(); return Task.CompletedTask; }, null, cts.Token);
+        var loop = coordinator.RunAutoCheckLoopAsync(_ => { prompts.Release(); return Task.CompletedTask; },
+            _ => { badges.Release(); return Task.CompletedTask; }, cts.Token);
         try
         {
             Assert.True(await prompts.WaitAsync(TimeSpan.FromSeconds(15)));
             Assert.Equal(1, service.CheckCalls);
 
-            // 未满 24 小时：轮询多次也不联网。
-            Interlocked.Add(ref ticks, TimeSpan.FromHours(23).Ticks);
+            // 50 分钟：轮询多次也不联网。
+            Interlocked.Add(ref ticks, TimeSpan.FromMinutes(50).Ticks);
             await Task.Delay(300);
             Assert.Equal(1, service.CheckCalls);
 
-            // 满 24 小时后重新检查，"稍后提醒"的版本再提示一次。
-            Interlocked.Add(ref ticks, TimeSpan.FromHours(2).Ticks);
-            Assert.True(await prompts.WaitAsync(TimeSpan.FromSeconds(15)));
+            // 满 1 小时：重新联网，但同一版本只挂角标、不弹窗。
+            Interlocked.Add(ref ticks, TimeSpan.FromMinutes(10).Ticks);
+            Assert.True(await badges.WaitAsync(TimeSpan.FromSeconds(15)));
             Assert.Equal(2, service.CheckCalls);
+            Assert.Equal(0, prompts.CurrentCount);
+
+            // 距上次弹窗满 24 小时："稍后提醒"的版本再提示一次。
+            Interlocked.Add(ref ticks, TimeSpan.FromHours(23).Ticks);
+            Assert.True(await prompts.WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.Equal(3, service.CheckCalls);
+            Assert.Equal(0, badges.CurrentCount);
         }
         finally { cts.Cancel(); }
         await loop.WaitAsync(TimeSpan.FromSeconds(15));
@@ -270,7 +279,7 @@ public class UpdateStartupTests
     }
 
     [Fact]
-    public async Task PartialPlatformFailureRetriesHourlyButPromptsOncePerInterval()
+    public async Task PartialPlatformFailureRetriesEveryPollButPromptsOncePerCooldown()
     {
         var ticks = new DateTime(2026, 10, 10, 0, 0, 0, DateTimeKind.Utc).Ticks;
         var service = new RecordingService { Result = UpdateCheckResult.Available(Info()) with { WarningMessage = "GitHub 无法连接" } };
@@ -630,6 +639,115 @@ public class UpdateStartupTests
         Assert.Equal(1, service.CheckCalls);
     }
 
+    [Theory]
+    [InlineData(50, 0)]
+    [InlineData(60, 1)]
+    public async Task RestartChecksOnlyWhenAnHourHasPassed(int minutesSinceLastCheck, int expectedChecks)
+    {
+        var now = new DateTime(2026, 10, 10, 0, 0, 0, DateTimeKind.Utc);
+        var preferences = new Preferences();
+        await preferences.SetPreferenceAsync(UpdateCoordinator.KeyLastCheckUtc, now.AddMinutes(-minutesSinceLastCheck));
+        var service = new RecordingService { Result = UpdateCheckResult.UpToDate() };
+        var coordinator = new UpdateCoordinator(service, preferences) { StartupDelay = TimeSpan.Zero, UtcNow = () => now };
+        await coordinator.RunStartupCheckAsync(_ => throw new InvalidOperationException("unexpected prompt"));
+        Assert.Equal(expectedChecks, service.CheckCalls);
+    }
+
+    [Fact]
+    public async Task NewerVersionPromptsWithinCooldownButOlderOneOnlyShowsBadge()
+    {
+        var now = new DateTime(2026, 10, 10, 0, 0, 0, DateTimeKind.Utc);
+        var service = new RecordingService();
+        var coordinator = new UpdateCoordinator(service, new Preferences()) { StartupDelay = TimeSpan.Zero, UtcNow = () => now };
+        var prompts = new List<string>();
+        var badges = new List<string>();
+        Task CheckAsync() => coordinator.RunStartupCheckAsync(
+            info => { prompts.Add(info.Version); return Task.CompletedTask; },
+            info => { badges.Add(info.Version); return Task.CompletedTask; });
+
+        await CheckAsync();
+        Assert.Equal(["2.0.0"], prompts);
+
+        // 1 小时后发现更高版本：不受上一版本的冷却限制。
+        now = now.AddHours(1);
+        service.Result = UpdateCheckResult.Available(Info() with { Version = "2.0.10" });
+        await CheckAsync();
+        Assert.Equal(["2.0.0", "2.0.10"], prompts);
+
+        // 新版本所在的平台暂时连不上，只查到另一平台的旧版本，随后又恢复：来回变化不反复弹窗。
+        badges.Clear();
+        now = now.AddHours(1);
+        service.Result = UpdateCheckResult.Available(Info()) with { WarningMessage = "GitHub 无法连接" };
+        await CheckAsync();
+        Assert.Equal("2.0.0", badges[^1]);
+        service.Result = UpdateCheckResult.Available(Info() with { Version = "2.0.10" });
+        await CheckAsync();
+        Assert.Equal(4, service.CheckCalls);
+        Assert.Equal("2.0.10", badges[^1]);
+        Assert.Equal(["2.0.0", "2.0.10"], prompts);
+    }
+
+    [Fact]
+    public async Task ClockSetBackWhileRunningChecksOnceThenResumesInterval()
+    {
+        var ticks = new DateTime(2026, 10, 10, 0, 0, 0, DateTimeKind.Utc).Ticks;
+        var service = new RecordingService { Result = UpdateCheckResult.UpToDate() };
+        var coordinator = new UpdateCoordinator(service, new Preferences())
+        {
+            StartupDelay = TimeSpan.Zero,
+            PollInterval = TimeSpan.FromMilliseconds(20),
+            UtcNow = () => new DateTime(Interlocked.Read(ref ticks), DateTimeKind.Utc)
+        };
+        using var cts = new CancellationTokenSource();
+        var loop = coordinator.RunAutoCheckLoopAsync(_ => throw new InvalidOperationException("unexpected prompt"), null, cts.Token);
+        try
+        {
+            await WaitForChecksAsync(service, 1);
+            Interlocked.Add(ref ticks, -TimeSpan.FromDays(30).Ticks);
+            await WaitForChecksAsync(service, 2);
+            await Task.Delay(300);
+            Assert.Equal(2, service.CheckCalls); // 检查时间已按新时钟重记，不会每次轮询都联网。
+        }
+        finally { cts.Cancel(); }
+        await loop.WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public async Task FailedCheckRetriesEveryPollSilentlyUntilOneSucceeds()
+    {
+        var now = new DateTime(2026, 10, 10, 0, 0, 0, DateTimeKind.Utc);
+        var preferences = new Preferences();
+        var service = new RecordingService { Result = UpdateCheckResult.Failed("offline") };
+        var coordinator = new UpdateCoordinator(service, preferences) { StartupDelay = TimeSpan.Zero, UtcNow = () => now };
+        Assert.Equal(TimeSpan.FromMinutes(15), coordinator.PollInterval);
+        coordinator.PollInterval = TimeSpan.FromMilliseconds(20);
+        var prompts = new SemaphoreSlim(0);
+        using var cts = new CancellationTokenSource();
+        var loop = coordinator.RunAutoCheckLoopAsync(_ => { prompts.Release(); return Task.CompletedTask; }, null, cts.Token);
+        try
+        {
+            // 时钟没有前进：失败不记检查时间，每次轮询都再试，也不弹窗。
+            await WaitForChecksAsync(service, 3);
+            Assert.Equal(0, prompts.CurrentCount);
+            Assert.Null(await preferences.GetPreferenceAsync<DateTime?>(UpdateCoordinator.KeyLastCheckUtc));
+
+            service.Result = UpdateCheckResult.Available(Info());
+            Assert.True(await prompts.WaitAsync(TimeSpan.FromSeconds(15)));
+            var calls = service.CheckCalls;
+            await Task.Delay(300);
+            Assert.Equal(calls, service.CheckCalls); // 恢复联网后回到 1 小时间隔。
+        }
+        finally { cts.Cancel(); }
+        await loop.WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    private static async Task WaitForChecksAsync(RecordingService service, int count)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (service.CheckCalls < count && DateTime.UtcNow < deadline) await Task.Delay(20);
+        Assert.True(service.CheckCalls >= count);
+    }
+
     private static UpdateInfo Info() => new()
     {
         Version = "2.0.0", TagName = "v2.0.0", HtmlUrl = "https://example.invalid/release",
@@ -689,7 +807,7 @@ public class UpdateStartupTests
     private sealed class RecordingService : IUpdateService
     {
         public UpdateOptions Options { get; init; } = new() { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Installer };
-        public UpdateCheckResult Result { get; init; } = UpdateCheckResult.Available(Info());
+        public UpdateCheckResult Result { get; set; } = UpdateCheckResult.Available(Info());
         public bool ThrowOnCheck { get; init; }
         public Task<UpdateCheckResult>? PendingResponse { get; init; }
         public TaskCompletionSource CheckEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
