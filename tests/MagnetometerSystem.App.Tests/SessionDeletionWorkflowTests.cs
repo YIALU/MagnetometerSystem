@@ -313,9 +313,11 @@ public class SessionDeletionWorkflowTests
             var bus = new DataBus();
             var storage = new SqliteStorageService(database, bus);
             var dialogs = new FakeDialogService();
+            var otherDatabase = new DatabaseInitializer(path); // 另一个程序窗口不共享写入轮次
+            await otherDatabase.InitializeAsync();
             return new Fixture
             {
-                DatabasePath = path, Bus = bus, Storage = storage, Other = new SqliteStorageService(database, new DataBus()), Dialogs = dialogs,
+                DatabasePath = path, Bus = bus, Storage = storage, Other = new SqliteStorageService(otherDatabase, new DataBus()), Dialogs = dialogs,
                 Sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(),
                     new SqliteCalibrationRepository(database), dialogs)
             };

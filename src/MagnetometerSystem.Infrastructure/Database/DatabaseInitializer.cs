@@ -20,6 +20,9 @@ public class DatabaseInitializer
     /// </summary>
     public string ConnectionString => BuildConnectionString(_initialized ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite);
 
+    /// <summary>使用同一个初始化器的各存储服务共用的写入轮次。</summary>
+    internal DatabaseWriteTurns WriteTurns { get; }
+
     private volatile bool _initialized;
 
     /// <summary>初始化（含迁移）是否已成功完成。未完成时退出流程不保存设置。</summary>
@@ -55,9 +58,8 @@ public class DatabaseInitializer
 
     private readonly bool _fallbackWhenNotWritable;
 
-    public DatabaseInitializer(string dbPath)
+    public DatabaseInitializer(string dbPath) : this(dbPath, null)
     {
-        _dbPath = dbPath;
     }
 
     /// <param name="dbPath">要使用的数据库。</param>
@@ -66,6 +68,7 @@ public class DatabaseInitializer
     {
         _dbPath = dbPath;
         _legacyDbPath = legacyDbPath;
+        WriteTurns = new DatabaseWriteTurns(() => ConnectionString);
     }
 
     private readonly string? _legacyDbPath;

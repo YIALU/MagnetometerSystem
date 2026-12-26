@@ -34,6 +34,7 @@ public partial class SessionListViewModel : ObservableObject
     private const int FlushIntervalMs = 200;
     private System.Threading.Timer? _flushTimer;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim _editGate = new(1, 1);
     private bool _acceptingReadings;
     private int _storageFaulted;
     private long _sessionGeneration;
@@ -523,17 +524,33 @@ public partial class SessionListViewModel : ObservableObject
 
         try
         {
-            await _storageService.UpdateSessionAsync(session.Id, newName, session.Notes);
-            session.Name = newName;
-            SessionsView.Refresh();
-            // SessionInfo 不发通知；重发选中项让详情面板刷新。
-            if (ReferenceEquals(session, SelectedSession)) OnPropertyChanged(nameof(SelectedSession));
+            await SaveEditAsync(session, current => (newName, current.Notes));
         }
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"重命名失败: {ex.Message}");
             await ReportEditFailureAsync(session.Id, "新名称", ex);
         }
+    }
+
+    /// <summary>
+    /// 保存可能要等数据库，期间界面仍可操作、列表也可能重新读取：逐个保存，并从列表中的最新一项取另一个字段，
+    /// 名称和备注不会用旧值互相盖掉。
+    /// </summary>
+    private async Task SaveEditAsync(SessionInfo session, Func<SessionInfo, (string Name, string? Notes)> edit)
+    {
+        SessionInfo Current() => Sessions.FirstOrDefault(s => s.Id == session.Id) ?? session;
+        await _editGate.WaitAsync();
+        try
+        {
+            var (name, notes) = edit(Current());
+            await _storageService.UpdateSessionAsync(session.Id, name, notes);
+            foreach (var shown in new[] { session, Current() }) (shown.Name, shown.Notes) = (name, notes);
+            SessionsView.Refresh();
+            // SessionInfo 不发通知；重发选中项让详情面板刷新。
+            if (SelectedSession?.Id == session.Id) OnPropertyChanged(nameof(SelectedSession));
+        }
+        finally { _editGate.Release(); }
     }
 
     /// <summary>
@@ -562,10 +579,7 @@ public partial class SessionListViewModel : ObservableObject
 
         try
         {
-            await _storageService.UpdateSessionAsync(session.Id, session.Name, newNotes);
-            session.Notes = newNotes;
-            SessionsView.Refresh();
-            if (ReferenceEquals(session, SelectedSession)) OnPropertyChanged(nameof(SelectedSession));
+            await SaveEditAsync(session, current => (current.Name, newNotes));
         }
         catch (Exception ex)
         {

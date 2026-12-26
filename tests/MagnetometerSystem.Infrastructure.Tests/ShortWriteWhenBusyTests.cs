@@ -113,6 +113,34 @@ public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
         Assert.Equal(30, (await _settings.LoadSettingsAsync()).ChartRefreshRate);
     }
 
+    [Fact]
+    public async Task LiveSave_WaitsForAtMostOneQueuedShortWrite()
+    {
+        var session = await StartAsync();
+        using (var connection = SqliteConnections.Open(_database.ConnectionString))
+            await connection.ExecuteAsync("""
+                CREATE TABLE write_order (id INTEGER PRIMARY KEY, kind TEXT);
+                CREATE TRIGGER order_live AFTER INSERT ON readings BEGIN INSERT INTO write_order(kind) VALUES ('live'); END;
+                CREATE TRIGGER order_setting AFTER INSERT ON settings BEGIN INSERT INTO write_order(kind) VALUES ('setting'); END;
+                """);
+        Task[] settings; Task live;
+        await _database.WriteTurns.Turn.WaitAsync(); // 正在写一个批次
+        try
+        {
+            settings = Enumerable.Range(0, 30).Select(i => _settings.SetAsync($"queued.{i}", i)).ToArray();
+            live = _storage.SaveReadingsAsync([new MagnetometerReading
+                { SessionId = session, Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [1] }]);
+            await Task.Delay(1000); // 等后台的实时保存排上轮次
+        }
+        finally { _database.WriteTurns.Turn.Release(); }
+        await Task.WhenAll([live, .. settings]);
+
+        using var check = SqliteConnections.Open(_database.ConnectionString);
+        var order = (await check.QueryAsync<string>("SELECT kind FROM write_order ORDER BY id")).ToList();
+        Assert.Equal(31, order.Count);
+        Assert.InRange(order.IndexOf("live"), 0, 1);
+    }
+
     /// <summary>另一个程序占着数据库写锁，释放时回滚。</summary>
     private IDisposable Occupy()
     {

@@ -220,7 +220,9 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
         var otherBus = new DataBus();
         var faults = 0;
         otherBus.AcquisitionFaulted += _ => Interlocked.Increment(ref faults);
-        using var other = new SqliteStorageService(_database, otherBus);
+        var otherDatabase = new DatabaseInitializer(_database.DatabasePath);
+        await otherDatabase.InitializeAsync();
+        using var other = new SqliteStorageService(otherDatabase, otherBus);
         var live = await other.StartSessionAsync("另一窗口", Config, new ConnectionConfig());
 
         var correcting = _storage.SaveCorrectedReadingsAsync(Correct(history, "v1", 1));

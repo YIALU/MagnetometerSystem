@@ -31,19 +31,19 @@ public class AppConfigService : IAppConfigService
         return JsonSerializer.Deserialize<T>(json);
     }
 
-    public async Task SetAsync<T>(string key, T value)
+    public Task SetAsync<T>(string key, T value) => SetAllAsync((key, JsonSerializer.Serialize(value)));
+
+    /// <summary>一个事务写完，要么全部保存，要么都不变。</summary>
+    private Task SetAllAsync(params (string Key, string Json)[] values)
     {
-        var json = JsonSerializer.Serialize(value);
-        var updatedAt = DateTime.UtcNow.ToString("O");
-
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
         const string sql = """
             INSERT INTO settings (key, value, updated_at) VALUES (@Key, @Value, @UpdatedAt)
             ON CONFLICT(key) DO UPDATE SET value = @Value, updated_at = @UpdatedAt
             """;
 
-        await conn.ExecuteAsync(sql, new { Key = key, Value = json, UpdatedAt = updatedAt });
+        var updatedAt = DateTime.UtcNow.ToString("O");
+        var rows = values.Select(v => new { v.Key, Value = v.Json, UpdatedAt = updatedAt }).ToArray();
+        return _dbInit.WriteTurns.WriteShortAsync((conn, tx) => conn.ExecuteAsync(sql, rows, tx));
     }
 
     public async Task<string?> GetRawAsync(string key)
@@ -54,15 +54,13 @@ public class AppConfigService : IAppConfigService
 
     public async Task<bool> TrySetRawAsync(string key, string? expected, string json)
     {
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
         const string sql = """
             INSERT INTO settings (key, value, updated_at) VALUES (@Key, @Value, @UpdatedAt)
             ON CONFLICT(key) DO UPDATE SET value = @Value, updated_at = @UpdatedAt WHERE settings.value = @Expected
             """;
 
-        return await conn.ExecuteAsync(sql,
-            new { Key = key, Value = json, UpdatedAt = DateTime.UtcNow.ToString("O"), Expected = expected }) > 0;
+        var row = new { Key = key, Value = json, UpdatedAt = DateTime.UtcNow.ToString("O"), Expected = expected };
+        return await _dbInit.WriteTurns.WriteShortAsync((conn, tx) => conn.ExecuteAsync(sql, row, tx)) > 0;
     }
 
     public async Task<AppSettings> LoadSettingsAsync()
@@ -120,16 +118,14 @@ public class AppConfigService : IAppConfigService
         return settings;
     }
 
-    public async Task SaveSettingsAsync(AppSettings settings)
-    {
-        await SetAsync("connection.defaultPortName", settings.DefaultPortName);
-        await SetAsync("connection.defaultBaudRate", settings.DefaultBaudRate);
-        await SetAsync("connection.defaultIpAddress", settings.DefaultIpAddress);
-        await SetAsync("connection.defaultPort", settings.DefaultPort);
-        await SetAsync("storage.dataPath", settings.DataStoragePath);
-        await SetAsync("storage.autoSave", settings.AutoSaveEnabled);
-        await SetAsync("chart.refreshRate", settings.ChartRefreshRate);
-        await SetAsync("ui.theme", settings.ThemeName);
-        await SetAsync("ui.workbenchPanels", settings.WorkbenchPanels);
-    }
+    public Task SaveSettingsAsync(AppSettings settings) => SetAllAsync(
+        ("connection.defaultPortName", JsonSerializer.Serialize(settings.DefaultPortName)),
+        ("connection.defaultBaudRate", JsonSerializer.Serialize(settings.DefaultBaudRate)),
+        ("connection.defaultIpAddress", JsonSerializer.Serialize(settings.DefaultIpAddress)),
+        ("connection.defaultPort", JsonSerializer.Serialize(settings.DefaultPort)),
+        ("storage.dataPath", JsonSerializer.Serialize(settings.DataStoragePath)),
+        ("storage.autoSave", JsonSerializer.Serialize(settings.AutoSaveEnabled)),
+        ("chart.refreshRate", JsonSerializer.Serialize(settings.ChartRefreshRate)),
+        ("ui.theme", JsonSerializer.Serialize(settings.ThemeName)),
+        ("ui.workbenchPanels", JsonSerializer.Serialize(settings.WorkbenchPanels)));
 }

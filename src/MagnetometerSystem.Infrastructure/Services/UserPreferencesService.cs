@@ -23,21 +23,20 @@ public class UserPreferencesService : IUserPreferencesService
         return json == null ? default : JsonSerializer.Deserialize<T>(json);
     }
 
-    public async Task SetPreferenceAsync<T>(string key, T value)
+    public Task SetPreferenceAsync<T>(string key, T value)
     {
-        using var connection = SqliteConnections.Open(_dbInitializer.ConnectionString);
-
         var json = JsonSerializer.Serialize(value);
         var sql = @"
             INSERT INTO user_preferences (key, value, updated_at)
             VALUES (@Key, @Value, @UpdatedAt)
             ON CONFLICT(key) DO UPDATE SET value = @Value, updated_at = @UpdatedAt";
 
-        await connection.ExecuteAsync(sql, new
+        var row = new
         {
             Key = key,
             Value = json,
             UpdatedAt = DateTime.UtcNow.ToString("O")
-        });
+        };
+        return _dbInitializer.WriteTurns.WriteShortAsync((connection, tx) => connection.ExecuteAsync(sql, row, tx));
     }
 }
