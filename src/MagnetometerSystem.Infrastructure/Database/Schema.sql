@@ -59,7 +59,14 @@ CREATE TABLE IF NOT EXISTS session_deletions (
     started_at  TEXT NOT NULL
 );
 
--- 采集途中电脑时钟被调整的记录；读数时间本身已保持连续。随会话行级联清除，旧版本程序删除会话时也一样。
+-- 每个会话最后一批读数交给存储时的采集时钟时间，与那批读数同时提交；会话没有正常结束时，用它限制结束时间。
+-- 没有这一行的会话由旧版本创建。
+CREATE TABLE IF NOT EXISTS session_receipts (
+    session_id       TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    last_received_at TEXT NOT NULL  -- UTC，只增不减
+);
+
+-- 采集途中电脑时钟被调整的记录，只用于显示；读数时间本身已保持连续。随会话行级联清除，旧版本程序删除会话时也一样。
 CREATE TABLE IF NOT EXISTS session_clock_events (
     session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     seq             INTEGER NOT NULL,   -- 会话内第几次调整，从 0 开始；重复写入靠它忽略

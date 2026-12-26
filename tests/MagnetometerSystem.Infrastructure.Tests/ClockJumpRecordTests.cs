@@ -42,7 +42,7 @@ public sealed class ClockJumpRecordTests : IAsyncLifetime
         _storage = new SqliteStorageService(database, _bus, StorageBusyLimits.Default);
     }
 
-    /// <param name="deviceTime">CTM 协议的会话，读数时间由设备给出。</param>
+    /// <param name="deviceTime">通道是 D、H、Z、T：CTM 协议的会话，或通道恰好同名的普通协议。</param>
     private Task<string> StartAsync(bool deviceTime = false)
     {
         var ctm = ProtocolConfig.CreateCtmbs3X2000();
@@ -182,15 +182,17 @@ public sealed class ClockJumpRecordTests : IAsyncLifetime
         Assert.Equal(TimeSpan.FromMinutes(2), info.Duration);
     }
 
-    /// <summary>电脑打时间的会话取最后一条读数，记录丢了也不会截短。</summary>
-    [Fact]
-    public async Task AComputerTimedSessionDoesNotNeedTheRecordToRecover()
+    /// <summary>调整的记录只用于显示，丢了也不影响恢复。</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryDoesNotNeedTheRecord(bool deviceTime)
     {
-        var session = await StartAsync();
-        await SaveAsync(session);
+        var session = await StartAsync(deviceTime);
+        await SaveAsync(session, deviceTime);
         _system.Advance(TimeSpan.FromHours(9));
         _system.Jump(-Hours8);
-        var last = await SaveAsync(session);
+        var last = await SaveAsync(session, deviceTime);
         await OpenAsync();
         await QueryAsync<object>("DELETE FROM session_clock_events");
         _system.Advance(TimeSpan.FromMinutes(1));
@@ -198,46 +200,182 @@ public sealed class ClockJumpRecordTests : IAsyncLifetime
         Assert.Equal(last, (await SessionAsync(session)).EndedAtUtc);
     }
 
-    /// <summary>设备时间不超前时取最后一条读数；超前 5 小时则到恢复时为止，与采集途中怎样调整过无关。</summary>
+    private Task<string> ReceiptAsync(string session) =>
+        QueryAsync<string>("SELECT last_received_at FROM session_receipts WHERE session_id = @session", new { session });
+
+    /// <summary>
+    /// 09:00 开始，18:00 调整，18:01 最后一批读数，随后异常退出。恢复时的电脑时间不论是没改回、改对了还是差几年，
+    /// 都在 18:01 结束；设备时间超前也一样。调整那一行照常显示。
+    /// </summary>
     [Theory]
-    [InlineData(new int[0])]
-    [InlineData(new[] { -5 })]
-    [InlineData(new[] { -10, 10 })]
-    [InlineData(new[] { ClockJumps.Back })]
-    [InlineData(new[] { ClockJumps.Forward })]
-    [InlineData(new[] { ClockJumps.Back, ClockJumps.Forward })]
-    public async Task ADeviceAheadOfTheComputerNeverExtendsARecoveredSession(int[] changes)
+    [InlineData(false, 0, new int[0])]  // 普通协议
+    [InlineData(false, 0, new[] { ClockJumps.Forward })]
+    [InlineData(false, 0, new[] { ClockJumps.Back })]
+    [InlineData(true, 0, new int[0])]   // CTM，或通道恰好同名的普通协议
+    [InlineData(true, 0, new[] { ClockJumps.Forward })]
+    [InlineData(true, 0, new[] { ClockJumps.Back })]
+    [InlineData(true, 5, new int[0])]   // CTM，设备超前 5 小时
+    [InlineData(true, 5, new[] { ClockJumps.Forward })]
+    [InlineData(true, 5, new[] { ClockJumps.Back })]
+    [InlineData(true, 5, new[] { -5 })]
+    [InlineData(true, 5, new[] { -10, 10 })]
+    [InlineData(true, 5, new[] { ClockJumps.Back, ClockJumps.Forward })]
+    public async Task ARecoveredSessionEndsTheSameWhateverTheComputerTimeIsNow(bool deviceTime, int aheadHours, int[] changes)
     {
-        foreach (var ahead in new[] { TimeSpan.Zero, TimeSpan.FromHours(5) })
+        var ahead = TimeSpan.FromHours(aheadHours);
+        var started = _system.UtcNow;
+        var session = await StartAsync(deviceTime);
+        await SaveAsync(session, deviceTime, ahead);
+        _system.Advance(TimeSpan.FromHours(9));
+        await SaveAsync(session, deviceTime, ahead);
+        foreach (var change in changes)
         {
-            var begun = _system.UtcNow;
-            var session = await StartAsync(deviceTime: true);
-            _system.Advance(TimeSpan.FromHours(9));
-            var last = await SaveAsync(session, true, ahead);
-            foreach (var change in changes)
-            {
-                _system.Jump(TimeSpan.FromSeconds(change));
-                last = await SaveAsync(session, true, ahead);
-                _system.Advance(TimeSpan.FromMinutes(1));
-            }
-            await OpenAsync();
-            _system.Advance(TimeSpan.FromMinutes(1));
+            _system.Jump(TimeSpan.FromSeconds(change));
+            await SaveAsync(session, deviceTime, ahead);
+        }
+        _system.Advance(TimeSpan.FromMinutes(1));
+        await SaveAsync(session, deviceTime, ahead);
+        await OpenAsync();
+
+        _system.Advance(TimeSpan.FromMinutes(1));
+        var correct = started.AddHours(9).AddMinutes(2);
+        foreach (var now in new[] { _system.UtcNow, correct, correct.AddHours(8), correct.AddHours(-8), correct.AddHours(-12), correct.AddYears(-5), correct.AddYears(5) })
+        {
+            _system.Jump(now - _system.UtcNow);
             await _storage.RecoverSessionAsync(session);
-            var elapsed = TimeSpan.FromHours(9) + TimeSpan.FromMinutes(changes.Length + 1);
-            Assert.Equal(ahead == TimeSpan.Zero ? last : begun + elapsed, (await SessionAsync(session)).EndedAtUtc);
+            var info = await SessionAsync(session);
+            Assert.Equal((started.AddHours(9).AddMinutes(1), 3L + changes.Length), (info.EndedAtUtc!.Value, info.TotalReadings));
+            Assert.Equal(changes.Select(c => TimeSpan.FromSeconds(c)), info.ClockJumps.Select(j => j.Change));
+            await QueryAsync<object>("UPDATE sessions SET ended_at = NULL WHERE id = @session", new { session }); // 换一个电脑时间再恢复一次
         }
     }
 
-    [Fact]
-    public async Task AClockNowBeforeTheSessionStartedIsNotUsedToLimitIt()
+    /// <summary>
+    /// 旧版本留下的会话，电脑曾经快 8 小时又改回：和旧版本一样，用现在的系统时间限制结束时间。
+    /// </summary>
+    [Theory]
+    [InlineData(true, 40, 40)]    // 旧库升级后恢复：现在 09:40，读数最晚 17:30
+    [InlineData(false, 40, 40)]   // 旧版本在新库里创建
+    [InlineData(true, 540, 510)]  // 现在 18:00，已晚于最后一条读数
+    [InlineData(false, 540, 510)]
+    [InlineData(true, -60, 510)]  // 现在比开始还早，不能用它限制
+    [InlineData(false, -60, 510)]
+    public async Task ASessionLeftByAnOlderVersionIsRecoveredAsBefore(bool oldDatabase, int nowMinutes, int expectedMinutes)
     {
-        var session = await StartAsync(deviceTime: true);
-        _system.Advance(TimeSpan.FromMinutes(10));
-        var last = await SaveAsync(session, true);
+        if (oldDatabase)
+        {
+            _storage.Dispose();
+            await QueryAsync<object>("DROP TABLE session_clock_events; DROP TABLE session_receipts");
+        }
+        var started = _system.UtcNow;
+        await QueryAsync<object>("""
+            INSERT INTO sessions (id, name, started_at, sensor_type, sample_rate, channel_count, channel_names, channel_units, connection_type)
+            VALUES ('old', '旧版本', @started, 'Generic', 1, 3, '["X","Y","Z"]', '["nT","nT","nT"]', 'Tcp')
+            """, new { started = started.ToString("O") });
+        foreach (var minutes in new[] { 0, 510, 35 })
+            await QueryAsync<object>("INSERT INTO readings (session_id, timestamp, data) VALUES ('old', @at, @data)",
+                new { at = started.AddMinutes(minutes).ToString("O"), data = """{"values":[1,2,3],"original":null}""" });
+        if (oldDatabase) await OpenAsync();
+
+        // 正在进行的另一个会话有偏移，也不影响。
+        _system.Jump(TimeSpan.FromMinutes(nowMinutes - 5));
+        await SaveAsync(await StartAsync());
+        _system.Jump(TimeSpan.FromMinutes(5));
+        Assert.NotEqual(_system.UtcNow, _bus.Clock.UtcNow);
+
+        await _storage.RecoverSessionAsync("old");
+        var info = await SessionAsync("old");
+        Assert.Equal((started.AddMinutes(expectedMinutes), 3L), (info.EndedAtUtc!.Value, info.TotalReadings));
+    }
+
+    /// <summary>接收时间在读数交给存储时就定下，数据库被占用时等待、失败后重试都不改变它。</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WaitingAndRetryingKeepTheOriginalReceiptTime(bool busy)
+    {
+        var session = await StartAsync();
+        await SaveAsync(session);
+        _system.Advance(TimeSpan.FromMinutes(1));
+        var received = _system.UtcNow;
+        if (busy)
+        {
+            await using var other = new SqliteConnection($"Data Source={DbPath}");
+            await other.OpenAsync();
+            await other.ExecuteAsync("BEGIN IMMEDIATE");
+            var saving = SaveAsync(session);
+            _system.Advance(TimeSpan.FromHours(1));
+            await Task.Delay(1500); // 至少经过一次等待超时后的重试
+            Assert.False(saving.IsCompleted);
+            await other.ExecuteAsync("ROLLBACK");
+            await saving;
+        }
+        else
+        {
+            await QueryAsync<object>("CREATE TRIGGER fail_reading BEFORE INSERT ON readings BEGIN SELECT RAISE(ABORT, '测试'); END");
+            await Assert.ThrowsAnyAsync<Exception>(() => SaveAsync(session));
+            _system.Advance(TimeSpan.FromHours(1));
+            await QueryAsync<object>("DROP TRIGGER fail_reading");
+            await _storage.RetryPendingWritesAsync();
+        }
+        Assert.Equal(received.ToString("O"), await ReceiptAsync(session));
+        Assert.Equal(2, await QueryAsync<long>("SELECT COUNT(*) FROM readings"));
+    }
+
+    [Fact]
+    public async Task TheReceiptTimeNeverGoesBackWithASmallSync()
+    {
+        var session = await StartAsync();
+        _system.Advance(TimeSpan.FromSeconds(10));
+        _system.Jump(TimeSpan.FromSeconds(1.5));
+        var latest = await SaveAsync(session);
+        _system.Jump(TimeSpan.FromSeconds(-1.5));
+        await SaveAsync(session);
+        Assert.Equal(latest.ToString("O"), await ReceiptAsync(session));
+    }
+
+    /// <summary>接收时间写不进去时，读数和调整的记录照常保存；恢复时按没有这项依据处理。</summary>
+    [Fact]
+    public async Task FailingToWriteTheReceiptTimeNeverAffectsTheReadings()
+    {
+        var faults = 0;
+        _bus.AcquisitionFaulted += _ => faults++;
+        await QueryAsync<object>("CREATE TRIGGER fail_receipt BEFORE INSERT ON session_receipts BEGIN SELECT RAISE(ABORT, '测试'); END");
+        var session = await StartAsync();
+        await SaveAsync(session);
+        _system.Advance(TimeSpan.FromMinutes(1));
+        _system.Jump(Hours8);
+        var last = await SaveAsync(session);
+        Assert.Null(_storage.WriteStatus.LastError);
+        Assert.Equal((2L, 1L, 0L), (await QueryAsync<long>("SELECT COUNT(*) FROM readings"), await CountEventsAsync(), await QueryAsync<long>("SELECT COUNT(*) FROM session_receipts")));
+        Assert.Equal(0, faults);
+
         await OpenAsync();
-        _system.Jump(-Hours8); // 异常退出之后才调，没有记录
         await _storage.RecoverSessionAsync(session);
         Assert.Equal(last, (await SessionAsync(session)).EndedAtUtc);
+    }
+
+    /// <summary>读数、调整的记录和接收时间在同一个事务里：整笔回滚时都没有，重试后都有。</summary>
+    [Fact]
+    public async Task ReadingsAndRecordsAreCommittedTogetherOrNotAtAll()
+    {
+        var session = await StartAsync();
+        var first = await SaveAsync(session);
+        // 立即写入的那次总是失败，只有和第二条读数在同一个事务里才写得进去。
+        await QueryAsync<object>("CREATE TRIGGER only_with_readings BEFORE INSERT ON session_clock_events WHEN (SELECT COUNT(*) FROM readings) < 2 BEGIN SELECT RAISE(ABORT, '测试'); END");
+        // 读数和记录都写入之后，撤销整个事务。
+        await QueryAsync<object>("CREATE TRIGGER roll_back BEFORE INSERT ON session_receipts WHEN (SELECT COUNT(*) FROM session_clock_events) = 1 BEGIN SELECT RAISE(ROLLBACK, '测试'); END");
+        _system.Advance(TimeSpan.FromMinutes(1));
+        _system.Jump(-Hours8);
+        await Assert.ThrowsAnyAsync<Exception>(() => SaveAsync(session));
+        await _storage.ClockJumpSaving; // 立即写入已经试过，之后不会再有单独的写入
+        async Task<(long, long, string)> StoredAsync() => // 另一个连接
+            (await QueryAsync<long>("SELECT COUNT(*) FROM readings"), await CountEventsAsync(), await ReceiptAsync(session));
+        Assert.Equal((1L, 0L, first.ToString("O")), await StoredAsync());
+
+        await QueryAsync<object>("DROP TRIGGER roll_back");
+        await _storage.RetryPendingWritesAsync();
+        Assert.Equal((2L, 1L, first.AddMinutes(1).ToString("O")), await StoredAsync());
     }
 
     /// <summary>正在进行的另一个会话有偏移，不影响恢复旧会话。</summary>
@@ -260,7 +398,7 @@ public sealed class ClockJumpRecordTests : IAsyncLifetime
         Assert.NotEqual(_system.UtcNow, _bus.Clock.UtcNow);
 
         await _storage.RecoverSessionAsync(old);
-        Assert.Equal(deviceTime ? _system.UtcNow : last, (await SessionAsync(old)).EndedAtUtc);
+        Assert.Equal(deviceTime ? last - TimeSpan.FromHours(5) : last, (await SessionAsync(old)).EndedAtUtc);
     }
 
     /// <summary>没有建成或没有结束的会话不能让之后的会话带着旧偏移。</summary>
@@ -357,6 +495,7 @@ public sealed class ClockJumpRecordTests : IAsyncLifetime
             await _storage.DeleteSessionAsync(sessions[0], 2);
         Assert.Equal(sessions[1], await QueryAsync<string>("SELECT session_id FROM session_clock_events"));
         Assert.Equal(1, await CountEventsAsync());
+        Assert.Equal(sessions[1], await QueryAsync<string>("SELECT group_concat(session_id) FROM session_receipts"));
         Assert.Single((await SessionAsync(sessions[1])).ClockJumps);
     }
 
@@ -367,7 +506,7 @@ public sealed class ClockJumpRecordTests : IAsyncLifetime
         var at = await SaveAsync(old);
         await _storage.EndSessionAsync(old);
         _storage.Dispose();
-        await QueryAsync<object>("DROP TABLE session_clock_events"); // 0.6.41 及以前的数据库
+        await QueryAsync<object>("DROP TABLE session_clock_events; DROP TABLE session_receipts"); // 0.6.41 及以前的数据库
         await OpenAsync();
 
         var info = await SessionAsync(old);
