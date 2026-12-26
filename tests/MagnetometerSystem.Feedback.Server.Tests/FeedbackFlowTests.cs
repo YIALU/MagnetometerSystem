@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MagnetometerSystem.Core.Feedback;
 using MagnetometerSystem.Infrastructure.Feedback;
 using MagnetometerSystem.Feedback.Server;
@@ -104,6 +106,58 @@ public sealed class FeedbackFlowTests : IDisposable
         using var connection = new SqliteConnection($"Data Source={Database}"); connection.Open();
         using var command = connection.CreateCommand(); command.CommandText = "SELECT COUNT(*) FROM feedback";
         Assert.Equal(1L, command.ExecuteScalar());
+    }
+
+    [Fact]
+    public void ConcurrentSubmissionsAndReadsKeepEveryFeedbackWithoutErrors()
+    {
+        // 直接调用 FeedbackStore：HTTP 入口对同一来源每小时只接受 10 次提交。
+        const int threads = 4, rounds = 15;
+        var store = new FeedbackStore(Database);
+        var submitted = new ConcurrentDictionary<Guid, FeedbackSubmission>(); var errors = new ConcurrentQueue<Exception>();
+        using var together = new Barrier(threads);
+        var workers = Enumerable.Range(0, threads).Select(thread => new Thread(() =>
+        {
+            for (var round = 0; round < rounds; round++)
+            {
+                var request = Request() with { Description = $"线程 {thread} 第 {round} 条" };
+                together.SignalAndWait();
+                try
+                {
+                    submitted[request.FeedbackId] = request;
+                    Assert.Equal(request.FeedbackId, store.AcceptAsync(request).GetAwaiter().GetResult().FeedbackId);
+                    Assert.Equal("pending", store.ReceiptAsync(request.FeedbackId).GetAwaiter().GetResult()?.State);
+                    Assert.NotNull(store.NextAsync(default).GetAwaiter().GetResult());
+                }
+                catch (Exception ex) { errors.Enqueue(ex); }
+            }
+        }) { IsBackground = true }).ToArray();
+        foreach (var worker in workers) worker.Start();
+        foreach (var worker in workers) worker.Join();
+
+        Assert.Empty(errors);
+        using var connection = new SqliteConnection($"Data Source={Database}"); connection.Open();
+        using var command = connection.CreateCommand(); command.CommandText = "SELECT payload FROM feedback";
+        using var reader = command.ExecuteReader(); var stored = new List<FeedbackSubmission>();
+        while (reader.Read()) stored.Add(JsonSerializer.Deserialize<FeedbackSubmission>(reader.GetString(0))!);
+        Assert.Equal(threads * rounds, stored.Count);
+        Assert.All(stored, item => Assert.Equal(submitted[item.FeedbackId], item));
+    }
+
+    [Fact]
+    public void ServerCodeOpensDatabaseOnlyThroughTheLockedEntry()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "build.ps1"))) root = root.Parent ?? throw new FileNotFoundException("找不到 build.ps1");
+        var source = Path.Combine(root.FullName, "src", "MagnetometerSystem.Feedback.Server");
+        var code = Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories)
+            .Where(f => !Path.GetRelativePath(source, f).Replace('\\', '/').Split('/').Any(part => part is "obj" or "bin"))
+            .Select(File.ReadAllText).Where(text => text.Contains("Sqlite")).ToArray();
+        string[] Find(string pattern) => code.SelectMany(text => Regex.Matches(text, pattern).Select(match => match.Value)).ToArray();
+
+        Assert.Single(Find(@"new\s+SqliteConnection\s*\(|SqliteConnection\??\s+\w+\s*=\s*new\s*\("));
+        Assert.Equal(["lock (OpenGate) connection.Open("], Find(@"(lock \(OpenGate\) )?\w+\.Open(Async)?\s*\("));
+        Assert.Empty(Find(@"SqliteFactory|ClearAllPools|ClearPool\b"));
     }
 
     [Fact]
