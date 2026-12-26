@@ -17,6 +17,7 @@ public class UpdateStartupTests
     [Theory]
     [InlineData("latest")]
     [InlineData("failed")]
+    [InlineData("site certificate")]
     [InlineData("exception")]
     [InlineData("skipped")]
     public async Task StartupSuppressesUnwantedPromptsAndNeverDownloads(string scenario)
@@ -25,7 +26,8 @@ public class UpdateStartupTests
         var service = new RecordingService
         {
             Result = scenario == "latest" ? UpdateCheckResult.UpToDate()
-                : scenario == "failed" ? UpdateCheckResult.Failed("private detail") : UpdateCheckResult.Available(Info()),
+                : scenario == "failed" ? UpdateCheckResult.Failed("private detail")
+                : scenario == "site certificate" ? UpdateCheckResult.Failed("private detail") with { CertificateDate = CertificateDateProblem.SiteCertificate } : UpdateCheckResult.Available(Info()),
             ThrowOnCheck = scenario == "exception"
         };
         if (scenario == "skipped") await preferences.SetPreferenceAsync(UpdateCoordinator.KeySkippedVersion, "2.0.0");

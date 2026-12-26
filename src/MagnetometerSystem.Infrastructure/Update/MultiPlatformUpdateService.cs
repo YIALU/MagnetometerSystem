@@ -1,6 +1,7 @@
 using System.Net.Http;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Diagnostics;
+using MagnetometerSystem.Infrastructure.Security;
 
 namespace MagnetometerSystem.Infrastructure.Update;
 
@@ -12,6 +13,9 @@ public sealed class MultiPlatformUpdateService : IUpdateService, IDisposable
     public UpdateOptions Options { get; }
 
     public MultiPlatformUpdateService(UpdateOptions options) : this(options, null, null) { }
+    /// <summary>证书因日期不能通过校验时，核对网络时间后重试一次。</summary>
+    public MultiPlatformUpdateService(UpdateOptions options, TrustedTimeSource time)
+        : this(options, new CertificateTimeRetryHandler(time), new CertificateTimeRetryHandler(time)) { }
     internal MultiPlatformUpdateService(UpdateOptions options, HttpMessageHandler? gitee, HttpMessageHandler? github)
     {
         Options = options;
@@ -38,7 +42,7 @@ public sealed class MultiPlatformUpdateService : IUpdateService, IDisposable
         }
         return results.Any(x => x.Status == UpdateCheckStatus.UpToDate)
             ? UpdateCheckResult.UpToDate() with { WarningMessage = warning }
-            : UpdateCheckResult.Failed(warning ?? "没有可用的更新平台") with { IsCertificateDateError = results.Any(x => x.IsCertificateDateError) };
+            : UpdateCheckResult.Failed(warning ?? "没有可用的更新平台") with { CertificateDate = CertificateDateError.Combine(results.Select(x => x.CertificateDate)) };
     }
 
     public async Task<string> DownloadAsync(UpdateInfo info, IProgress<DownloadProgress>? progress, CancellationToken ct = default)

@@ -96,10 +96,12 @@ public partial class App : Application
             CurrentVersion = AppVersion.Number,
             PackageKind = AppVersion.PackageKind
         });
-        services.AddSingleton<IUpdateService, MultiPlatformUpdateService>();
+        services.AddSingleton(_ => new Infrastructure.Security.TrustedTimeSource(AppVersion.BuildTimeUtc));
+        services.AddSingleton<IUpdateService>(sp => new MultiPlatformUpdateService(
+            sp.GetRequiredService<UpdateOptions>(), sp.GetRequiredService<Infrastructure.Security.TrustedTimeSource>()));
         services.AddSingleton<UpdateCoordinator>();
-        services.AddSingleton<Core.Feedback.IFeedbackClient>(_ => new Infrastructure.Feedback.FeedbackClient(
-            new HttpClient { Timeout = TimeSpan.FromSeconds(30) }, FeedbackCoordinator.Endpoint));
+        services.AddSingleton<Core.Feedback.IFeedbackClient>(sp => new Infrastructure.Feedback.FeedbackClient(
+            new HttpClient(new Infrastructure.Security.CertificateTimeRetryHandler(sp.GetRequiredService<Infrastructure.Security.TrustedTimeSource>())) { Timeout = TimeSpan.FromSeconds(30) }, FeedbackCoordinator.Endpoint));
         services.AddSingleton(new Infrastructure.Feedback.FeedbackDraftStore(System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MagnetometerSystem", "feedback", "draft.json")));
         services.AddSingleton<Core.Feedback.IFeedbackLogSource>(_ => new Infrastructure.Feedback.FeedbackLogCollector(
