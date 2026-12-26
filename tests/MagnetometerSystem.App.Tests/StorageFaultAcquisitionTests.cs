@@ -487,10 +487,10 @@ public class StorageFaultAcquisitionTests
         await using var fixture = await Fixture.CreateAsync();
         fixture.Transport.ReleaseDisconnect.TrySetResult();
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
-        var shown = new List<string>();
+        var shown = new System.Collections.Concurrent.ConcurrentQueue<string>(); // 故障停止在后台线程更新状态
         fixture.ConnectionVm.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(ConnectionViewModel.StatusMessage)) shown.Add(fixture.ConnectionVm.StatusMessage);
+            if (e.PropertyName == nameof(ConnectionViewModel.StatusMessage)) shown.Enqueue(fixture.ConnectionVm.StatusMessage);
         };
         DateTime stopped;
         using (fixture.OccupyDatabase())
