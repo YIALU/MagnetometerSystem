@@ -431,7 +431,7 @@ public class ProtocolFlowTests
     }
 
     [Fact]
-    public Task TrafficLog_LargeFlushesUseOneResetAndKeepTheNewestEntries() => WpfTestHost.RunAsync(() =>
+    public Task TrafficLog_EachFlushNotifiesOnceAndKeepsTheNewestEntries() => WpfTestHost.RunAsync(() =>
     {
         using var vm = new DeviceCommandViewModel(new DataBus(), new EmptyCommandConfig());
         var enqueue = typeof(DeviceCommandViewModel).GetMethod("EnqueueEntry", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
@@ -445,28 +445,36 @@ public class ProtocolFlowTests
         var actions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
         vm.TrafficEntries.CollectionChanged += (_, e) => actions.Add(e.Action);
 
-        // 少量条目逐条追加。
+        // 每次刷新只发一个集合通知（不论条数），界面只重排、滚动一次。
         Receive(0, 3);
         flush.Invoke(vm, null);
-        Assert.Equal(3, actions.Count);
-        Assert.All(actions, a => Assert.Equal(System.Collections.Specialized.NotifyCollectionChangedAction.Add, a));
+        Assert.Single(actions);
+        Assert.Equal(["#0", "#1", "#2"], vm.TrafficEntries.Select(e => e.Content));
 
-        // 高速设备一次刷新 700 个接收块：只发一个 Reset，保留最新的 500 条。
+        // 高速设备一次刷新 700 个接收块：保留最新的 500 条。
         actions.Clear();
         Receive(3, 700);
         flush.Invoke(vm, null);
-        Assert.Equal([System.Collections.Specialized.NotifyCollectionChangedAction.Reset], actions);
+        Assert.Single(actions);
         Assert.Equal(500, vm.TrafficEntries.Count);
         Assert.Equal("#203", vm.TrafficEntries[0].Content);
         Assert.Equal("#702", vm.TrafficEntries[^1].Content);
 
-        // 已满时少量新条目仍逐条追加并挤掉最旧的。
+        // 已满时少量新条目挤掉最旧的，仍只通知一次；顺序不变。
         actions.Clear();
         Receive(703, 2);
         flush.Invoke(vm, null);
-        Assert.Equal(4, actions.Count); // 2 次追加 + 2 次移除
+        Assert.Single(actions);
         Assert.Equal(500, vm.TrafficEntries.Count);
+        Assert.Equal("#205", vm.TrafficEntries[0].Content);
         Assert.Equal("#704", vm.TrafficEntries[^1].Content);
+        Assert.Equal(Enumerable.Range(205, 500).Select(i => $"#{i}"), vm.TrafficEntries.Select(e => e.Content));
+
+        // 没有新条目时不通知。
+        actions.Clear();
+        flush.Invoke(vm, null);
+        Assert.Empty(actions);
+        Assert.Equal(200, vm.DroppedTrafficEntries); // 一次入队 700 条时缓冲只留最新 500 条，其余计入丢弃
         return Task.CompletedTask;
     });
 

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
@@ -79,9 +80,11 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _statisticsText = "";
 
-    /// <summary>滚动统计表（原始值）；最多每 0.5 s 更新一次，避免列表随绘图刷新频繁重建。</summary>
-    [ObservableProperty]
-    private IReadOnlyList<LiveStatisticsRow> _statisticsRows = [];
+    /// <summary>
+    /// 滚动统计表（原始值）；最多每 0.5 s 更新一次。通道不变时原地更新各行的数值，不重建行控件
+    /// （整表替换会每次重新生成行控件，旧行离开可视树时其中的绑定还会报错）。
+    /// </summary>
+    public ObservableCollection<LiveStatisticsRow> StatisticsRows { get; } = new();
     private DateTime _lastStatisticsRowsUpdate = DateTime.MinValue;
     // 因为 0.5 s 间隔还没有显示的最新统计；之后没有新数据时由定时器补上。
     private IReadOnlyList<LiveStatisticsRow>? _pendingStatisticsRows;
@@ -379,8 +382,18 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             ShowPendingStatisticsRows();
             return;
         }
+        // 曲线不画时（折叠、最小化、换页）只需让最新值和统计跟上，不必按绘图刷新率每秒几十次地更新界面文字。
+        if (fromTimer && FrameReady is null)
+        {
+            if (Stopwatch.GetElapsedTime(_lastHiddenRefresh) < HiddenRefreshInterval) return;
+            _lastHiddenRefresh = Stopwatch.GetTimestamp();
+        }
         DrawFrame(version, fromTimer);
     }
+
+    /// <summary>曲线不画时定时刷新最新值与统计的最小间隔。</summary>
+    internal static readonly TimeSpan HiddenRefreshInterval = TimeSpan.FromMilliseconds(200);
+    private long _lastHiddenRefresh;
 
     private void DrawFrame(long version, bool fromTimer)
     {
@@ -452,12 +465,12 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     {
         var layout = Layout;
         _pendingStatisticsRows = null;
-        if (count <= 0 || layout.Count <= 0) { StatisticsText = ""; StatisticsRows = []; return; }
+        if (count <= 0 || layout.Count <= 0) { StatisticsText = ""; StatisticsRows.Clear(); return; }
 
         var statConfig = StatisticsConfig;
         var rows = LiveStatisticsCalculator
             .Compute(times, channelData, layout.Count, layout.Names, startIdx, count, statConfig.WindowSeconds)
-            .Select(s => new LiveStatisticsRow(s.Stats, layout.Units.ElementAtOrDefault(s.ChannelIndex) ?? "", s.Count))
+            .Select(s => new LiveStatisticsRow(s.Stats, layout.Units.ElementAtOrDefault(s.ChannelIndex) ?? "", s.Count, statConfig))
             .ToList();
         // 只限制定时刷新的更新频率；改设置、暂停、断开等直接触发的刷新之后可能不再有定时刷新，立即更新。
         _pendingStatisticsRows = rows;
@@ -473,7 +486,19 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         if (_pendingStatisticsRows is not { } rows || (now - _lastStatisticsRowsUpdate).TotalMilliseconds < 500) return;
         _lastStatisticsRowsUpdate = now;
         _pendingStatisticsRows = null;
-        StatisticsRows = rows;
+        ApplyStatisticsRows(rows);
+    }
+
+    /// <summary>行数不变时把新数值写进现有各行；通道数变化时才重建。</summary>
+    private void ApplyStatisticsRows(IReadOnlyList<LiveStatisticsRow> rows)
+    {
+        if (rows.Count == StatisticsRows.Count)
+        {
+            for (int i = 0; i < rows.Count; i++) StatisticsRows[i].CopyFrom(rows[i]);
+            return;
+        }
+        StatisticsRows.Clear();
+        foreach (var row in rows) StatisticsRows.Add(row);
     }
 
     [RelayCommand]
@@ -510,7 +535,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         _samples.Clear();
         DataPointCount = 0;
         StatisticsText = "暂无数据";
-        StatisticsRows = [];
+        StatisticsRows.Clear();
         _pendingStatisticsRows = null;
         Interval.ClearIntervalSelection();
         _pausedData = IsPaused ? CapturePlotData(includeAll: true) : null;
@@ -760,8 +785,27 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     }
 }
 
-/// <summary>统计表的一行：原始值统计 + 单位 + 参与点数。</summary>
-public sealed record LiveStatisticsRow(StatisticsResultItem Stats, string Unit, int Count)
+/// <summary>
+/// 统计表的一行：原始值统计 + 单位 + 参与点数。通道不变时由 <see cref="CopyFrom"/> 原地更新，行控件保持不变。
+/// <see cref="Config"/> 决定显示哪些统计量（行内直接绑定，不需要向上查找列表的 DataContext）。
+/// </summary>
+public sealed partial class LiveStatisticsRow(StatisticsResultItem stats, string unit, int count, StatisticsConfig config) : ObservableObject
 {
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Name))]
+    private StatisticsResultItem _stats = stats;
+
+    [ObservableProperty] private string _unit = unit;
+    [ObservableProperty] private int _count = count;
+    [ObservableProperty] private StatisticsConfig _config = config;
+
     public string Name => Stats.ChannelName;
+
+    internal void CopyFrom(LiveStatisticsRow other)
+    {
+        Stats = other.Stats;
+        Unit = other.Unit;
+        Count = other.Count;
+        Config = other.Config;
+    }
 }
