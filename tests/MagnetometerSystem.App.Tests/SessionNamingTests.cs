@@ -50,6 +50,61 @@ public class SessionNamingTests
         }
     });
 
+    [Fact]
+    public Task EditingNotesWhileTheNewNameIsStillBeingSaved_KeepsBoth() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"naming_{Guid.NewGuid():N}.db");
+        var db = new DatabaseInitializer(path);
+        await db.InitializeAsync();
+        var storage = new SqliteStorageService(db, new DataBus());
+        try
+        {
+            await storage.StartSessionAsync("原名称", new SensorConfig
+            {
+                Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
+            }, new ConnectionConfig());
+            var slow = new SlowFirstUpdate(storage); var dialogs = new FakeDialogService { TextAnswer = "新名称" };
+            var sessions = new SessionListViewModel(slow, new CsvExporter(slow), new DataBus(), new OrthogonalityCorrector(),
+                new SqliteCalibrationRepository(db), dialogs);
+            await sessions.EnsureLoadedAsync();
+
+            var renaming = sessions.RenameSessionCommand.ExecuteAsync(sessions.Sessions.Single());
+            await slow.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await sessions.RefreshSessionsCommand.ExecuteAsync(null); // 等待期间列表换成了新读取的对象，仍是原名称
+            dialogs.TextAnswer = "新备注";
+            var editing = sessions.EditNotesCommand.ExecuteAsync(sessions.Sessions.Single());
+            var exiting = sessions.WaitForEditsAsync(); // 此时退出软件，要等两项都写完
+            Assert.False(exiting.IsCompleted);
+            slow.Release.SetResult();
+            await exiting;
+            var stored = Assert.Single(await storage.GetSessionsAsync());
+            Assert.Equal(("新名称", "新备注"), (stored.Name, stored.Notes));
+            await Task.WhenAll(renaming, editing);
+            Assert.Empty(dialogs.Notifications);
+            var shown = Assert.Single(sessions.Sessions);
+            Assert.Equal(("新名称", "新备注"), (shown.Name, shown.Notes));
+        }
+        finally
+        {
+            storage.Dispose();
+            SqliteConnection.ClearAllPools();
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+                if (File.Exists(path + suffix)) File.Delete(path + suffix);
+        }
+    });
+
+    private sealed class SlowFirstUpdate(IDataStorageService inner) : StorageDecorator(inner)
+    {
+        private int _calls;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override async Task UpdateSessionAsync(string sessionId, string name, string? notes)
+        {
+            if (Interlocked.Increment(ref _calls) == 1) { Entered.SetResult(); await Release.Task; }
+            await base.UpdateSessionAsync(sessionId, name, notes);
+        }
+    }
+
     [Theory]
     [InlineData(null, "采集 2026-10-08 09:30:15")]
     [InlineData("  ", "采集 2026-10-08 09:30:15")]

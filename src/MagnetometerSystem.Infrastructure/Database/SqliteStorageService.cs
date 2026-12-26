@@ -53,6 +53,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus)
     {
         _dbInit = dbInit;
+        _writeTurn = dbInit.WriteTurns.Turn;
         _dataBus = dataBus;
 
         _writeChannel = Channel.CreateUnbounded<PendingBatch>(
@@ -555,20 +556,17 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         conn.ExecuteScalarAsync<long>("SELECT COUNT(*) FROM readings WHERE session_id = @sessionId", new { sessionId }, tx);
 
     /// <inheritdoc />
-    public async Task UpdateSessionAsync(string sessionId, string name, string? notes)
+    public Task UpdateSessionAsync(string sessionId, string name, string? notes) => _dbInit.WriteTurns.WriteShortAsync(async (conn, tx) =>
     {
-        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-        using var tx = conn.BeginTransaction();
         await ThrowIfDeletionPendingAsync(conn, tx, sessionId); // 名称里的“删除未完成”不能被盖掉
 
         const string sql = """
             UPDATE sessions SET name = @Name, notes = @Notes WHERE id = @Id
             """;
 
-        if (await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx) == 0)
-            throw new InvalidOperationException("会话已不存在，可能已在另一个窗口中删除。");
-        tx.Commit();
-    }
+        var updated = await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx);
+        return updated > 0 ? updated : throw new InvalidOperationException("会话已不存在，可能已在另一个窗口中删除。");
+    });
 
     #region 校正数据存储
 
@@ -675,6 +673,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     private const int SqliteBusy = 5;    // SQLITE_BUSY
     private const int SqliteLocked = 6;  // SQLITE_LOCKED
 
+    internal static bool IsBusy(SqliteException ex) => ex.SqliteErrorCode is SqliteBusy or SqliteLocked;
+
     private async Task WriteBatchAsync(IReadOnlyList<MagnetometerReading> batch)
     {
         const int maxAttempts = 3;
@@ -686,8 +686,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 return; // 成功落库
             }
             catch (SqliteException ex)
-                when ((ex.SqliteErrorCode == SqliteBusy || ex.SqliteErrorCode == SqliteLocked)
-                      && attempt < maxAttempts)
+                when (IsBusy(ex) && attempt < maxAttempts)
             {
                 int delayMs = attempt switch { 1 => 50, 2 => 150, _ => 450 };
                 System.Diagnostics.Trace.TraceWarning(

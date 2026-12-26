@@ -1,0 +1,61 @@
+using System.Diagnostics;
+using Microsoft.Data.Sqlite;
+
+namespace MagnetometerSystem.Infrastructure.Database;
+
+/// <summary>
+/// 本进程写同一个数据库的轮次。SQLite 不给等待写锁的连接排队，Microsoft.Data.Sqlite 只是每 150 ms 再试一次：
+/// 实时保存和批量任务不断写入时，不参加轮次的写入可能一直碰不上空档，等满时限后报 database is locked。
+/// </summary>
+internal sealed class DatabaseWriteTurns(Func<string> connectionString)
+{
+    /// <summary>短写入遇到其他程序占用写锁时的总时限；到时后不再重试。</summary>
+    private static readonly TimeSpan BusyTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>短写入占着轮次等其他程序的时间（秒）。到时让出轮次再试，不让实时保存跟着等。</summary>
+    private const int AttemptTimeoutSeconds = 1;
+
+    /// <summary>写入轮次。等待按先后顺序放行，实时保存最多等前面的一个批量小批次和一次短写入。</summary>
+    public SemaphoreSlim Turn { get; } = new(1, 1);
+
+    /// <summary>短写入逐个进行：保持调用顺序，连续修改时最后一次最后写入；同时最多一个去排轮次。</summary>
+    private readonly SemaphoreSlim _shortWrites = new(1, 1);
+
+    /// <summary>
+    /// 在一个短事务里写设置、名称等少量内容。立即返回调用线程，在后台等待和写入（这个库的异步方法实际同步执行）。
+    /// 只有 busy/locked 才重试；失败的事务已整体回滚，重做不会重复。
+    /// </summary>
+    public async Task<T> WriteShortAsync<T>(Func<SqliteConnection, SqliteTransaction, Task<T>> write)
+    {
+        var elapsed = Stopwatch.StartNew();
+        // 在调用线程上排队，不能放进 Task.Run，否则先后顺序不定。
+        await _shortWrites.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                while (true)
+                {
+                    await Turn.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        using var conn = SqliteConnections.Open(connectionString());
+                        conn.DefaultTimeout = AttemptTimeoutSeconds;
+                        using var tx = conn.BeginTransaction();
+                        var result = await write(conn, tx).ConfigureAwait(false);
+                        tx.Commit();
+                        return result;
+                    }
+                    catch (SqliteException ex)
+                        when (SqliteStorageService.IsBusy(ex) && elapsed.Elapsed < BusyTimeout)
+                    {
+                        Trace.TraceWarning($"短写入等待数据库写锁: {ex.Message}");
+                    }
+                    finally { Turn.Release(); }
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
+        }
+        finally { _shortWrites.Release(); }
+    }
+}

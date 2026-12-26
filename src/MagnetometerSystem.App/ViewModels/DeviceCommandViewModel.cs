@@ -348,6 +348,13 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         finally { _catalogSaveGate.Release(); }
     }
 
+    /// <summary>退出前等已提交的目录修改写完：后一次修改在等前一次时，还没有进入数据库的写入队列。</summary>
+    internal async Task WaitForCatalogSavesAsync()
+    {
+        await _catalogSaveGate.WaitAsync();
+        _catalogSaveGate.Release();
+    }
+
     private const string CatalogMergedNotice =
         "另一个窗口也修改了自定义命令，两边的修改已合并保存。同一组两边都改过时，本窗口的版本另存为“组名（本窗口）”。";
 

@@ -257,6 +257,9 @@ public partial class App : Application
             Serilog.Log.Warning("数据库未完成初始化，退出时不保存界面设置");
             return;
         }
+        await mainVm.DeviceCommandVM.WaitForCatalogSavesAsync();
+        await mainVm.SessionListVM.WaitForEditsAsync();
+        await mainVm.SettingsVM.SavePendingUpdateSourceAsync();
         await SaveCurrentSettingsAsync(mainVm, configService);
     }
 

@@ -17,8 +17,8 @@ public partial class SqliteStorageService
     /// <summary>批量任务遇到其他进程占用写锁时的最长等待；期间实时保存照常排队。</summary>
     private static readonly TimeSpan CorrectionBusyTimeout = TimeSpan.FromSeconds(60);
 
-    /// <summary>本进程的写入轮次。等待按先后顺序放行，实时保存最多等批量任务的一个小批次。</summary>
-    private readonly SemaphoreSlim _writeTurn = new(1, 1);
+    /// <summary>本进程的写入轮次，见 <see cref="DatabaseWriteTurns.Turn"/>。</summary>
+    private readonly SemaphoreSlim _writeTurn;
     private readonly SemaphoreSlim _correctionGate = new(1, 1);
 
     private sealed record CorrectionGeneration(string SessionId, string VersionId, string StorageId);
@@ -270,7 +270,7 @@ public partial class SqliteStorageService
                 held = locked.Elapsed;
             }
             catch (SqliteException ex)
-                when (ex.SqliteErrorCode is SqliteBusy or SqliteLocked && total.Elapsed < CorrectionBusyTimeout)
+                when (IsBusy(ex) && total.Elapsed < CorrectionBusyTimeout)
             {
                 Trace.TraceWarning($"批量任务等待数据库写锁: {ex.Message}");
             }
