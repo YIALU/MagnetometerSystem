@@ -37,6 +37,7 @@ public partial class SessionListViewModel : ObservableObject
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _editGate = new(1, 1);
     private bool _acceptingReadings;
+    private DateTime? _stoppedAtUtc;
     private int _storageFaulted;
     private long _sessionGeneration;
     private long _savedBaseline;
