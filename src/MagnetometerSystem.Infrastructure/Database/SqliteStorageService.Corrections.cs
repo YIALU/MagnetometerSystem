@@ -110,8 +110,7 @@ public partial class SqliteStorageService
         long[] carried = [];
         if (current != null)
         {
-            using var conn = new SqliteConnection(_dbInit.ConnectionString);
-            await conn.OpenAsync().ConfigureAwait(false);
+            using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
             carried = (await conn.QueryAsync<long>(
                 "SELECT DISTINCT original_reading_id FROM corrected_readings WHERE session_id=@sessionId AND correction_profile_id=@current",
                 new { sessionId, current }).ConfigureAwait(false)).Where(id => !rows.ContainsKey(id)).ToArray();
@@ -221,9 +220,8 @@ public partial class SqliteStorageService
     private async Task DiscardHiddenGenerationsAsync()
     {
         (string SessionId, string StorageId)[] hidden;
-        using (var conn = new SqliteConnection(_dbInit.ConnectionString))
+        using (var conn = SqliteConnections.Open(_dbInit.ConnectionString))
         {
-            await conn.OpenAsync().ConfigureAwait(false);
             hidden = (await conn.QueryAsync<(string, string)>(
                 "SELECT session_id, storage_id FROM correction_generations WHERE state <> 'ready'").ConfigureAwait(false)).ToArray();
         }
@@ -264,8 +262,7 @@ public partial class SqliteStorageService
             TimeSpan? held = null;
             try
             {
-                using var conn = new SqliteConnection(_dbInit.ConnectionString);
-                await conn.OpenAsync().ConfigureAwait(false);
+                using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
                 using var tx = conn.BeginTransaction();
                 var locked = Stopwatch.StartNew();
                 await write(conn, tx).ConfigureAwait(false);

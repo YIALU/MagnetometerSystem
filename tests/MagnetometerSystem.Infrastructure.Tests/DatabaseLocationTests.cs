@@ -15,7 +15,7 @@ public sealed class DatabaseLocationTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
         try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
     }
 
@@ -30,7 +30,7 @@ public sealed class DatabaseLocationTests : IDisposable
         await conn.ExecuteAsync(
             "INSERT INTO sessions (id, name, started_at, sensor_type, sample_rate, channel_count) VALUES (@Id, '旧会话', '2026-10-01T00:00:00Z', 'Custom', 10, 3)",
             new { Id = sessionId });
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
         return sessionId;
     }
 
@@ -63,7 +63,7 @@ public sealed class DatabaseLocationTests : IDisposable
         var legacySession = await CreateLegacyDatabaseWithSessionAsync();
         var existing = new DatabaseInitializer(TargetDb);
         await existing.InitializeAsync();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
 
         var db = new DatabaseInitializer(TargetDb, LegacyDb);
         await db.InitializeAsync();
@@ -77,7 +77,7 @@ public sealed class DatabaseLocationTests : IDisposable
     {
         await CreateLegacyDatabaseWithSessionAsync();
         await new DatabaseInitializer(TargetDb, LegacyDb).InitializeAsync();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
         foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(TargetDb + suffix);
 
         Assert.False(DatabaseLocation.MigrateIfNeeded(LegacyDb, TargetDb));
@@ -150,7 +150,7 @@ public sealed class DatabaseLocationTests : IDisposable
         await CreateLegacyDatabaseWithSessionAsync();
         var dataDir = Path.GetDirectoryName(TargetDb)!;
         await new DatabaseInitializer(TargetDb, LegacyDb).InitializeAsync();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
 
         // 已有权威数据库时直接选它，不做可写探测，也就不会因暂时不可写而回退到旧副本
         Assert.Equal(TargetDb, DatabaseLocation.ResolveDatabasePath(dataDir, Path.GetDirectoryName(LegacyDb)!));
@@ -202,7 +202,7 @@ public sealed class DatabaseLocationTests : IDisposable
         // 对方退出后再启动才迁移（本进程刚才沿用旧库时也登记了占用，换一个独立的旧目录验证释放后的路径）
         var otherLegacyDir = Path.Combine(_root, "legacy2");
         Directory.CreateDirectory(otherLegacyDir);
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
         foreach (var suffix in new[] { "", "-wal", "-shm" })
             if (File.Exists(LegacyDb + suffix)) File.Copy(LegacyDb + suffix, Path.Combine(otherLegacyDir, DatabaseLocation.FileName + suffix));
         var migrated = new DatabaseInitializer(TargetDb, Path.Combine(otherLegacyDir, DatabaseLocation.FileName));
@@ -235,12 +235,12 @@ public sealed class DatabaseLocationTests : IDisposable
         var markerPath = Path.Combine(Path.GetDirectoryName(TargetDb)!, DatabaseLocation.MigratedMarkerFileName);
         Directory.CreateDirectory(markerPath);
         await new DatabaseInitializer(TargetDb, LegacyDb).InitializeAsync();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
         Directory.Delete(markerPath);
 
         // 存储恢复可写后再启动：补写标记，之后删掉新库也不会再复制旧副本
         await new DatabaseInitializer(TargetDb, LegacyDb).InitializeAsync();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
         Assert.True(File.Exists(markerPath));
         foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(TargetDb + suffix);
         Assert.False(DatabaseLocation.MigrateIfNeeded(LegacyDb, TargetDb));
@@ -270,7 +270,7 @@ public sealed class DatabaseLocationTests : IDisposable
     {
         var sessionId = await CreateLegacyDatabaseWithSessionAsync();
         await new DatabaseInitializer(TargetDb, LegacyDb).InitializeAsync();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(LegacyDb, TargetDb);
 
         // 别的实例已迁移完成：即使本实例对程序目录的写入探测失败，也用新库而不回退旧副本
         var result = DatabaseLocation.MigrateOrDefer(LegacyDb, TargetDb, anotherInstanceRunning: false, fallbackWhenNotWritable: true);

@@ -16,6 +16,17 @@ public interface IAppConfigService
     Task SetAsync<T>(string key, T value);
 
     /// <summary>
+    /// 读取指定键保存的原文（JSON）。键不存在时返回 null。
+    /// </summary>
+    Task<string?> GetRawAsync(string key);
+
+    /// <summary>
+    /// 仅当库中的原文仍与 <paramref name="expected"/> 相同（null 表示键不存在）时写入 <paramref name="json"/>。
+    /// 比较和写入是一条语句，另一个程序窗口不能插在中间；内容已被改动时不写入并返回 false。
+    /// </summary>
+    Task<bool> TrySetRawAsync(string key, string? expected, string json);
+
+    /// <summary>
     /// 加载完整的应用设置。各字段从对应键读取，缺失时使用默认值。
     /// </summary>
     Task<AppSettings> LoadSettingsAsync();

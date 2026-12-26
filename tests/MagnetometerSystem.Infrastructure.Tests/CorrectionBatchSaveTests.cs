@@ -2,6 +2,7 @@ using Dapper;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Configuration;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
 using Microsoft.Data.Sqlite;
@@ -30,7 +31,7 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
     {
         await _storage.RetryPendingWritesAsync();
         _storage.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(_database.DatabasePath);
         Directory.Delete(_directory, recursive: true);
     }
 
@@ -49,6 +50,45 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
         Assert.True(savedDuringBatch > 0, "批量保存期间实时读数一条都没能提交");
         await AssertLiveCompleteAsync(live, saved);
         await AssertVersionCompleteAsync(history, "v1", 1);
+    }
+
+    [Fact]
+    public async Task LiveSaving_Reading_CorrectionsAndSettings_AtTheSameTime_KeepEveryRowAndValue()
+    {
+        var history = await CreateHistoryAsync(12_000);
+        var expected = history.Select(r => (r.Id, r.ChannelValues[0])).ToArray();
+        var live = await StartAsync();
+        var settings = new AppConfigService(_database);
+
+        var correcting = Task.Run(() => _storage.SaveCorrectedReadingsAsync(Correct(history, "v1", 1)));
+        var reading = Task.Run(async () =>
+        {
+            int rounds = 0;
+            for (; rounds == 0 || !correcting.IsCompleted; rounds++)
+                Assert.Equal(expected, (await _storage.GetReadingsAsync(history[0].SessionId)).Select(r => (r.Id, r.ChannelValues[0])));
+            return rounds;
+        });
+        var saving = Task.Run(async () =>
+        {
+            int count = 0;
+            for (; count == 0 || !correcting.IsCompleted; count++)
+            {
+                await settings.SetAsync($"concurrent.{count}", count);
+                Assert.Equal(count, await settings.GetAsync<int>($"concurrent.{count}"));
+            }
+            return count;
+        });
+        var (saved, _) = await SaveLiveUntilAsync(live, 0, correcting);
+        await correcting;
+        Assert.True(await reading > 0);
+        var settingCount = await saving;
+        await _storage.EndSessionAsync(live);
+
+        Assert.Empty(_faults);
+        await AssertLiveCompleteAsync(live, saved);
+        await AssertVersionCompleteAsync(history, "v1", 1);
+        Assert.Equal(settingCount, await CountAsync("settings WHERE key LIKE 'concurrent.%'"));
+        for (int i = 0; i < settingCount; i++) Assert.Equal(i, await settings.GetAsync<int>($"concurrent.{i}"));
     }
 
     [Fact]
@@ -354,15 +394,13 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
 
     private async Task ExecuteAsync(string sql)
     {
-        using var connection = new SqliteConnection(_database.ConnectionString);
-        await connection.OpenAsync();
+        using var connection = SqliteConnections.Open(_database.ConnectionString); // 与被测代码并发打开，走同一入口
         await connection.ExecuteAsync(sql);
     }
 
     private async Task<long> CountAsync(string table)
     {
-        using var connection = new SqliteConnection(_database.ConnectionString);
-        await connection.OpenAsync();
+        using var connection = SqliteConnections.Open(_database.ConnectionString); // 与被测代码并发打开，走同一入口
         return await connection.ExecuteScalarAsync<long>($"SELECT COUNT(*) FROM {table}");
     }
 }

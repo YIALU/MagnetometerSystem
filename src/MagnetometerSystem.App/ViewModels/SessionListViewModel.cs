@@ -532,8 +532,18 @@ public partial class SessionListViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"重命名失败: {ex.Message}");
-            await RefreshSessionsAsync(); // 输入期间可能已开始删除，换成最新状态
+            await ReportEditFailureAsync(session.Id, "新名称", ex);
         }
+    }
+
+    /// <summary>
+    /// 名称或备注没有写入：输入期间可能已开始删除，先换成最新状态；因此而失败时由列表和详情说明，其他原因弹窗说明。
+    /// </summary>
+    private async Task ReportEditFailureAsync(string sessionId, string what, Exception ex)
+    {
+        await RefreshSessionsAsync();
+        if (Sessions.FirstOrDefault(s => s.Id == sessionId) is { } current && !CanUseSession(current)) return;
+        _dialogs.Notify($"{what}没有保存：{ex.Message}", "没有保存");
     }
 
     [RelayCommand(CanExecute = nameof(CanUseSession))]
@@ -560,7 +570,7 @@ public partial class SessionListViewModel : ObservableObject
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError($"编辑备注失败: {ex.Message}");
-            await RefreshSessionsAsync(); // 输入期间可能已开始删除，换成最新状态
+            await ReportEditFailureAsync(session.Id, "备注", ex);
         }
     }
 

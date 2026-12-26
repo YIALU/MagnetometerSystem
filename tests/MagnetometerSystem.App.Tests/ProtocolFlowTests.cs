@@ -482,6 +482,8 @@ public class ProtocolFlowTests
     {
         public Task<T?> GetAsync<T>(string key) => Task.FromResult(default(T));
         public Task SetAsync<T>(string key, T value) => Task.CompletedTask;
+        public Task<string?> GetRawAsync(string key) => Task.FromResult<string?>(null);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => Task.FromResult(true);
         public Task<MagnetometerSystem.Infrastructure.Configuration.AppSettings> LoadSettingsAsync() => Task.FromResult(new MagnetometerSystem.Infrastructure.Configuration.AppSettings());
         public Task SaveSettingsAsync(MagnetometerSystem.Infrastructure.Configuration.AppSettings settings) => Task.CompletedTask;
     }

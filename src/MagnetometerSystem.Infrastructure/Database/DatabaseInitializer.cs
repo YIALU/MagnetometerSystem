@@ -86,8 +86,7 @@ public class DatabaseInitializer
             Directory.CreateDirectory(directory);
         }
 
-        using var connection = new SqliteConnection(BuildConnectionString(SqliteOpenMode.ReadWriteCreate));
-        await connection.OpenAsync();
+        using var connection = SqliteConnections.Open(BuildConnectionString(SqliteOpenMode.ReadWriteCreate));
         await connection.ExecuteAsync("PRAGMA journal_mode=WAL;");
         await connection.ExecuteAsync("PRAGMA foreign_keys=ON;");
 

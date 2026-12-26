@@ -300,6 +300,8 @@ public class ShutdownUpdateTests
         public TaskCompletionSource ReleaseSave { get; } = NewCompletion();
         public Task<T?> GetAsync<T>(string key) => Task.FromResult(default(T));
         public Task SetAsync<T>(string key, T value) => Task.CompletedTask;
+        public Task<string?> GetRawAsync(string key) => Task.FromResult<string?>(null);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => Task.FromResult(true);
         public Task<AppSettings> LoadSettingsAsync() => Task.FromResult(new AppSettings());
         public async Task SaveSettingsAsync(AppSettings settings) { SaveEntered.TrySetResult(); await ReleaseSave.Task; }
     }

@@ -682,10 +682,10 @@ public class CalibrationWizardTests
         Assert.Equal(CalibrationDataSource.File, vm.DataSource);
         Assert.Equal(3, vm.CollectedSampleCount);
 
-        // 选中的会话交给会话导入：来源切到会话；通道元数据不完整时不加载，保留原有样本。
+        // 选中的会话交给会话导入：通道元数据不完整时不加载，来源和样本都不变，只说明原因。
         dialogs.Session = new SessionInfo { Name = "缺通道名", ChannelCount = 3 };
         await vm.LoadFromSessionCommand.ExecuteAsync(null);
-        Assert.Equal(CalibrationDataSource.Session, vm.DataSource);
+        Assert.Equal(CalibrationDataSource.File, vm.DataSource);
         Assert.Contains("通道数不一致", vm.CollectionStatus);
         Assert.Equal(3, vm.CollectedSampleCount);
     });

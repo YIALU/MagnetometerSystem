@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using Dapper;
-using Microsoft.Data.Sqlite;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 
@@ -38,8 +37,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
              @ResidualMean, @ResidualStd, @SampleCount, @Notes)
             """;
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         await conn.ExecuteAsync(sql, new
         {
@@ -75,8 +73,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             sql += " WHERE sensor_serial = @SensorSerial";
         sql += " ORDER BY created_at DESC";
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync(sql, new { SensorSerial = sensorSerial });
         return rows.Select(MapToOrthogonalityParams).ToList().AsReadOnly();
@@ -86,8 +83,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
     {
         const string sql = "SELECT * FROM orthogonality_profiles WHERE id = @Id";
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var row = await conn.QueryFirstOrDefaultAsync(sql, new { Id = id });
         return row != null ? MapToOrthogonalityParams(row) : null;
@@ -97,8 +93,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
     {
         const string sql = "DELETE FROM orthogonality_profiles WHERE id = @Id";
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         await conn.ExecuteAsync(sql, new { Id = id });
     }
@@ -116,8 +111,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
              @OffsetValues, @GainValues, @Notes)
             """;
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         await conn.ExecuteAsync(sql, new
         {
@@ -140,8 +134,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             sql += " WHERE sensor_type = @SensorType";
         sql += " ORDER BY created_at DESC";
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync(sql,
             new { SensorType = sensorType?.ToString() });
@@ -152,8 +145,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
     {
         const string sql = "DELETE FROM calibration_profiles WHERE id = @Id";
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         await conn.ExecuteAsync(sql, new { Id = id });
     }
@@ -209,8 +201,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             SELECT last_insert_rowid();
             """;
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         return await conn.ExecuteScalarAsync<int>(sql, new
         {
@@ -231,8 +222,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             ORDER BY created_at DESC
             """;
 
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync(sql, new { DeviceId = deviceId });
         return rows.Select(MapToOrthogonalityRecord).ToList();

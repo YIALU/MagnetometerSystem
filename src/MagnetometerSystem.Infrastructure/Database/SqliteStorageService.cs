@@ -122,8 +122,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public async Task EndSessionAsync(string sessionId)
     {
         await WaitForPendingWritesAsync();
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var count = await CountReadingsAsync(conn, sessionId);
 
@@ -159,8 +158,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         await _writeTurn.WaitAsync();
         try
         {
-            using var conn = new SqliteConnection(_dbInit.ConnectionString);
-            await conn.OpenAsync();
+            using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
             await conn.ExecuteAsync(sql, parameters);
         }
         finally { _writeTurn.Release(); }
@@ -253,8 +251,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     /// <inheritdoc />
     public async Task<IReadOnlyList<SessionInfo>> GetSessionsAsync()
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         const string sql = """
             SELECT id, name, started_at, ended_at, sensor_type, sample_rate,
@@ -284,8 +281,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public async Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(
         string sessionId, DateTime? startTime = null, DateTime? endTime = null)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         using var tx = conn.BeginTransaction(deferred: true); // 删除标记与数据取自同一快照
 
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
@@ -325,8 +321,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         using var tx = conn.BeginTransaction(deferred: true); // 删除标记与数据取自同一快照
 
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
@@ -372,8 +367,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         using var hold = DatabaseLocks.TryHoldSession(_dbInit.DatabasePath, sessionId);
         // 只是查看：没有锁记录的会话不能因为这次检查而留下记录。
         if (hold is { ExistedBefore: false }) hold.DeleteFileOnRelease = true;
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         var (exists, endedAt) = await ReadDeletableSessionAsync(conn, null, sessionId);
         if (!exists) throw new ArgumentException($"会话不存在: {sessionId}");
         var activity = hold == null ? SessionActivity.InUse
@@ -390,8 +384,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         await _writeTurn.WaitAsync();
         try
         {
-            using var conn = new SqliteConnection(_dbInit.ConnectionString);
-            await conn.OpenAsync();
+            using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
             using var tx = conn.BeginTransaction();
             var (exists, endedAt) = await ReadDeletableSessionAsync(conn, tx, sessionId);
             if (!exists) throw new ArgumentException($"会话不存在: {sessionId}");
@@ -422,9 +415,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     {
         await Task.Run(async () =>
         {
-            using (var check = new SqliteConnection(_dbInit.ConnectionString))
+            using (var check = SqliteConnections.Open(_dbInit.ConnectionString))
             {
-                await check.OpenAsync();
                 await ReadDeletableSessionAsync(check, null, sessionId); // 旧格式数据不论是否在采集都不能删除
             }
             // 会话锁从检查一直持有到全部删完；它只在创建会话时取得，此后不会再有实例开始采集这个会话。
@@ -458,9 +450,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     {
         // 大会话计数较慢，不在写锁内进行；事务内再确认计数之后没有新增读数（自增 id 只增不减）。
         long counted, lastId;
-        using (var conn = new SqliteConnection(_dbInit.ConnectionString))
+        using (var conn = SqliteConnections.Open(_dbInit.ConnectionString))
         {
-            await conn.OpenAsync();
             lastId = await conn.ExecuteScalarAsync<long>("SELECT COALESCE(MAX(id), 0) FROM readings");
             counted = expectedReadings == null ? 0 : await conn.ExecuteScalarAsync<long>(
                 "SELECT COUNT(*) FROM readings WHERE session_id = @sessionId AND +id <= @lastId", new { sessionId, lastId });
@@ -529,8 +520,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
     private async Task<long> CountRowsAsync(string table, string sessionId)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         return await conn.ExecuteScalarAsync<long>($"SELECT COUNT(*) FROM {table} WHERE session_id = @sessionId", new { sessionId });
     }
 
@@ -567,8 +557,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     /// <inheritdoc />
     public async Task UpdateSessionAsync(string sessionId, string name, string? notes)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         using var tx = conn.BeginTransaction();
         await ThrowIfDeletionPendingAsync(conn, tx, sessionId); // 名称里的“删除未完成”不能被盖掉
 
@@ -576,7 +565,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             UPDATE sessions SET name = @Name, notes = @Notes WHERE id = @Id
             """;
 
-        await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx);
+        if (await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx) == 0)
+            throw new InvalidOperationException("会话已不存在，可能已在另一个窗口中删除。");
         tx.Commit();
     }
 
@@ -586,8 +576,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public async Task<IReadOnlyList<CorrectedReading>> GetCorrectedReadingsAsync(
         string sessionId, string? correctionProfileId = null)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var channelNames = await GetChannelNamesAsync(conn, sessionId);
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
@@ -620,8 +609,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     /// <inheritdoc />
     public async Task<IReadOnlyList<string>> GetCorrectionVersionIdsAsync(string sessionId)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         using var tx = conn.BeginTransaction(deferred: true);
         await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         return (await GetVisibleGenerationsAsync(conn, tx, sessionId))
@@ -719,8 +707,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
     private async Task WriteBatchInTurnAsync(IReadOnlyList<MagnetometerReading> batch)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var sessionToNames = new Dictionary<string, string[]>();
         foreach (var r in batch)

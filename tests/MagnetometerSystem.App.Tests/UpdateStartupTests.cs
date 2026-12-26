@@ -122,7 +122,8 @@ public class UpdateStartupTests
     });
 
     [Fact]
-    public async Task SameDayRestartRestoresBadgeFromSavedVersionWithoutNetwork()
+    // 使用数据库的用例都在 WpfTestHost 中逐个运行：它们结束时清理全部连接池，不能与别的数据库用例同时进行。
+    public Task SameDayRestartRestoresBadgeFromSavedVersionWithoutNetwork() => WpfTestHost.RunAsync(async () =>
     {
         var directory = Path.Combine(Path.GetTempPath(), "update-known-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
@@ -151,7 +152,7 @@ public class UpdateStartupTests
             Assert.Same(restored, restarted.LastKnownUpdate); // 角标点开直接用它，不重新联网。
         }
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(directory, true); }
-    }
+    });
 
     [Theory]
     [InlineData("skipped")]

@@ -148,6 +148,104 @@ public sealed class CommandPageTests
         Assert.Equal(["Imported"], restarted.Commands.Groups.Select(g => g.Name));
     });
 
+    // ---- 两个窗口同时编辑命令目录 ----
+
+    [Fact]
+    public Task TwoWindowsEditingTheCatalog_KeepBothSides() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var first = await files.StartAsync();
+        await using var second = await files.StartAsync();
+
+        await first.Commands.AddUserGroupAsync("A");
+        Assert.Null(first.Commands.CatalogNotice);
+        await second.Commands.AddUserGroupAsync("B");
+
+        Assert.Equal(["Custom", "A", "B"], second.Commands.Groups.Select(g => g.Name));
+        Assert.Equal("B", second.Commands.SelectedGroup?.Name);
+        Assert.Contains("另一个窗口", second.Commands.CatalogNotice);
+        await using (var restarted = await files.StartAsync())
+            Assert.Equal(["Custom", "A", "B"], restarted.Commands.Groups.Select(g => g.Name));
+
+        // 合并之后继续编辑不再提示；第一个窗口随后保存也不会盖掉 B。
+        await second.Commands.AddUserGroupAsync("B2");
+        Assert.Null(second.Commands.CatalogNotice);
+        await first.Commands.AddUserGroupAsync("A2");
+        await using (var restarted = await files.StartAsync())
+            Assert.Equal(["Custom", "A", "B", "B2", "A2"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task TwoWindowsEditingTheSameGroup_KeepBothVersions() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var first = await files.StartAsync();
+        await using var second = await files.StartAsync();
+
+        first.Commands.Groups[0].Commands.Add(new() { Name = "FromFirst", Template = "1" });
+        await first.Commands.AddUserGroupAsync("A");
+        second.Commands.Groups[0].Commands.Add(new() { Name = "FromSecond", Template = "2" });
+        await second.Commands.AddUserGroupAsync("B");
+
+        await using var restarted = await files.StartAsync();
+        var groups = restarted.Commands.Groups;
+        Assert.Equal(["Custom", "A", "Custom（本窗口）", "B"], groups.Select(g => g.Name));
+        Assert.Equal(["Ping", "FromFirst"], groups[0].Commands.Select(c => c.Name));
+        Assert.Equal(["Ping", "FromSecond"], groups[2].Commands.Select(c => c.Name));
+        Assert.Equal(4, groups.Select(g => g.Id).Distinct().Count());
+    });
+
+    /// <summary>旧版本软件整份写回，不检查；新版本随后保存时保留它写入的命令。</summary>
+    [Fact]
+    public Task CatalogWrittenByAnOlderVersion_IsKeptWhenImporting() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var other = CustomCatalog();
+        other.Groups[0] = System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>((await files.ReadRawCatalogAsync())!)!.Groups[0];
+        other.Groups.Add(new() { Name = "Old", Commands = [new() { Name = "O", Template = "O" }] });
+        await new AppConfigService(app.Database).SetAsync(CatalogKey, other);
+
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json",
+            "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}"));
+
+        // 导入本来就要替换 Custom，它在另一边也没有改过；Old 是另一边新增的，必须保留。
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Old", "Imported"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task UnreadableCatalogWrittenElsewhere_IsNotOverwritten() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        await new AppConfigService(app.Database).SetAsync(CatalogKey, new { Groups = (object?)null });
+        var raw = await files.ReadRawCatalogAsync();
+
+        await app.Commands.AddUserGroupAsync("New");
+
+        Assert.Equal(raw, await files.ReadRawCatalogAsync());
+        Assert.Equal(["Custom", "New"], app.Commands.Groups.Select(g => g.Name)); // 本窗口的编辑仍在
+        Assert.Contains("没有保存", app.Commands.CatalogNotice);
+    });
+
+    [Fact]
+    public Task SingleWindow_OverlappingSavesNeverReportAConflict() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using var app = await files.StartAsync();
+        await Task.WhenAll(Enumerable.Range(0, 5).Select(i => app.Commands.AddUserGroupAsync($"G{i}")));
+        Assert.Null(app.Commands.CatalogNotice);
+        string[] expected = ["基本命令", "采集控制", "G0", "G1", "G2", "G3", "G4"];
+        Assert.Equal(expected, app.Commands.Groups.Select(g => g.Name));
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(expected, restarted.Commands.Groups.Select(g => g.Name));
+    });
+
     private static CommandCatalog CustomCatalog() => new()
     { Groups = [new() { Name = "Custom", Commands = [new() { Name = "Ping", Template = "PING" }] }] };
 
@@ -373,6 +471,9 @@ public sealed class CommandPageTests
         public Task<T?> GetAsync<T>(string key) => FailReads
             ? Task.FromException<T?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetAsync<T>(key);
         public Task SetAsync<T>(string key, T value) => inner.SetAsync(key, value);
+        public Task<string?> GetRawAsync(string key) => FailReads
+            ? Task.FromException<string?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetRawAsync(key);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => inner.TrySetRawAsync(key, expected, json);
         public Task<AppSettings> LoadSettingsAsync() => inner.LoadSettingsAsync();
         public Task SaveSettingsAsync(AppSettings settings) => inner.SaveSettingsAsync(settings);
     }
@@ -381,6 +482,8 @@ public sealed class CommandPageTests
     {
         public Task<T?> GetAsync<T>(string key) => Task.FromResult(default(T));
         public Task SetAsync<T>(string key, T value) => Task.CompletedTask;
+        public Task<string?> GetRawAsync(string key) => Task.FromResult<string?>(null);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => Task.FromResult(true);
         public Task<AppSettings> LoadSettingsAsync() => Task.FromResult(new AppSettings());
         public Task SaveSettingsAsync(AppSettings settings) => Task.CompletedTask;
     }

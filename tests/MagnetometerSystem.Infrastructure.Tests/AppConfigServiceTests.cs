@@ -172,6 +172,27 @@ public class AppConfigServiceTests : IAsyncLifetime
         Assert.Equal(0.5, result.Nested.Threshold);
     }
 
+    [Fact]
+    public async Task TrySetRawAsync_WritesOnlyWhenTheStoredTextIsStillTheExpectedOne()
+    {
+        const string key = "test.raw";
+        Assert.Null(await _service.GetRawAsync(key));
+        Assert.False(await _service.TrySetRawAsync("test.other", null, "1") && await _service.TrySetRawAsync("test.other", null, "2"));
+        Assert.Equal("1", await _service.GetRawAsync("test.other"));
+
+        Assert.True(await _service.TrySetRawAsync(key, null, "{\"a\":1}"));
+        Assert.False(await _service.TrySetRawAsync(key, "{\"a\":0}", "{\"a\":2}"));
+        Assert.Equal("{\"a\":1}", await _service.GetRawAsync(key));
+        Assert.True(await _service.TrySetRawAsync(key, "{\"a\":1}", "{\"a\":2}"));
+        Assert.Equal("{\"a\":2}", await _service.GetRawAsync(key));
+
+        // 与旧版本使用的整份读写互通。
+        await _service.SetAsync(key, "text");
+        Assert.Equal("\"text\"", await _service.GetRawAsync(key));
+        Assert.True(await _service.TrySetRawAsync(key, "\"text\"", "\"new\""));
+        Assert.Equal("new", await _service.GetAsync<string>(key));
+    }
+
     // Helper types for complex object test
     private class TestComplexConfig
     {

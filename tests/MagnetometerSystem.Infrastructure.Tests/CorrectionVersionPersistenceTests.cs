@@ -39,7 +39,7 @@ public sealed class CorrectionVersionPersistenceTests : IAsyncLifetime
     public Task DisposeAsync()
     {
         _storage.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(Path.Combine(_directory, "readings.db"));
         Directory.Delete(_directory, recursive: true);
         return Task.CompletedTask;
     }

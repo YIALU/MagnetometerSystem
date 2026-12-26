@@ -33,7 +33,7 @@ public sealed class CorrectionChainEndToEndTests : IAsyncLifetime
 
     public Task DisposeAsync()
     {
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(DatabasePath);
         Directory.Delete(_directory, recursive: true);
         return Task.CompletedTask;
     }
@@ -90,7 +90,7 @@ public sealed class CorrectionChainEndToEndTests : IAsyncLifetime
             }).ToList());
             await storage.EndSessionAsync(sessionId);
         }
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(DatabasePath);
 
         // 3. 重新打开数据库（相当于重启程序），读回配置并批量改正。
         var reopened = new DatabaseInitializer(DatabasePath);

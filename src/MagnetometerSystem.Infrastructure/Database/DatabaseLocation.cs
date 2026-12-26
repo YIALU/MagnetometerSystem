@@ -283,20 +283,18 @@ public static class DatabaseLocation
         DeleteIfExists(temp);
         try
         {
-            using (var source = new SqliteConnection(new SqliteConnectionStringBuilder
+            using (var source = SqliteConnections.Open(new SqliteConnectionStringBuilder
             {
                 DataSource = legacyDbPath,
                 Mode = SqliteOpenMode.ReadWrite,
                 Pooling = false
             }.ToString()))
-            using (var destination = new SqliteConnection(new SqliteConnectionStringBuilder
+            using (var destination = SqliteConnections.Open(new SqliteConnectionStringBuilder
             {
                 DataSource = temp,
                 Pooling = false
             }.ToString()))
             {
-                source.Open();
-                destination.Open();
                 source.BackupDatabase(destination);
             }
 

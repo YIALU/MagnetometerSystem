@@ -223,6 +223,8 @@ public class OrthogonalityFittingLayoutTests
                 Assert.Contains("不一致", vm.CollectionStatus);
                 session.ChannelUnits = Enumerable.Repeat("nT", channels).ToArray();
                 session.ChannelUnits[^1] = "°C";
+                await ImportSessionAsync(vm, session);   // 读得出来，但认不出三轴：切到该会话等用户选择
+                Assert.Contains("拟合通道", vm.CollectionStatus);
                 SelectInOrder(vm, channels);
                 await ImportSessionAsync(vm, session);
                 Assert.Contains("单位", vm.CollectionStatus);
@@ -346,6 +348,66 @@ public class OrthogonalityFittingLayoutTests
             finally { vm.Cleanup(); }
         });
 
+    [Theory]
+    [InlineData(CalibrationDataSource.File)]
+    [InlineData(CalibrationDataSource.Live)]
+    [InlineData(CalibrationDataSource.Session)]
+    public Task FailedSessionReadKeepsTheSourceSamplesAndStep(CalibrationDataSource source) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var fixture = await Fixture.CreateAsync();
+            var a = await SaveThreeReadingSessionAsync(fixture, "A");
+            var b = await SaveThreeReadingSessionAsync(fixture, "B");
+            var empty = await fixture.Storage.StartSessionAsync("空", new SensorConfig { Type = SensorType.Generic, ChannelCountOverride = 3,
+                ChannelNamesOverride = ["X", "Y", "Z"], ChannelUnitsOverride = ["nT", "nT", "nT"] }, new ConnectionConfig());
+            await fixture.Storage.EndSessionAsync(empty);
+            var storage = new FailingReadings(fixture.Storage);
+            var vm = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), fixture.CreateRepository(), fixture.Bus, storage)
+            { SelectedSensorType = SensorType.TriaxialFluxgate, RawDataDirectory = fixture.RawDir, CurrentStep = 2 };
+            try
+            {
+                if (source == CalibrationDataSource.Session) await ImportSessionAsync(vm, a);
+                else
+                {
+                    vm.DataSource = source;
+                    vm.ReplaceSamples([[1, 2, 3], [4, 5, 6], [7, 8, 9]], [], "nT", 3);
+                }
+                var samples = vm.CollectedData.ToArray();
+                var options = vm.Fitting.Options.ToArray();
+                var before = (vm.CanGoNext, vm.StepGateText, vm.ShowsFittingChannels, vm.CollectedUnit);
+                Assert.Equal(3, samples.Length);
+
+                storage.Error = new IOException("磁盘读取错误");
+                await ImportSessionAsync(vm, b);
+                AssertUnchanged("磁盘读取错误");
+                storage.Error = null;
+                await ImportSessionAsync(vm, Assert.Single((await fixture.Storage.GetSessionsAsync()).Where(s => s.Id == empty)));
+                AssertUnchanged("没有数据");
+
+                await ImportSessionAsync(vm, b);
+                Assert.Equal(CalibrationDataSource.Session, vm.DataSource);
+                Assert.Contains("已从会话 'B' 加载 3 个样本", vm.CollectionStatus);
+                Assert.True(vm.CanGoNext);
+
+                void AssertUnchanged(string reason)
+                {
+                    Assert.Contains(reason, vm.CollectionStatus);
+                    Assert.Equal(source, vm.DataSource);
+                    Assert.Equal(samples, vm.CollectedData);
+                    Assert.Equal(options, vm.Fitting.Options);
+                    Assert.Equal(before, (vm.CanGoNext, vm.StepGateText, vm.ShowsFittingChannels, vm.CollectedUnit));
+                }
+            }
+            finally { vm.Cleanup(); }
+        });
+
+    private sealed class FailingReadings(IDataStorageService inner) : StorageDecorator(inner)
+    {
+        public Exception? Error { get; set; }
+        public override Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string sessionId, DateTime? startTime = null, DateTime? endTime = null) =>
+            Error is { } error ? Task.FromException<IReadOnlyList<MagnetometerReading>>(error) : base.GetReadingsAsync(sessionId, startTime, endTime);
+    }
+
     /// <summary>真实存储外包一层：读取会话读数时暂停，直到测试放行。</summary>
     private sealed class GatedReadings(IDataStorageService inner) : IDataStorageService
     {
@@ -393,16 +455,27 @@ public class OrthogonalityFittingLayoutTests
             Assert.Equal(3, vm.CollectedSampleCount);
             Assert.True(vm.CanGoNext);
 
-            // 选了会话 B 但读取失败（元数据不一致）：A 的样本保留，但不能当作 B 的数据进入下一步。
+            // 选了会话 B 但读取失败（元数据不一致）：页面仍是 A 的来源和样本，与选 B 之前一样可以继续。
             b.ChannelCount = 4;
             await ImportSessionAsync(vm, b);
             Assert.Contains("不一致", vm.CollectionStatus);
+            Assert.Equal(3, vm.CollectedSampleCount);
+            Assert.True(vm.CanGoNext);
+            vm.Fitting.FitX1 = 1; vm.Fitting.FitX1 = 0; // 通道选项仍是 A 的
+            Assert.True(vm.CanGoNext);
+
+            // B 读得出来但认不出三轴：切到 B 让用户选通道，A 的样本不能当作 B 的数据进入下一步。
+            b.ChannelCount = 3;
+            b.ChannelNames = ["P", "Q", "R"];
+            b.ChannelUnits = ["nT", "nT", "V"];
+            await ImportSessionAsync(vm, b);
+            Assert.Contains("拟合通道", vm.CollectionStatus);
             Assert.Equal(3, vm.CollectedSampleCount);
             Assert.False(vm.CanGoNext);
             Assert.Contains("另一个数据来源", vm.StepGateText);
 
             // B 修正后读取成功：样本换成 B 的，可以继续。
-            b.ChannelCount = 3;
+            b = Assert.Single((await fixture.Storage.GetSessionsAsync()).Where(s => s.Id == b.Id));
             await ImportSessionAsync(vm, b);
             Assert.Contains("B", vm.CollectionStatus);
             Assert.True(vm.CanGoNext);

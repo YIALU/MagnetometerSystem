@@ -29,7 +29,7 @@ public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> S
 
 /// <summary>
 /// 解析外部 CSV / 文本文件中的三轴校正样本；只处理文本行，不读文件、不弹窗。
-/// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）；没有表头、分号分隔的文件可用逗号作小数点，无法确定时不导入。空字段保留位置：缺少任一必需轴的行跳过，不用后面的列补位。
+/// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）；分号或制表符分隔的文件可用逗号作小数点，没有表头又无法确定时不导入。空字段保留位置：缺少任一必需轴的行跳过，不用后面的列补位。
 /// 第一行列数足够且全部不是数值时视为表头，按列名定位各轴（列名后的“[单位]”不影响匹配）；
 /// 否则按位置取值，首列不是数值时视为时间戳并跳过。
 /// </summary>
@@ -69,8 +69,9 @@ public static class CalibrationCsvImporter
             {
                 columnMap = map;
                 startIdx = 1;
-                // 表头只用一种分隔符时，数据行也只按它拆分：小数逗号或时间里的逗号不会多拆出一列。
-                var used = AllSeparators.Where(lines[0].Contains).ToArray();
+                // 表头只用一种分隔符时，数据行也只按它拆分：小数逗号或时间里的逗号不会多拆出一列。引号里的不算。
+                var unquoted = QuotedField.Replace(lines[0], "$1");
+                var used = AllSeparators.Where(c => Split(unquoted, c.ToString(), out _).Length > 1).ToArray();
                 if (used.Length == 1) separators = new string(used);
                 corrected = columns.Any(c => c.Name.Equals("CorrectionVersion", StringComparison.OrdinalIgnoreCase));
                 error = CheckHeader(columns, map, dual, out unit);
@@ -78,14 +79,25 @@ public static class CalibrationCsvImporter
         }
 
         bool decimalComma = false;
-        if (columnMap == null)
+        if (separators.Length == 1)
         {
-            var use = FindSemicolonFileComma(lines, requiredCols);
+            // 表头已确定各列的位置：只看所用各轴的列。不能确定时含逗号的行照旧跳过，并说明原因。
+            decimalComma = FindCommaUse(lines.Skip(startIdx), separators, requiredCols, columnMap) == CommaUse.Decimal;
+        }
+        else foreach (var separator in new[] { ";", "\t" })
+        {
+            var use = FindCommaUse(lines.Skip(startIdx), separator, requiredCols, null);
+            if (use == CommaUse.Separator) continue;
+            var name = separator == ";" ? "分号" : "制表符";
+            if (columnMap != null)
+                return Failed($"表头用了不止一种分隔符，数据行又同时用了{name}和逗号，不能确定逗号是小数点还是列分隔符。"
+                    + "请把小数点改为“.”，表头只用一种分隔符（如 X;Y;Z）后再导入。");
             if (use == CommaUse.Undetermined)
-                return Failed("文件没有表头，又同时用了分号和逗号，不能确定逗号是小数点、千位分隔符还是列分隔符。"
+                return Failed($"文件没有表头，又同时用了{name}和逗号，不能确定逗号是小数点、千位分隔符还是列分隔符。"
                     + "请把小数点改为“.”，并加上表头（如 X;Y;Z）后再导入。");
-            decimalComma = use == CommaUse.Decimal;
-            if (decimalComma) separators = ";";
+            decimalComma = true;
+            separators = separator;
+            break;
         }
 
         var layouts = columnMap == null ? FindFirstColumnLayouts(lines, SplitRow) : [];
@@ -168,19 +180,24 @@ public static class CalibrationCsvImporter
 
     private static readonly Regex DecimalCommaNumber = new(@"^[+-]?\d+,\d+([eE][+-]?\d+)?$", RegexOptions.CultureInvariant);
     private static readonly Regex ThousandsNumber = new(@"^[+-]?[1-9]\d{0,2},\d{3}$", RegexOptions.CultureInvariant);
+    private static readonly Regex QuotedField = new("(^|[,;\t]) *\"(?:[^\"]|\"\")*\"", RegexOptions.CultureInvariant);
+    private static readonly Regex TimeWithDecimalComma = new(@":\d{1,2},\d+$", RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// 没有表头时，判断分号分隔的文件里逗号的用途。只有全部依据一致才认定是小数点：按分号拆开后带逗号的列都是“数字,数字”，
+    /// 判断按 <paramref name="separator"/> 分列的文件里逗号的用途。只有全部依据一致才认定是小数点：拆开后带逗号的列都是“数字,数字”，
     /// 至少一个不可能是千位分隔，至少一行列数足够，并且没有用“.”作小数点的数值，也没有只用逗号分隔的数据行。
     /// 没有这种写法的列时，逗号按原来的规则当分隔符；依据互相矛盾或不足时不猜。
+    /// 有表头时只看 <paramref name="columnMap"/> 所用的列：备注、温度等其他列怎样写都不影响三轴。
     /// </summary>
-    private static CommaUse FindSemicolonFileComma(IReadOnlyList<string> lines, int requiredCols)
+    private static CommaUse FindCommaUse(IEnumerable<string> lines, string separator, int requiredCols, int[]? columnMap)
     {
-        bool decimals = false, certain = false, enoughColumns = false, conflict = false;
+        bool decimals = false, certain = false, enoughColumns = false, conflict = false, otherComma = false;
+        bool timeComma = false, enoughAfterTime = false;
         foreach (var line in lines)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
-            var cells = Split(line, ";", out _);
+            // 没有表头时，与逗号相邻的制表符只是对齐用的空白，不是分列的依据。
+            var cells = Split(line, separator, out _, columnMap == null ? AllSeparators : separator);
             if (cells.Length == 1)
             {
                 conflict |= Split(line, ",", out _).Count(c => TryParseDouble(c, out _)) >= requiredCols;
@@ -189,16 +206,28 @@ public static class CalibrationCsvImporter
             enoughColumns |= cells.Length >= requiredCols;
             for (int i = 0; i < cells.Length; i++)
             {
+                if (columnMap != null && !columnMap.Contains(i)) continue;
                 var cell = cells[i];
-                if (i == 0 && cell.Contains(':')) continue; // 时间里的逗号是毫秒，不作依据
+                if (i == 0 && cell.Contains(':')) // 时间里的逗号是毫秒，不作小数点的依据
+                {
+                    timeComma |= TimeWithDecimalComma.IsMatch(cell);
+                    enoughAfterTime |= cells.Length > requiredCols;
+                    continue;
+                }
                 if (DecimalCommaNumber.IsMatch(cell))
                 {
                     decimals = true;
                     certain |= !ThousandsNumber.IsMatch(cell);
                 }
-                else conflict |= cell.Contains(',') || cell.Contains('.') && TryParseDouble(cell, out _);
+                else
+                {
+                    otherComma |= cell.Contains(',');
+                    conflict |= cell.Contains(',') || cell.Contains('.') && TryParseDouble(cell, out _);
+                }
             }
         }
+        // 只有时间带逗号：后面的列数足够且都没有逗号时，它是毫秒的小数点，不能另拆出一列当成 X；否则分不清。
+        if (!decimals && timeComma) return enoughAfterTime && !otherComma ? CommaUse.Decimal : CommaUse.Undetermined;
         return !decimals ? CommaUse.Separator
             : certain && enoughColumns && !conflict ? CommaUse.Decimal : CommaUse.Undetermined;
     }
@@ -234,7 +263,7 @@ public static class CalibrationCsvImporter
     /// 按分隔符拆分并保留空字段；支持双引号字段（与本软件导出的转义一致）。
     /// 与逗号或分号相邻的制表符只当空白，不另算一列。
     /// </summary>
-    private static string[] Split(string line, string separators, out bool unclosedQuote)
+    private static string[] Split(string line, string separators, out bool unclosedQuote, string? paddingMarks = null)
     {
         var fields = new List<string>();
         var field = new StringBuilder();
@@ -249,7 +278,7 @@ public static class CalibrationCsvImporter
                 else quoted = false;
             }
             else if (c == '"' && string.IsNullOrWhiteSpace(field.ToString())) { field.Clear(); quoted = true; }
-            else if (separators.Contains(c) && !(c == '\t' && IsPadding(line, i, separators)))
+            else if (separators.Contains(c) && !(c == '\t' && IsPadding(line, i, paddingMarks ?? separators)))
             {
                 fields.Add(field.ToString().Trim());
                 field.Clear();
@@ -285,7 +314,8 @@ public static class CalibrationCsvImporter
             if (col < 0) problems.Add($"缺少 {axis}（表头没有这一列）");
             else if (col >= parts.Length || parts[col].Length == 0) problems.Add($"缺少 {axis}（第 {col + 1} 列）");
             else if (!TryParseDouble(parts[col], out result[i]) || !double.IsFinite(result[i]))
-                problems.Add($"{axis}（第 {col + 1} 列）不是有效数值");
+                problems.Add($"{axis}（第 {col + 1} 列）不是有效数值"
+                    + (parts[col].Contains(',') ? "，不能确定其中的逗号是小数点还是千位分隔符" : ""));
         }
         problem = string.Join("，", problems);
         return problems.Count == 0;

@@ -1,6 +1,5 @@
 using System.Text.Json;
 using Dapper;
-using Microsoft.Data.Sqlite;
 using MagnetometerSystem.Infrastructure.Database;
 
 namespace MagnetometerSystem.Infrastructure.Services;
@@ -16,8 +15,7 @@ public class UserPreferencesService : IUserPreferencesService
 
     public async Task<T?> GetPreferenceAsync<T>(string key)
     {
-        using var connection = new SqliteConnection(_dbInitializer.ConnectionString);
-        await connection.OpenAsync();
+        using var connection = SqliteConnections.Open(_dbInitializer.ConnectionString);
 
         var sql = "SELECT value FROM user_preferences WHERE key = @Key";
         var json = await connection.QuerySingleOrDefaultAsync<string>(sql, new { Key = key });
@@ -27,8 +25,7 @@ public class UserPreferencesService : IUserPreferencesService
 
     public async Task SetPreferenceAsync<T>(string key, T value)
     {
-        using var connection = new SqliteConnection(_dbInitializer.ConnectionString);
-        await connection.OpenAsync();
+        using var connection = SqliteConnections.Open(_dbInitializer.ConnectionString);
 
         var json = JsonSerializer.Serialize(value);
         var sql = @"
