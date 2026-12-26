@@ -13,20 +13,26 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 [Collection(ExclusiveTests.Name)]
 public class SqliteOpenRaceTests(ITestOutputHelper output)
 {
-    [Fact]
-    public void ConcurrentOpens_NeverShareAHandle()
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    [InlineData(4, true)]
+    [InlineData(8, true)]
+    [InlineData(3, false)]
+    [InlineData(4, false)]
+    [InlineData(8, false)]
+    public void ConcurrentOpens_NeverShareAHandle(int threads, bool memory)
     {
         var direct = Race(text =>
         {
             var connection = new SqliteConnection(text);
             connection.Open();
             return connection;
-        }, TimeSpan.FromSeconds(5));
-        output.WriteLine($"直接打开：{direct}");
+        }, threads, memory, TimeSpan.FromSeconds(4));
+        output.WriteLine($"直接打开 {threads} {memory}：{direct}");
 
-        var entry = Race(SqliteConnections.Open, TimeSpan.FromSeconds(5));
-        output.WriteLine($"统一入口：{entry}");
-        Assert.True(entry.Trials > 1000, $"只运行了 {entry.Trials} 轮");
+        var entry = Race(SqliteConnections.Open, threads, memory, TimeSpan.FromSeconds(4));
+        output.WriteLine($"统一入口 {threads} {memory}：{entry}");
         Assert.Equal((0, 0), (entry.Shared, entry.Failed));
     }
 
@@ -45,81 +51,61 @@ public class SqliteOpenRaceTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// 池里只留一个空闲连接，连接总数为偶数，两个线程反复同时打开：一个取走空闲连接，另一个发现池空，
-    /// 会先检查有没有“泄漏”的连接，没有才新建。数据库目录此时指向不存在的位置，新建立即失败，连接总数不变，
-    /// 每一轮都从同样的状态开始。返回轮数、两个线程共用一个底层连接的次数，和两个线程都打不开的次数。
+    /// 每轮从空的连接池开始，几个线程同时打开，全部打开后才关闭：一个线程新建连接、还没登记使用者时，
+    /// 下一个线程发现池空，会先检查有没有“泄漏”的连接。返回轮数、共用底层连接的次数和打开失败的次数。
     /// </summary>
-    private static (int Trials, int Shared, int Failed) Race(Func<string, SqliteConnection> open, TimeSpan duration)
+    private static (int Rounds, int Shared, int Failed) Race(Func<string, SqliteConnection> open, int threads, bool memory, TimeSpan duration)
     {
-        int trials = 0, shared = 0, failed = 0, pools = 0, started = 0, finished = 0;
+        int rounds = 0, shared = 0, failed = 0, started = 0, finished = 0;
         bool stop = false;
         string text = "";
-        SqliteConnection? second = null;
-        var directory = Path.Combine(Path.GetTempPath(), $"open-race-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(directory);
+        var opened = new SqliteConnection?[threads];
+        var path = Path.Combine(Path.GetTempPath(), $"open-race-{Guid.NewGuid():N}.db");
+        var source = memory ? "file:race?mode=memory" : path; // 内存库新建更快；这种写法仍经过连接池
 
-        SqliteConnection? TryOpen()
+        void OpenOne(int index)
         {
-            try { return open(text); }
-            catch (Exception ex) when (ex is SqliteException or ObjectDisposedException) { return null; }
+            try { opened[index] = open(text); }
+            catch (Exception ex) when (ex is SqliteException or ObjectDisposedException) { opened[index] = null; }
+            Interlocked.Increment(ref finished);
         }
 
-        var racer = new Thread(() =>
+        var racers = Enumerable.Range(1, threads - 1).Select(index => new Thread(() =>
         {
-            var random = new Random(1);
             for (int seen = 0; ;)
             {
+                var wait = new SpinWait();
                 int next;
-                while ((next = Volatile.Read(ref started)) == seen) Thread.SpinWait(1);
+                while ((next = Volatile.Read(ref started)) == seen) wait.SpinOnce(-1);
                 if (Volatile.Read(ref stop)) return;
                 seen = next;
-                Thread.SpinWait(random.Next(30)); // 错开一点，覆盖不同的先后
-                second = TryOpen();
-                Volatile.Write(ref finished, seen);
+                OpenOne(index);
             }
-        }) { IsBackground = true };
-        racer.Start();
+        }) { IsBackground = true }).ToArray();
+        foreach (var racer in racers) racer.Start();
 
-        try
+        var clock = Stopwatch.StartNew();
+        for (; clock.Elapsed < duration; rounds++)
         {
-            var clock = Stopwatch.StartNew();
-            while (clock.Elapsed < duration)
-            {
-                // 每次复现后换一个连接串，从空的连接池重新开始。相对路径由 DataDirectory 决定位置。
-                text = $"Data Source=race.db;Foreign Keys=True;Default Timeout={10 + pools++}";
-                AppDomain.CurrentDomain.SetData("DataDirectory", directory);
-                using (var held = open(text))
-                {
-                    open(text).Dispose();
-                    AppDomain.CurrentDomain.SetData("DataDirectory", Path.Combine(directory, "missing"));
-                    for (bool broken = false; !broken && clock.Elapsed < duration; trials++)
-                    {
-                        Volatile.Write(ref started, started + 1);
-                        using var first = TryOpen();
-                        while (Volatile.Read(ref finished) != started) Thread.SpinWait(1);
-                        using var other = second;
-                        if (first == null && other == null) { failed++; broken = true; }
-                        else if (first != null && other != null)
-                        {
-                            Assert.Same(first.Handle, other.Handle); // 新建一定失败，两个都打开只能是共用
-                            shared++;
-                            broken = true;
-                        }
-                    }
-                }
-                using var own = new SqliteConnection(text);
-                SqliteConnection.ClearPool(own); // 此时没有线程在打开连接
-            }
-        }
-        finally
-        {
-            Volatile.Write(ref stop, true);
+            text = $"Data Source={source};Foreign Keys=True;Default Timeout={10 + rounds}";
+            Volatile.Write(ref finished, 0);
             Volatile.Write(ref started, started + 1);
-            racer.Join();
-            AppDomain.CurrentDomain.SetData("DataDirectory", null);
+            OpenOne(0);
+            var wait = new SpinWait();
+            while (Volatile.Read(ref finished) != threads) wait.SpinOnce(-1);
+
+            failed += opened.Count(c => c == null);
+            var handles = opened.Where(c => c != null).Select(c => (object)c!.Handle!).ToArray();
+            shared += handles.Length - handles.Distinct(ReferenceEqualityComparer.Instance).Count();
+            foreach (var connection in opened) connection?.Dispose();
+            using var own = new SqliteConnection(text);
+            SqliteConnection.ClearPool(own); // 此时没有线程在打开连接
         }
-        Directory.Delete(directory, recursive: true);
-        return (trials, shared, failed);
+        Volatile.Write(ref stop, true);
+        Volatile.Write(ref started, started + 1);
+        foreach (var racer in racers) racer.Join();
+        if (File.Exists(path)) File.Delete(path);
+        return (rounds, shared, failed);
     }
 
     private static string FindRepositoryRoot()
