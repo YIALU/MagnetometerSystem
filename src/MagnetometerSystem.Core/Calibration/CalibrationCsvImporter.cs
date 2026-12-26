@@ -70,7 +70,8 @@ public static class CalibrationCsvImporter
                 columnMap = map;
                 startIdx = 1;
                 // 表头只用一种分隔符时，数据行也只按它拆分：小数逗号或时间里的逗号不会多拆出一列。引号里的不算。
-                var used = AllSeparators.Where(c => Split(lines[0], c.ToString(), out _).Length > 1).ToArray();
+                var unquoted = QuotedField.Replace(lines[0], "$1");
+                var used = AllSeparators.Where(c => Split(unquoted, c.ToString(), out _).Length > 1).ToArray();
                 if (used.Length == 1) separators = new string(used);
                 corrected = columns.Any(c => c.Name.Equals("CorrectionVersion", StringComparison.OrdinalIgnoreCase));
                 error = CheckHeader(columns, map, dual, out unit);
@@ -179,6 +180,7 @@ public static class CalibrationCsvImporter
 
     private static readonly Regex DecimalCommaNumber = new(@"^[+-]?\d+,\d+([eE][+-]?\d+)?$", RegexOptions.CultureInvariant);
     private static readonly Regex ThousandsNumber = new(@"^[+-]?[1-9]\d{0,2},\d{3}$", RegexOptions.CultureInvariant);
+    private static readonly Regex QuotedField = new("(^|[,;\t]) *\"(?:[^\"]|\"\")*\"", RegexOptions.CultureInvariant);
     private static readonly Regex TimeWithDecimalComma = new(@":\d{1,2},\d+$", RegexOptions.CultureInvariant);
 
     /// <summary>
