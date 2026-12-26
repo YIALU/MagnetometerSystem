@@ -18,7 +18,7 @@ public static class CertificateDateError
     {
         null => CertificateDateProblem.None,
         AggregateException several => Combine(several.InnerExceptions.Select(Classify)),
-        SiteCertificateDateException => CertificateDateProblem.SiteCertificate,
+        ConfirmedCertificateDateException => CertificateDateProblem.Confirmed,
         // .NET 没有给出结构化的原因：只有证书链有问题、域名等都通过时，消息末尾才列出证书链的全部状态。
         AuthenticationException tls when tls.Message.EndsWith(": " + nameof(X509ChainStatusFlags.NotTimeValid), StringComparison.Ordinal) => CertificateDateProblem.Unconfirmed,
         _ => Classify(error.InnerException)
@@ -29,7 +29,7 @@ public static class CertificateDateError
     {
         var all = problems.ToArray();
         return all.Contains(CertificateDateProblem.Unconfirmed) ? CertificateDateProblem.Unconfirmed
-            : all.Contains(CertificateDateProblem.SiteCertificate) ? CertificateDateProblem.SiteCertificate
+            : all.Contains(CertificateDateProblem.Confirmed) ? CertificateDateProblem.Confirmed
             : CertificateDateProblem.None;
     }
 }

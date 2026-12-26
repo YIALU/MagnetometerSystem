@@ -13,23 +13,29 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 /// <summary>
 /// 本机上的一组真实 TLS 网站，按域名给出各自的证书和响应。<see cref="Setup"/> 把所有连接转到这里，
 /// 只信任这里的根证书，其余按默认规则校验；没有添加的域名连不上。不访问真实网站。
+/// 也提供普通 HTTP 上的时间戳服务。
 /// </summary>
 internal sealed class TlsSites : IDisposable
 {
     public sealed record Request(string Host, string Text);
+    public sealed record TimeRequest(string Host, string Headers, byte[] Body);
+    private sealed record TimeService(X509Certificate2 Certificate, Func<TestTimestamp, byte[]?> Answer, Task? After);
     private sealed record Site(X509Certificate2 Certificate, Func<string, string?> Respond);
 
     private static readonly RSA RootKey = RSA.Create(2048), SiteKey = RSA.Create(2048);
-    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0), _http = new(IPAddress.Loopback, 0);
+    private readonly ConcurrentDictionary<string, TimeService> _timeServices = new();
     private readonly ConcurrentDictionary<string, Site> _sites = new();
-    private readonly ConcurrentDictionary<string, X509Certificate2> _roots = new();
+    private readonly ConcurrentDictionary<bool, X509Certificate2> _roots = new();
     private readonly X509Certificate2Collection _trusted = [];
 
     /// <summary>每次连接要访问的域名，包括证书被拒绝的。</summary>
     public ConcurrentQueue<string> Connections { get; } = new();
     /// <summary>客户端接受证书之后发来的请求。</summary>
     public ConcurrentQueue<Request> Requests { get; } = new();
-    /// <summary>设为 true 时，连接经过一个 HTTP 代理；记录每次 CONNECT 的目标。</summary>
+    /// <summary>发给时间戳服务的请求。</summary>
+    public ConcurrentQueue<TimeRequest> TimeRequests { get; } = new();
+    /// <summary>设为 true 时，连接经过一个 HTTP 代理；记录每次 CONNECT 的目标和转发的 HTTP 地址。</summary>
     public bool ViaProxy { get; init; }
     public ConcurrentQueue<string> Tunnels { get; } = new();
 
@@ -37,56 +43,64 @@ internal sealed class TlsSites : IDisposable
 
     public TlsSites()
     {
-        Setup = new TlsSetup(() => { var h = Handler(); h.SslOptions.CertificateChainPolicy = Policy(); return h; }, Handler, Policy);
-        _listener.Start();
-        _ = AcceptAsync();
+        Setup = new TlsSetup(follow =>
+        {
+            var handler = Handler();
+            handler.AllowAutoRedirect = follow; handler.SslOptions.CertificateChainPolicy = Policy();
+            return handler;
+        }, Handler, Policy);
+        _listener.Start(); _http.Start();
+        _ = AcceptAsync(_listener, ServeAsync);
+        _ = AcceptAsync(_http, async client => { using (client) await ServeTimeAsync(client.GetStream(), await ReadHeadersAsync(client.GetStream())); });
     }
 
     public int ConnectionsTo(string host) => Connections.Count(h => h == host);
-    public int TimeConnections => Connections.Count(TrustedTimeSource.Hosts.Contains);
 
     /// <param name="from">证书开始有效的时间，相对本机时间。</param>
     /// <param name="to">证书到期的时间，相对本机时间。</param>
     /// <param name="respond">参数是请求全文；返回 null 表示一直不响应。</param>
-    public void Add(string host, TimeSpan from, TimeSpan to, Func<string, string?>? respond = null,
-        string organization = "Test CA", string? name = null, bool trusted = true)
+    public void Add(string host, TimeSpan from, TimeSpan to, Func<string, string?>? respond = null, string? name = null, bool trusted = true)
+    {
+        var names = new SubjectAlternativeNameBuilder(); names.AddDnsName(name ?? host);
+        _sites[host] = new Site(Issue("CN=" + (name ?? host), "1.3.6.1.5.5.7.3.1", from, to, trusted, names.Build()), respond ?? (_ => Ok()));
+    }
+
+    /// <summary>添加四家时间戳服务中的一家。</summary>
+    /// <param name="offset">真实时间与本机时间的差：8 小时表示本机慢了 8 小时。</param>
+    /// <param name="answer">给出答复，返回 null 表示一直不响应；默认是正确的答复。</param>
+    /// <param name="after">等它完成后才答复。</param>
+    public void AddTimeService(string host, TimeSpan offset, Func<TestTimestamp, byte[]?>? answer = null, Task? after = null,
+        string? signer = null, string purpose = "1.3.6.1.5.5.7.3.8", TimeSpan? validTo = null, bool trusted = true)
+    {
+        signer ??= TrustedTimeSource.Services.Single(s => new Uri(s.Address).Host == host).Signer;
+        var certificate = Issue($"CN=Test TSA, O=\"{signer}\"", purpose, TimeSpan.FromDays(-30), validTo ?? TimeSpan.FromDays(30), trusted);
+        _timeServices[host] = new TimeService(certificate, t => (answer ?? (x => x.Encode()))(t with { Time = DateTimeOffset.UtcNow + offset }), after);
+    }
+
+    public void AddTimeServices(TimeSpan offset)
+    {
+        foreach (var service in TrustedTimeSource.Services) AddTimeService(new Uri(service.Address).Host, offset);
+    }
+
+    public void RemoveTimeServices() => _timeServices.Clear();
+
+    private X509Certificate2 Issue(string subject, string purpose, TimeSpan from, TimeSpan to, bool trusted, X509Extension? names = null)
     {
         var now = DateTimeOffset.UtcNow;
-        var root = _roots.GetOrAdd(organization + (trusted ? "" : " (untrusted)"), title =>
+        var root = _roots.GetOrAdd(trusted, _ =>
         {
-            var self = new CertificateRequest($"CN={title} Root, O={organization}", RootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            var self = new CertificateRequest(trusted ? "CN=clock test root" : "CN=untrusted test root", RootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             self.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
             var created = self.CreateSelfSigned(now.AddYears(-1), now.AddYears(1));
             if (trusted) lock (_trusted) _trusted.Add(created);
             return created;
         });
-
-        var request = new CertificateRequest("CN=" + (name ?? host), SiteKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        var names = new SubjectAlternativeNameBuilder(); names.AddDnsName(name ?? host);
-        request.CertificateExtensions.Add(names.Build());
-        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
+        var request = new CertificateRequest(subject, SiteKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        if (names is not null) request.CertificateExtensions.Add(names);
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid(purpose)], critical: purpose != "1.3.6.1.5.5.7.3.1" || names is null));
         using var signed = request.Create(root, now + from, now + to, RandomNumberGenerator.GetBytes(8));
         using var withKey = signed.CopyWithPrivateKey(SiteKey);
-        var certificate = new X509Certificate2(withKey.Export(X509ContentType.Pfx)); // Windows 的 TLS 不接受只在内存中的私钥
-        _sites[host] = new Site(certificate, respond ?? (_ => Ok()));
-    }
-
-    /// <summary>
-    /// 添加四个时间网站中的一个。<paramref name="offset"/> 是真实时间与本机时间的差：8 小时表示本机慢了 8 小时。
-    /// </summary>
-    public void AddTimeSite(string host, string organization, TimeSpan offset, string headers = "", TimeSpan? validFrom = null, TimeSpan? validTo = null,
-        string? name = null, bool trusted = true) =>
-        Add(host, validFrom ?? TimeSpan.FromDays(-30), validTo ?? TimeSpan.FromDays(30),
-            _ => $"HTTP/1.1 403 Forbidden\r\nDate: {DateTimeOffset.UtcNow + offset:R}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n",
-            organization, name, trusted);
-
-    /// <summary>四个时间网站，证书颁发机构与实际的相同；其中一个刚换过证书，本机慢了时它也还没有生效。</summary>
-    public void AddTimeSites(TimeSpan offset)
-    {
-        AddTimeSite("www.aliyun.com", "GlobalSign", offset);
-        AddTimeSite("www.163.com", "DigiCert Inc", offset, validFrom: offset - TimeSpan.FromHours(1));
-        AddTimeSite("cn.bing.com", "Microsoft Corporation", offset);
-        AddTimeSite("www.baidu.com", "GlobalSign", offset);
+        return new X509Certificate2(withKey.Export(X509ContentType.Pfx)); // Windows 的 TLS 不接受只在内存中的私钥
     }
 
     public static string Ok(string body = "") =>
@@ -108,21 +122,22 @@ internal sealed class TlsSites : IDisposable
             UseProxy = false,
             ConnectCallback = async (context, ct) =>
             {
-                if (!_sites.ContainsKey(context.DnsEndPoint.Host)) throw new SocketException((int)SocketError.HostNotFound);
+                var plain = context.DnsEndPoint.Port == 80;
+                if (!(plain ? _timeServices.ContainsKey(context.DnsEndPoint.Host) : _sites.ContainsKey(context.DnsEndPoint.Host))) throw new SocketException((int)SocketError.HostNotFound);
                 var client = new TcpClient();
-                await client.ConnectAsync((IPEndPoint)_listener.LocalEndpoint, ct);
+                await client.ConnectAsync((IPEndPoint)(plain ? _http : _listener).LocalEndpoint, ct);
                 return client.GetStream();
             }
         };
 
-    private async Task AcceptAsync()
+    private static async Task AcceptAsync(TcpListener listener, Func<TcpClient, Task> serve)
     {
         while (true)
         {
             TcpClient client;
-            try { client = await _listener.AcceptTcpClientAsync(); }
+            try { client = await listener.AcceptTcpClientAsync(); }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { return; }
-            _ = ServeAsync(client);
+            _ = serve(client);
         }
     }
 
@@ -135,7 +150,10 @@ internal sealed class TlsSites : IDisposable
                 var stream = client.GetStream();
                 if (ViaProxy)
                 {
-                    Tunnels.Enqueue((await ReadHeadersAsync(stream)).Split(' ')[1]);
+                    var first = await ReadHeadersAsync(stream);
+                    if (first.Length == 0) return;
+                    Tunnels.Enqueue(first.Split(' ')[1]);
+                    if (!first.StartsWith("CONNECT ", StringComparison.Ordinal)) { await ServeTimeAsync(stream, first); return; }
                     await stream.WriteAsync("HTTP/1.1 200 OK\r\n\r\n"u8.ToArray());
                 }
                 Site? site = null; var host = "";
@@ -150,13 +168,32 @@ internal sealed class TlsSites : IDisposable
                 });
                 var text = await ReadHeadersAsync(tls);
                 if (text.Length == 0) return; // 客户端拒绝了证书
-                text += await ReadBodyAsync(tls, text);
+                text += Encoding.UTF8.GetString(await ReadBodyAsync(tls, text));
                 Requests.Enqueue(new Request(host, text));
                 if (site!.Respond(text) is { } response) await tls.WriteAsync(Encoding.UTF8.GetBytes(response));
                 else await tls.ReadAsync(new byte[1]); // 等客户端放弃
             }
             catch (Exception ex) when (ex is IOException or AuthenticationException or KeyNotFoundException or ObjectDisposedException) { } // 客户端拒绝了证书或已断开
         }
+    }
+
+    private async Task ServeTimeAsync(Stream stream, string headers)
+    {
+        try
+        {
+            if (headers.Length == 0) return;
+            var host = headers.Split("\r\n").Single(l => l.StartsWith("Host: ", StringComparison.Ordinal))[6..];
+            var body = await ReadBodyAsync(stream, headers);
+            TimeRequests.Enqueue(new TimeRequest(host, headers, body));
+            var service = _timeServices[host];
+            if (service.After is not null) await service.After;
+            if (service.Answer(new TestTimestamp(body, service.Certificate, default)) is not { } answer) { await stream.ReadAsync(new byte[1]); return; }
+            // 不是时间戳而是整个 HTTP 响应时，原样发出。
+            if (!answer.AsSpan().StartsWith("HTTP/"u8))
+                await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {answer.Length}\r\nConnection: close\r\n\r\n"));
+            await stream.WriteAsync(answer);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { } // 客户端已断开
     }
 
     private static async Task<string> ReadHeadersAsync(Stream stream)
@@ -170,7 +207,7 @@ internal sealed class TlsSites : IDisposable
         return text.ToString();
     }
 
-    private static async Task<string> ReadBodyAsync(Stream stream, string headers)
+    private static async Task<byte[]> ReadBodyAsync(Stream stream, string headers)
     {
         var chunked = headers.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase);
         var length = headers.Split("\r\n").FirstOrDefault(l => l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) is { } line
@@ -182,13 +219,14 @@ internal sealed class TlsSites : IDisposable
             if (read == 0) break;
             body.Write(buffer, 0, read);
         }
-        return Encoding.UTF8.GetString(body.ToArray());
+        return body.ToArray();
     }
 
     public void Dispose()
     {
-        _listener.Stop();
+        _listener.Stop(); _http.Stop();
         foreach (var site in _sites.Values) site.Certificate.Dispose();
+        foreach (var service in _timeServices.Values) service.Certificate.Dispose();
         foreach (var root in _roots.Values) root.Dispose();
     }
 }

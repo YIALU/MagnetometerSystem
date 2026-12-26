@@ -101,7 +101,8 @@ public partial class App : Application
             sp.GetRequiredService<UpdateOptions>(), sp.GetRequiredService<Infrastructure.Security.TrustedTimeSource>()));
         services.AddSingleton<UpdateCoordinator>();
         services.AddSingleton<Core.Feedback.IFeedbackClient>(sp => new Infrastructure.Feedback.FeedbackClient(
-            new HttpClient(new Infrastructure.Security.CertificateTimeRetryHandler(sp.GetRequiredService<Infrastructure.Security.TrustedTimeSource>())) { Timeout = TimeSpan.FromSeconds(30) }, FeedbackCoordinator.Endpoint));
+            new HttpClient(new Infrastructure.Security.CertificateTimeRetryHandler(
+                sp.GetRequiredService<Infrastructure.Security.TrustedTimeSource>(), followRedirects: false)) { Timeout = TimeSpan.FromSeconds(30) }, FeedbackCoordinator.Endpoint));
         services.AddSingleton(new Infrastructure.Feedback.FeedbackDraftStore(System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MagnetometerSystem", "feedback", "draft.json")));
         services.AddSingleton<Core.Feedback.IFeedbackLogSource>(_ => new Infrastructure.Feedback.FeedbackLogCollector(

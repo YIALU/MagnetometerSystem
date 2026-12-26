@@ -53,6 +53,9 @@ public class ServiceRegistrationTests
             .OfType<CertificateTimeRetryHandler>().ToArray();
         Assert.Equal(3, handlers.Length);
         Assert.All(handlers, h => Assert.Contains(time, Reachable(h)));
+        // 更新附件要跟随跳转，反馈不跟随。
+        Assert.All(Reachable(provider.GetRequiredService<IUpdateService>()).OfType<HttpClientHandler>(), h => Assert.True(h.AllowAutoRedirect));
+        Assert.False(Assert.Single(Reachable(provider.GetRequiredService<IFeedbackClient>()).OfType<HttpClientHandler>()).AllowAutoRedirect);
     }
 
     /// <summary>对象的私有字段里能找到的本项目对象和 HTTP 连接。</summary>

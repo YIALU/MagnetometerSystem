@@ -68,8 +68,8 @@ public enum CertificateDateProblem
     None,
     /// <summary>证书日期没有通过检查，也没有取到可信的网络时间：可能是电脑时间不准，也可能是证书过期。</summary>
     Unconfirmed,
-    /// <summary>已用网络时间核对过，是网站的证书不在有效期内。</summary>
-    SiteCertificate
+    /// <summary>已用网络时间核对过，收到的证书仍不在有效期内：可能是网站的，也可能是中间代理的。</summary>
+    Confirmed
 }
 
 /// <summary>

@@ -1,32 +1,48 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
-using System.Net.Security;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
 
 namespace MagnetometerSystem.Infrastructure.Security;
 
 /// <summary>
-/// 证书因日期不能通过校验时，向几个固定的公共网站核对现在的时间。只对外给出时间，不给出连接。
-/// 结果只留在内存，不改电脑的时钟。请求不带用户信息、软件信息和 Cookie。
+/// 证书因日期不能通过校验时，向几家公共时间戳服务（RFC 3161）核对现在的时间。结果只留在内存，不改电脑的时钟。
 /// <para>
-/// 电脑时间不可信，所以连接这些网站时暂时允许证书日期不符，再用网站自己给出的时间完整校验同一张证书。
-/// 这个例外只在 <see cref="AskAsync"/> 内部，且只对 <see cref="Hosts"/> 中的网站有效。
+/// 每次发出一个新的随机数，对方把它和当前时间一起签名，所以重放旧答复无效。可信与否只看签名，不依赖连接本身，
+/// 因此走普通 HTTP。请求里只有随机数，不含用户、软件和设备信息。
 /// </para>
 /// </summary>
 public sealed class TrustedTimeSource
 {
-    /// <summary>不同的运营方，国内都能直接访问；证书来自 GlobalSign、DigiCert 和 Microsoft。</summary>
-    internal static readonly IReadOnlyList<string> Hosts = Array.AsReadOnly(["www.aliyun.com", "www.163.com", "cn.bing.com", "www.baidu.com"]);
+    /// <param name="Signer">签名证书主题中的组织名。不是这家签的就不算，所以两家答复一定来自两个机构。</param>
+    internal sealed record Service(string Address, string Signer);
 
-    /// <summary>超过它说明响应来自缓存。各网站的 Date 有的是现在、有的是写入缓存的时间，不能靠加上 Age 换算。</summary>
-    internal static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(5);
-    internal static readonly TimeSpan Agreement = TimeSpan.FromMinutes(5);
+    internal static readonly IReadOnlyList<Service> Services = Array.AsReadOnly(new Service[]
+    {
+        new("http://timestamp.digicert.com/", "DigiCert, Inc."),
+        new("http://timestamp.globalsign.com/tsa/r6advanced1", "GlobalSign nv-sa"),
+        new("http://timestamp.sectigo.com/", "Sectigo Limited"),
+        new("http://time.certum.pl/", "Asseco Data Systems S.A.")
+    });
+
+    internal static readonly TimeSpan Agreement = TimeSpan.FromMinutes(1);
 
     /// <summary>一次核对的有效时间，按计时推算（计入休眠）。过后再遇到证书日期问题就重新核对。</summary>
     internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
 
-    private const string ServerAuthentication = "1.3.6.1.5.5.7.3.1";
+    /// <summary>没有核对出结果后，这段时间内不再联网核对。</summary>
+    internal static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(1);
+
+    /// <summary>实际答复约 6–8 KB。普通 HTTP 上谁都可以塞内容，超过就放弃。</summary>
+    internal const int MaxAnswerBytes = 64 * 1024;
+
+    /// <summary>时间戳常常只精确到秒，小数部分被舍去。补上一秒，估计的时间才不会偏早。</summary>
+    private static readonly TimeSpan Precision = TimeSpan.FromSeconds(1);
+
+    private const string TimeStamping = "1.3.6.1.5.5.7.3.8";
 
     private readonly DateTime? _builtUtc;
     private readonly TlsSetup _tls;
@@ -34,137 +50,154 @@ public sealed class TrustedTimeSource
     private readonly TimeSpan _timeout;
     private readonly object _gate = new();
     private Task? _asking;
-    private (DateTimeOffset Utc, long Timestamp)? _verified;
+    /// <summary>上一次核对的结果；<c>Utc</c> 为 null 表示没有核对出来。</summary>
+    private (DateTimeOffset? Utc, long Timestamp)? _last;
 
     /// <param name="builtUtc">软件的构建时间：比它还早的时间一定不对。没有记录构建时间时不核对，一律按取不到处理。</param>
-    public TrustedTimeSource(DateTime? builtUtc) : this(builtUtc, TlsSetup.Default, TimeProvider.System, TimeSpan.FromSeconds(5)) { }
+    public TrustedTimeSource(DateTime? builtUtc) : this(builtUtc, TlsSetup.Default, TimeProvider.System, TimeSpan.FromSeconds(7)) { }
 
+    /// <param name="timeout">整个核对的时限，也是单次往返的上限。更新的请求总共只有 15 秒，还要留给首次连接和重试。</param>
     internal TrustedTimeSource(DateTime? builtUtc, TlsSetup tls, TimeProvider time, TimeSpan timeout) =>
         (_builtUtc, _tls, _time, _timeout) = (builtUtc, tls, time, timeout);
 
-    /// <summary>现在的时间；不足两个独立的网站互相印证时为 null。同时调用时共用一次核对，取消只影响自己。</summary>
+    /// <summary>现在的时间；没有两家互相印证时为 null。同时调用时共用一次核对，取消只影响自己。</summary>
     public async Task<DateTimeOffset?> GetUtcNowAsync(CancellationToken ct = default)
     {
         if (_builtUtc is null) return null;
         Task asking;
         lock (_gate)
         {
-            if (Current() is { } known) return known;
+            if (Known(out var known)) return known;
             asking = _asking ??= Task.Run(VerifyAsync, CancellationToken.None);
         }
         await asking.WaitAsync(ct).ConfigureAwait(false);
-        lock (_gate) return Current();
+        lock (_gate) return Known(out var now) ? now : null;
     }
 
-    private DateTimeOffset? Current() =>
-        _verified is { } v && _time.GetElapsedTime(v.Timestamp) is var elapsed && elapsed < Lifetime ? v.Utc + elapsed : null;
+    /// <summary>上一次核对是否仍然有效；有效的结果也可能是“没有核对出来”。</summary>
+    private bool Known(out DateTimeOffset? now)
+    {
+        now = null;
+        if (_last is not { } last) return false;
+        var elapsed = _time.GetElapsedTime(last.Timestamp);
+        now = last.Utc + elapsed;
+        if (elapsed < (last.Utc is null ? RetryDelay : Lifetime)) return true;
+        now = null;
+        return false;
+    }
 
     private async Task VerifyAsync()
     {
         DateTimeOffset? agreed = null;
-        long timestamp = 0;
+        var timestamp = _time.GetTimestamp();
         try
         {
             using var deadline = new CancellationTokenSource(_timeout);
-            var asks = Hosts.Select(host => Task.Run(() => AskAsync(host, deadline.Token))).ToArray();
-            await Task.WhenAny(Task.WhenAll(asks), Task.Delay(_timeout)).ConfigureAwait(false);
-            timestamp = _time.GetTimestamp();
-            // 换算到同一时刻再比较。
-            var answers = asks.Where(a => a.IsCompletedSuccessfully).Select(a => a.Result).OfType<Answer>()
-                .Select(a => a.Site with { Utc = a.Site.Utc + _time.GetElapsedTime(a.Timestamp, timestamp) }).ToList();
+            var limit = Task.Delay(_timeout);
+            var pending = Services.Select(service => Task.Run(() => AskAsync(service, deadline.Token))).ToList();
+            var answers = new List<Answer>();
+            var decided = false;
+            while (!decided && pending.Count > 0 && await Task.WhenAny(pending.Append<Task>(limit)).ConfigureAwait(false) != limit)
+            {
+                foreach (var done in pending.Where(p => p.IsCompleted).ToArray())
+                {
+                    pending.Remove(done);
+                    answers.Add(await done.ConfigureAwait(false));
+                }
+                // 换算到同一时刻再比较。
+                timestamp = _time.GetTimestamp();
+                decided = Agree(answers.Where(a => a.Utc is not null)
+                    .Select(a => a.Utc!.Value + _time.GetElapsedTime(a.Sent, timestamp)).ToArray(), out agreed);
+            }
             deadline.Cancel();
-            agreed = Agree(answers, _builtUtc!.Value);
-            if (agreed is null) Trace.TraceWarning($"核对网络时间没有结果：{answers.Count} 个网站给出了有效时间，不足以互相印证");
+            if (agreed is null)
+                Trace.TraceWarning($"没有核对出网络时间，{RetryDelay.TotalMinutes:0} 分钟内不再重试："
+                    + (decided ? "各家的时间互相矛盾" : string.Join("；", answers.Where(a => a.Problem is not null).Select(a => $"{a.Service.Address} {a.Problem}").Append($"{pending.Count} 家没有及时答复"))));
         }
         finally
         {
             lock (_gate)
             {
-                _verified = agreed is { } utc ? (utc, timestamp) : null;
+                _last = (agreed, agreed is null ? _time.GetTimestamp() : timestamp);
                 _asking = null;
             }
         }
     }
 
-    /// <param name="Issuer">签发网站证书的机构（证书颁发者的组织名）。</param>
-    /// <param name="Root">证书链的根所属的机构。</param>
-    internal sealed record SiteTime(DateTimeOffset Utc, string Issuer, string Root);
-    private sealed record Answer(SiteTime Site, long Timestamp);
-
     /// <summary>
-    /// 至少两个网站相差不超过 5 分钟，且证书的签发机构和根机构都不同，才采用。两层都比较：
-    /// 同一机构的中间证书可能用不同的名称，不同名称的中间证书也可能属于同一个根。
-    /// 另有一组同样成立但时间不同的网站时，无法判断谁对，不采用。
+    /// 已收到的时间能否得出结论：有两家相差不超过一分钟就采用，不等其余的；只要有矛盾就不采用。
+    /// 每个时间都只会偏晚不会偏早，取最晚的，刚过期的证书才不会通过。
     /// </summary>
-    internal static DateTimeOffset? Agree(IEnumerable<SiteTime> answers, DateTime builtUtc)
+    internal static bool Agree(IReadOnlyCollection<DateTimeOffset> times, out DateTimeOffset? agreed)
     {
-        var sites = answers.Where(a => a.Utc.UtcDateTime >= builtUtc).OrderBy(a => a.Utc).ToArray();
-        var groups = sites.Select((first, i) => sites.Skip(i).TakeWhile(s => s.Utc - first.Utc <= Agreement).ToArray())
-            .Where(g => g.Any(a => g.Any(b => a.Issuer != b.Issuer && a.Root != b.Root))).ToArray();
-        if (groups.Length == 0) return null;
-        var largest = groups.MaxBy(g => g.Length)!;
-        if (groups.Any(g => !g.Any(s => largest.Any(l => ReferenceEquals(l, s))))) return null;
-        return largest[^1].Utc; // 偏差多来自缓存，只会偏早
+        agreed = null;
+        if (times.Count < 2) return false;
+        if (times.Max() - times.Min() <= Agreement) agreed = times.Max();
+        return true;
     }
 
-    /// <summary>问一个网站。连接失败、证书有日期以外的问题、响应来自缓存等都返回 null。</summary>
-    private async Task<Answer?> AskAsync(string host, CancellationToken ct)
+    /// <param name="Utc">对方签名的时间；没有可用的答复时为 null，原因见 <paramref name="Problem"/>。</param>
+    /// <param name="Sent">发出请求前的计时。从这时起算，误差最多是一次往返，而且只会偏晚。</param>
+    internal sealed record Answer(Service Service, DateTimeOffset? Utc, long Sent, string? Problem);
+
+    internal async Task<Answer> AskAsync(Service service, CancellationToken ct)
     {
-        X509Certificate2? leaf = null;
-        var intermediates = new X509Certificate2Collection();
+        long sent = 0;
         try
         {
             using var handler = _tls.Handler();
             handler.AllowAutoRedirect = false;
             handler.UseCookies = false;
-            handler.SslOptions.CertificateChainPolicy = _tls.Policy();
-            handler.SslOptions.RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
-            {
-                // 经 HTTPS 代理时，与代理之间的连接也会走到这里，仍按默认规则。
-                if (sender is not SslStream tls || tls.TargetHostName != host || !Hosts.Contains(host)) return errors == SslPolicyErrors.None;
-                if (certificate is null || chain is null) return false;
-                var onlyDate = errors == SslPolicyErrors.RemoteCertificateChainErrors && chain.ChainStatus.Length > 0
-                    && chain.ChainStatus.All(s => s.Status == X509ChainStatusFlags.NotTimeValid);
-                if (errors != SslPolicyErrors.None && !onlyDate) return false;
-                leaf = new X509Certificate2(certificate.GetRawCertData());
-                foreach (var element in chain.ChainElements.Skip(1)) intermediates.Add(new X509Certificate2(element.Certificate.RawData));
-                return true;
-            };
+            handler.ActivityHeadersPropagator = null;
+            using var http = new HttpClient(handler, disposeHandler: false)
+            { Timeout = Timeout.InfiniteTimeSpan, MaxResponseContentBufferSize = MaxAnswerBytes };
 
-            using var client = new HttpMessageInvoker(handler, disposeHandler: false);
-            using var request = new HttpRequestMessage(HttpMethod.Head, $"https://{host}/");
-            using var response = await client.SendAsync(request, ct).ConfigureAwait(false);
-            var timestamp = _time.GetTimestamp();
-            if (leaf is null || response.Headers.Date is not { } date) return null;
-            if (response.Headers.NonValidated.Contains("Age") && !(response.Headers.Age <= MaxAge)) return null;
+            var request = Rfc3161TimestampRequest.CreateFromHash(SHA256.HashData(RandomNumberGenerator.GetBytes(32)), HashAlgorithmName.SHA256,
+                nonce: RandomNumberGenerator.GetBytes(8), requestSignerCertificates: true);
+            using var content = new ByteArrayContent(request.Encode());
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/timestamp-query");
+            sent = _time.GetTimestamp();
+            using var response = await http.PostAsync(service.Address, content, ct).ConfigureAwait(false);
+            if (response.StatusCode != HttpStatusCode.OK) return Failed($"返回 {(int)response.StatusCode}");
+            var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            // 时限的计时器不计入休眠，这里的计时计入。
+            if (_time.GetElapsedTime(sent) > _timeout) return Failed("往返过久");
 
-            // 域名已在连接时核对；这里以网站给出的时间重新校验整条证书链，日期也必须通过。
-            using var check = new X509Chain { ChainPolicy = _tls.Policy() };
-            check.ChainPolicy.VerificationTime = date.LocalDateTime;
-            check.ChainPolicy.ExtraStore.AddRange(intermediates);
-            check.ChainPolicy.ApplicationPolicy.Add(new Oid(ServerAuthentication));
-            if (!check.Build(leaf)) return null;
-            var issuer = Organization(leaf.IssuerName);
-            var root = Organization(check.ChainElements[^1].Certificate.SubjectName);
-            return issuer is null || root is null ? null : new Answer(new SiteTime(date, issuer, root), timestamp);
+            var utc = Verify(request, bytes, service.Signer, _tls.Policy()) + Precision;
+            return utc.UtcDateTime < _builtUtc ? Failed("时间早于软件的构建时间") : new Answer(service, utc, sent, null);
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or CryptographicException)
-        {
-            return null;
-        }
-        finally
-        {
-            leaf?.Dispose();
-            foreach (var certificate in intermediates) certificate.Dispose();
-        }
+        // 答复来自普通 HTTP，内容可以是任何东西：无论怎样失败，都当作没有答复。
+        catch (Exception ex) { return Failed(ex.Message); }
+
+        Answer Failed(string problem) => new(service, null, sent, problem);
     }
 
-    /// <summary>证书名称中的组织（O），只留字母和数字并忽略大小写：“DigiCert, Inc.”和“DigiCert Inc”是同一家。</summary>
-    internal static string? Organization(X500DistinguishedName name)
+    /// <summary>核对答复与请求对应、签名有效，且签名证书由系统信任、用途是时间戳、属于预期的机构；否则抛出异常。</summary>
+    /// <param name="policy">完整校验的规则；这里只补上时间、用途和答复里带的中间证书。</param>
+    internal static DateTimeOffset Verify(Rfc3161TimestampRequest request, byte[] answer, string signer, X509ChainPolicy policy)
     {
-        var organization = name.EnumerateRelativeDistinguishedNames()
-            .FirstOrDefault(part => !part.HasMultipleElements && part.GetSingleElementType().Value == "2.5.4.10")?.GetSingleElementValue();
-        var normalized = new string((organization ?? "").Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
-        return normalized.Length == 0 ? null : normalized;
+        var token = request.ProcessResponse(answer, out _); // 核对随机数和摘要
+        if (!token.VerifySignatureForHash(request.GetMessageHash().Span, HashAlgorithmName.SHA256, out var certificate))
+            throw new CryptographicException("签名无效");
+        if (Organization(certificate.SubjectName) is not { } organization || organization != Normalize(signer))
+            throw new CryptographicException($"签名机构不是 {signer}：{certificate.Subject}");
+
+        var time = token.TokenInfo.Timestamp;
+        using var chain = new X509Chain { ChainPolicy = policy };
+        policy.VerificationTime = time.UtcDateTime;
+        policy.ApplicationPolicy.Add(new Oid(TimeStamping));
+        policy.ExtraStore.AddRange(token.AsSignedCms().Certificates);
+        if (!chain.Build(certificate))
+            throw new CryptographicException("签名证书没有通过校验：" + string.Join("、", chain.ChainStatus.Select(s => s.Status)));
+        return time;
     }
+
+    private static string? Organization(X500DistinguishedName name) =>
+        name.EnumerateRelativeDistinguishedNames()
+            .FirstOrDefault(part => !part.HasMultipleElements && part.GetSingleElementType().Value == "2.5.4.10")?.GetSingleElementValue() is { } value
+            ? Normalize(value) : null;
+
+    /// <summary>只留字母和数字并忽略大小写：“DigiCert, Inc.”和“DigiCert Inc”是同一家。</summary>
+    private static string Normalize(string organization) =>
+        new(organization.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
 }

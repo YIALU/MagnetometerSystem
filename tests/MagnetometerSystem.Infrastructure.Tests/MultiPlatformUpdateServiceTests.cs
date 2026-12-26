@@ -156,11 +156,11 @@ public class MultiPlatformUpdateServiceTests
     }
 
     [Fact]
-    public async Task ACheckedSiteCertificateIsReportedOnlyWhenNoPlatformIsLeftUnconfirmed()
+    public async Task AConfirmedCertificateDateIsReportedOnlyWhenNoPlatformIsLeftUnconfirmed()
     {
         using var fixture = new Fixture();
-        fixture.GiteeError = fixture.GitHubError = new Infrastructure.Security.SiteCertificateDateException("gitee.com", CertificateDate());
-        Assert.Equal(CertificateDateProblem.SiteCertificate, (await fixture.Service.CheckForUpdateAsync()).CertificateDate);
+        fixture.GiteeError = fixture.GitHubError = new Infrastructure.Security.ConfirmedCertificateDateException("gitee.com", CertificateDate());
+        Assert.Equal(CertificateDateProblem.Confirmed, (await fixture.Service.CheckForUpdateAsync()).CertificateDate);
         fixture.GitHubError = CertificateDate();
         Assert.Equal(CertificateDateProblem.Unconfirmed, (await fixture.Service.CheckForUpdateAsync()).CertificateDate);
     }

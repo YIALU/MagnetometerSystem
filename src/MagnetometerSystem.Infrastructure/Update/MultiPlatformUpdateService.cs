@@ -15,7 +15,7 @@ public sealed class MultiPlatformUpdateService : IUpdateService, IDisposable
     public MultiPlatformUpdateService(UpdateOptions options) : this(options, null, null) { }
     /// <summary>证书因日期不能通过校验时，核对网络时间后重试一次。</summary>
     public MultiPlatformUpdateService(UpdateOptions options, TrustedTimeSource time)
-        : this(options, new CertificateTimeRetryHandler(time), new CertificateTimeRetryHandler(time)) { }
+        : this(options, new CertificateTimeRetryHandler(time, followRedirects: true), new CertificateTimeRetryHandler(time, followRedirects: true)) { }
     internal MultiPlatformUpdateService(UpdateOptions options, HttpMessageHandler? gitee, HttpMessageHandler? github)
     {
         Options = options;

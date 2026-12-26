@@ -77,9 +77,9 @@ public sealed class FeedbackUiTests
             Assert.True(File.Exists(path)); Assert.True(vm.CanEdit);
             ClockFailureTests.AssertOpensTimeSettings(button);
 
-            client.Error = ClockFailureTests.SiteCertificate();
+            client.Error = ClockFailureTests.ConfirmedCertificateDate();
             await vm.SubmitCommand.ExecuteAsync(null); await WpfTestHost.PumpAsync();
-            ClockFailureTests.AssertBlamesTheSite(vm.Status, button);
+            ClockFailureTests.AssertAsksToRetryLater(vm.Status, button);
             Assert.Contains("没有提交，内容已保留", vm.Status);
 
             client.Error = new HttpRequestException("lost response"); // 换成别的原因后不再这样说

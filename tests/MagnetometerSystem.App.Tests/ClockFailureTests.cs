@@ -27,12 +27,12 @@ public class ClockFailureTests
         Assert.DoesNotContain("网络", text);
     }
 
-    internal static Exception SiteCertificate() => new Infrastructure.Security.SiteCertificateDateException("example.invalid", CertificateDate());
+    internal static Exception ConfirmedCertificateDate() => new Infrastructure.Security.ConfirmedCertificateDateException("example.invalid", CertificateDate());
 
-    /// <summary>已核对过时间：说明是网站的问题，不提电脑时间，也不给“打开时间设置”。</summary>
-    internal static void AssertBlamesTheSite(string text, Button timeSettings)
+    /// <summary>已核对过时间：不让用户去改电脑时间，也不断定是网站还是代理的问题。</summary>
+    internal static void AssertAsksToRetryLater(string text, Button timeSettings)
     {
-        Assert.Contains("网站的证书已过期或尚未生效，这是网站的问题，请稍后重试", text);
+        Assert.Contains("可能是网站的问题，也可能是网络代理的问题。请稍后重试", text);
         Assert.DoesNotContain("电脑", text);
         Assert.False(timeSettings.IsVisible);
     }
@@ -77,10 +77,10 @@ public class ClockFailureTests
             Assert.True(button.TranslatePoint(new Point(0, button.ActualHeight), root).Y <= check.TranslatePoint(new Point(0, 0), root).Y);
             UpdateSourceUiTests.SaveScreenshot(root, "about-certificate-date.png");
 
-            service.Result = service.Result with { CertificateDate = CertificateDateProblem.SiteCertificate };
+            service.Result = service.Result with { CertificateDate = CertificateDateProblem.Confirmed };
             check.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await WaitAsync(() => check.IsEnabled);
-            AssertBlamesTheSite(status.Text, button);
+            AssertAsksToRetryLater(status.Text, button);
 
             service.Result = UpdateCheckResult.UpToDate();
             check.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -97,7 +97,7 @@ public class ClockFailureTests
 
     [Theory]
     [InlineData(CertificateDateProblem.Unconfirmed)]
-    [InlineData(CertificateDateProblem.SiteCertificate)]
+    [InlineData(CertificateDateProblem.Confirmed)]
     [InlineData(CertificateDateProblem.None)]
     public Task DownloadingAnUpdate_ExplainsTheCertificateDateOnlyWhenThatIsTheReason(CertificateDateProblem problem) => WpfTestHost.RunAsync(async () =>
     {
@@ -105,7 +105,7 @@ public class ClockFailureTests
         { DownloadError = new InvalidDataException("无法获取 SHA256 校验文件", problem switch
         {
             CertificateDateProblem.Unconfirmed => CertificateDate(),
-            CertificateDateProblem.SiteCertificate => SiteCertificate(),
+            CertificateDateProblem.Confirmed => ConfirmedCertificateDate(),
             _ => new HttpRequestException("offline")
         }) };
         var dialog = new UpdateDialog(service, new UpdateInfo
@@ -122,7 +122,7 @@ public class ClockFailureTests
             await WpfTestHost.PumpAsync();
             var status = ((TextBlock)dialog.FindName("StatusText")).Text;
             var button = (Button)dialog.FindName("TimeSettingsButton");
-            if (problem == CertificateDateProblem.SiteCertificate) AssertBlamesTheSite(status, button);
+            if (problem == CertificateDateProblem.Confirmed) AssertAsksToRetryLater(status, button);
             else if (problem == CertificateDateProblem.Unconfirmed)
             {
                 AssertExplained(status);

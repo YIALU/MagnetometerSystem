@@ -24,13 +24,13 @@ public sealed class CertificateDateErrorTests
     {
         using var sites = new TlsSites();
         sites.Add(Host, TimeSpan.FromDays(fromDays), TimeSpan.FromDays(toDays), name: rightName ? Host : "other.example", trusted: trusted);
-        using (var http = new HttpClient(sites.Setup.Strict()))
+        using (var http = new HttpClient(sites.Setup.Strict(true)))
         {
             var error = await Assert.ThrowsAsync<HttpRequestException>(() => http.GetAsync($"https://{Host}/"));
             Assert.True(expected == CertificateDateError.IsOnlyProblem(error), error.ToString());
         }
 
-        using var service = new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }, sites.Setup.Strict());
+        using var service = new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }, sites.Setup.Strict(true));
         var result = await service.CheckForUpdateAsync();
         Assert.Equal(UpdateCheckStatus.Failed, result.Status);
         Assert.Equal(expected ? CertificateDateProblem.Unconfirmed : CertificateDateProblem.None, result.CertificateDate);
@@ -42,7 +42,7 @@ public sealed class CertificateDateErrorTests
     {
         using var sites = new TlsSites();
         sites.Add(Host, TimeSpan.FromDays(-30), TimeSpan.FromDays(30));
-        using var http = new HttpClient(sites.Setup.Strict());
+        using var http = new HttpClient(sites.Setup.Strict(true));
         Assert.Equal(HttpStatusCode.OK, (await http.GetAsync($"https://{Host}/")).StatusCode);
     }
 
