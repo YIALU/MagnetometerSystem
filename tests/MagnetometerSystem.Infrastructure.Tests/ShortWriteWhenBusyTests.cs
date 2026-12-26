@@ -14,6 +14,7 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "short-write-" + Guid.NewGuid().ToString("N"));
+    private readonly DataBus _bus = new();
     private DatabaseInitializer _database = null!;
     private SqliteStorageService _storage = null!;
     private AppConfigService _settings = null!;
@@ -24,7 +25,7 @@ public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
         Directory.CreateDirectory(_directory);
         _database = new DatabaseInitializer(Path.Combine(_directory, "readings.db"));
         await _database.InitializeAsync();
-        _storage = new SqliteStorageService(_database, new DataBus());
+        _storage = new SqliteStorageService(_database, _bus);
         _settings = new AppConfigService(_database);
         _preferences = new UserPreferencesService(_database);
     }
@@ -174,6 +175,41 @@ public sealed class ShortWriteWhenBusyTests : IAsyncLifetime
         var order = (await check.QueryAsync<string>("SELECT kind FROM write_order ORDER BY id")).ToList();
         Assert.Equal(31, order.Count);
         Assert.InRange(order.IndexOf("live"), 0, 1);
+    }
+
+    [Fact]
+    public async Task SubscriberErrorAfterTheDatabaseIsWritableAgain_DoesNotFailCommittedWrites()
+    {
+        var session = await StartAsync();
+        int notified = 0, faults = 0;
+        _bus.AcquisitionFaulted += _ => Interlocked.Increment(ref faults);
+        _database.WritableAgain += () => throw new InvalidOperationException("订阅方出错");
+        _database.WritableAgain += () => Interlocked.Increment(ref notified);
+        // 批次处理完（包括通知订阅方）之后才发布这个状态。
+        var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _storage.WriteStatusChanged += status => { if (status.SavedReadings > 0) processed.TrySetResult(); };
+
+        await GiveUpAsync();
+        await _storage.SaveReadingsAsync([new MagnetometerReading
+            { SessionId = session, Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [1] }]);
+        await processed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, notified); // 前一个订阅方出错，后一个仍收到
+        Assert.Equal(0, faults);   // 没有停止采集
+        Assert.Equal((1L, 0L, (string?)null), (_storage.WriteStatus.SavedReadings, _storage.WriteStatus.PendingReadings, _storage.WriteStatus.LastError));
+        await _storage.RetryPendingWritesAsync(); // 没有保留已落库的批次，重试不会重复写入
+        using (var check = SqliteConnections.Open(_database.ConnectionString))
+            Assert.Equal(1, await check.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM readings"));
+
+        await GiveUpAsync();
+        await _settings.SetAsync("after", 7);
+        Assert.Equal(2, notified);
+        Assert.Equal(7, await _settings.GetAsync<int>("after"));
+
+        async Task GiveUpAsync()
+        {
+            using var occupied = Occupy();
+            await Assert.ThrowsAsync<SqliteException>(() => _settings.SetAsync("never", 1));
+        }
     }
 
     /// <summary>另一个程序占着数据库写锁，释放时回滚。</summary>
