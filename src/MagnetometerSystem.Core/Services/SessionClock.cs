@@ -26,7 +26,9 @@ public sealed class SessionClock
         get
         {
             var wall = _time.GetUtcNow().UtcDateTime;
-            return wall;
+            var elapsed = Elapsed;
+            var expected = StartedUtc + elapsed;
+            return (wall - expected).Duration() <= TimeSpan.FromSeconds(2) + elapsed / 1000 ? wall : expected;
         }
     }
 
@@ -36,7 +38,8 @@ public sealed class SessionClock
         get
         {
             var wall = _time.GetUtcNow().UtcDateTime;
-            return wall;
+            var expected = StartedUtc + Elapsed;
+            return wall > expected ? wall : expected;
         }
     }
 }

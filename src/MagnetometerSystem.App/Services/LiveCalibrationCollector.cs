@@ -446,8 +446,8 @@ public sealed class LiveCalibrationCollector : IDisposable
     private void PublishLiveValues(LiveCalibrationPlan plan, MagnetometerReading reading)
     {
         var last = Interlocked.Read(ref _lastLiveValues);
-        if (last != 0 && TimeSpan.FromTicks(Time.GetUtcNow().Ticks - last).TotalMilliseconds < 200) return;
-        if (Interlocked.CompareExchange(ref _lastLiveValues, Time.GetUtcNow().Ticks, last) != last) return;
+        if (last != 0 && Time.GetElapsedTime(last).TotalMilliseconds < 200) return;
+        if (Interlocked.CompareExchange(ref _lastLiveValues, Time.GetTimestamp(), last) != last) return;
         var map = plan.Map;
         var labels = plan.Labels;
         if (map.Length == 0 || reading.ChannelValues.Length <= map.Max()) return;

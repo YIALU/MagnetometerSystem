@@ -370,7 +370,7 @@ public partial class SessionListViewModel : ObservableObject
         {
             generation = _sessionGeneration;
             flush = _readingBuffer.Count >= FlushBatchSize ||
-                (_readingBuffer.Count > 0 && (_lastFlush is not { } last || TimeSpan.FromTicks(Time.GetUtcNow().Ticks - last).TotalMilliseconds >= FlushIntervalMs));
+                (_readingBuffer.Count > 0 && (_lastFlush is not { } last || Time.GetElapsedTime(last).TotalMilliseconds >= FlushIntervalMs));
         }
         if (flush) _ = ObserveWriteAsync(FlushBufferAsync, generation);
     }
@@ -383,7 +383,7 @@ public partial class SessionListViewModel : ObservableObject
             if (_readingBuffer.Count == 0) return Task.CompletedTask;
             batch = _readingBuffer.ToList();
             _readingBuffer.Clear();
-            _lastFlush = Time.GetUtcNow().Ticks;
+            _lastFlush = Time.GetTimestamp();
         }
         return _storageService.SaveReadingsAsync(batch);
     }

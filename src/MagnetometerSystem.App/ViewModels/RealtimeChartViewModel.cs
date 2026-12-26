@@ -487,8 +487,8 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     private void ShowPendingStatisticsRows()
     {
         if (_pendingStatisticsRows is not { } rows) return;
-        if (_lastStatisticsRowsUpdate is { } last && TimeSpan.FromTicks(Time.GetUtcNow().Ticks - last).TotalMilliseconds < 500) return;
-        _lastStatisticsRowsUpdate = Time.GetUtcNow().Ticks;
+        if (_lastStatisticsRowsUpdate is { } last && Time.GetElapsedTime(last).TotalMilliseconds < 500) return;
+        _lastStatisticsRowsUpdate = Time.GetTimestamp();
         _pendingStatisticsRows = null;
         ApplyStatisticsRows(rows);
     }

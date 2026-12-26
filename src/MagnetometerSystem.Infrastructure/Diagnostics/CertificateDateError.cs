@@ -17,7 +17,7 @@ public static class CertificateDateError
         null => false,
         AggregateException several => several.InnerExceptions.Any(IsOnlyProblem),
         // .NET 没有给出结构化的原因：只有证书链有问题、域名等都通过时，消息末尾才列出证书链的全部状态。
-        AuthenticationException tls when tls.Message.EndsWith(": " + nameof(X509ChainStatusFlags.NotTimeValid), StringComparison.Ordinal) => false,
+        AuthenticationException tls when tls.Message.EndsWith(": " + nameof(X509ChainStatusFlags.NotTimeValid), StringComparison.Ordinal) => true,
         _ => IsOnlyProblem(error.InnerException)
     };
 }

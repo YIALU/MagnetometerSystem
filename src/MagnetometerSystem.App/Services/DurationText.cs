@@ -5,7 +5,8 @@ internal static class DurationText
 {
     public static string Format(TimeSpan span)
     {
-        var sign = "";
+        var sign = span <= TimeSpan.FromSeconds(-1) ? "-" : "";
+        span = span.Duration();
         return sign + (span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span:mm\\:ss}" : span.ToString(@"mm\:ss"));
     }
 }

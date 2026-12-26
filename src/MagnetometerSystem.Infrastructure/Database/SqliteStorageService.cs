@@ -150,6 +150,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         var endedAt = stoppedAtUtc?.ToUniversalTime() ?? clock.UtcNow;
         if (await LastReadingAsync(conn, sessionId) is { } last && last > endedAt) endedAt = last;
         if (endedAt > clock.LatestUtc) endedAt = clock.UtcNow; // 设备时间可能超前于电脑时间
+        if (await StartedAtAsync(conn, sessionId) is { } startedAt && endedAt < startedAt) endedAt = startedAt;
 
         const string sql = """
             UPDATE sessions
@@ -447,7 +448,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                 // 现在比会话开始还早，说明电脑时间在开始之后被往回调过，不能用它限制。
                 var ended = await LastReadingAsync(conn, sessionId, tx) ?? startedAt;
                 var now = _time.GetUtcNow().UtcDateTime;
-                if (ended > now) ended = now;
+                if (ended > now && now >= startedAt) ended = now;
                 if (ended < startedAt) ended = startedAt;
                 await conn.ExecuteAsync(
                     "UPDATE sessions SET ended_at = @endedAt, total_readings = @count WHERE id = @sessionId",

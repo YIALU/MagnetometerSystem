@@ -45,7 +45,7 @@ public sealed class FeedbackLogCollector : IFeedbackLogSource
         var directory = _directory();
         if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return null;
         var since = _utcNow() - _window;
-        var currentRun = new List<string>();
+        var currentRun = (_currentRunFiles?.Invoke() ?? []).Select(Path.GetFileName).ToList();
         // 本次运行中的打开顺序；不是本次运行的文件为 -1，排在后面。
         int RunOrder(FileInfo f) => currentRun.FindLastIndex(name => string.Equals(name, f.Name, StringComparison.OrdinalIgnoreCase));
         var files = new DirectoryInfo(directory).GetFiles("app-*.log")
