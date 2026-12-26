@@ -4,10 +4,6 @@ using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Services;
 using Serilog;
 
-// Core 和 Infrastructure 各有一个同名的 IUserPreferencesService，直接写会歧义。
-// App.OnStartup 注册的是 Infrastructure 那个，这里跟着它走。
-using IUserPreferencesService = MagnetometerSystem.Infrastructure.Services.IUserPreferencesService;
-
 namespace MagnetometerSystem.App.Services;
 
 /// <summary>

@@ -127,6 +127,7 @@ public partial class MainViewModel : ObservableObject
 
     /// <summary>保存段状态：只有存储服务报告的结果才显示为“正常 / 失败”。</summary>
     public string SaveStateText => HasStorageError ? "保存失败"
+        : SessionListVM.IsDatabaseBusy ? "数据库正忙，正在等待保存"
         : SessionListVM.IsRecording ? (SessionListVM.PendingReadingCount > 0 ? "写入中" : "正常")
         : IsLinkActive ? "准备中" : "就绪";
 
@@ -291,6 +292,7 @@ public partial class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(SaveStateText));
                 OnPropertyChanged(nameof(SaveSubText));
                 break;
+            case nameof(SessionListViewModel.IsDatabaseBusy):
             case nameof(SessionListViewModel.IsRecording):
             case nameof(SessionListViewModel.PendingReadingCount):
                 OnPropertyChanged(nameof(SaveStateText));

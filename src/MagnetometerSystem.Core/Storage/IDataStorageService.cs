@@ -21,7 +21,8 @@ public interface IDataStorageService
 
     /// <summary>
     /// 等待后台写入队列把当前已入队的读数全部落库（用于结束会话前确保计数准确）。
-    /// 超时或写入失败时抛出，不能将未保存数据视为已完成。
+    /// 超过 <paramref name="timeoutMs"/> 没有任何读数写入，或写入失败时抛出，不能将未保存数据视为已完成。
+    /// 数据库被其他程序占用时，调用后存储不再按采集中的上限等待，约 5 到 6 秒后报告失败并保留数据。
     /// </summary>
     Task WaitForPendingWritesAsync(int timeoutMs = 5000);
 
@@ -148,7 +149,9 @@ public sealed record SessionDeletionInfo(SessionActivity Activity, long ActualRe
 /// <summary>删除进度。先删改正结果，再删读数，两个阶段分别计数；继续删除时总数是剩余的条数。</summary>
 public sealed record SessionDeletionProgress(bool CorrectedResults, long Deleted, long Total);
 
-public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError);
+/// <summary>实时保存的状态。</summary>
+/// <param name="IsDatabaseBusy">数据库被其他程序占用，实时保存正在等待；采集继续，读数留在内存。</param>
+public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError, bool IsDatabaseBusy = false);
 
 /// <summary>分页读取的续读位置：上一页最后一条的存储时间戳与 ID。</summary>
 public sealed record ReadingPageCursor(string Timestamp, long Id);

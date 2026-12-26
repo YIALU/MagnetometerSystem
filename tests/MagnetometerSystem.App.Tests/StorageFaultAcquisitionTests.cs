@@ -439,6 +439,48 @@ public class StorageFaultAcquisitionTests
         await fixture.AssertSessionCompleteAsync(sent);
     });
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task StoppingWhileTheDatabaseIsBusy_EndsTheSessionOnceSaved(bool releasedWhileStopping) => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        using (var occupied = fixture.OccupyDatabase())
+        {
+            fixture.Transport.Feed("0,0,0\n1,0,0\n");
+            for (var until = DateTime.UtcNow.AddSeconds(10); !fixture.Sessions.IsDatabaseBusy && DateTime.UtcNow < until;) await Task.Delay(20);
+            Assert.True(fixture.Sessions.IsDatabaseBusy);
+            fixture.Transport.Feed("2,0,0\n"); // 停止时还在缓冲中的尾批
+            var stopping = fixture.ConnectionVm.StopAcquisitionAsync();
+            if (releasedWhileStopping)
+            {
+                await Task.Delay(100);
+                Assert.False(stopping.IsCompleted);
+                occupied.Dispose();
+                await stopping;
+            }
+            else
+            {
+                // 仍被占用：约 5 秒后报告，不等满采集中的 60 秒；数据保留，会话不当成已结束。
+                var error = await Assert.ThrowsAnyAsync<Exception>(() => stopping).WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.True(error is TimeoutException or IOException or SqliteException, error.ToString());
+                Assert.NotNull(fixture.Sessions.ActiveSessionId);
+                for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Storage.WriteStatus.LastError == null && DateTime.UtcNow < until;) await Task.Delay(20);
+                await WpfTestHost.PumpAsync();
+                Assert.NotNull(fixture.Sessions.StorageError);
+                Assert.Equal(3, fixture.Storage.WriteStatus.PendingReadings);
+            }
+        }
+        if (!releasedWhileStopping)
+        {
+            await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+            Assert.Null(fixture.Sessions.ActiveSessionId);
+        }
+        await fixture.AssertSessionCompleteAsync(3);
+    });
+
     private sealed class Fixture : IAsyncDisposable
     {
         public required DatabaseInitializer Database { get; init; }

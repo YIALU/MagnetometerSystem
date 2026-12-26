@@ -11,6 +11,7 @@ using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Processing;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.App.Services;
+using MagnetometerSystem.Infrastructure.Services;
 
 namespace MagnetometerSystem.App.ViewModels;
 
@@ -315,7 +316,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             _renderTimer.Start();
 
             // 恢复图表顺序
-            _ = LoadChartOrderAsync();
+            ChartOrderLoad = LoadChartOrderAsync();
         });
     }
 
@@ -342,6 +343,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
                 foreach (var cfg in ChannelDisplayConfig.CreateDefaults(layout.Count, layout.Names))
                     if (!ChannelConfigs.Any(c => c.ChannelIndex == cfg.ChannelIndex))
                     { cfg.Unit = layout.Units[cfg.ChannelIndex]; ChannelConfigs.Add(cfg); }
+                ApplyChartOrder(); // 上次的顺序可能包含这些晚到的通道
                 Interlocked.Exchange(ref _layoutRefreshPending, 0);
             });
     }
@@ -739,36 +741,58 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         ChannelConfigs.RemoveAt(sourceIndex);
         ChannelConfigs.Insert(targetIndex, item);
 
-        SaveChartOrderAsync().ConfigureAwait(false);
+        _chartOrder = ChannelConfigs.Select(c => c.ChannelIndex).ToArray();
+        _chartOrderSave = SaveChartOrderAsync(_chartOrder);
     }
 
-    private async Task SaveChartOrderAsync()
+    private const string ChartOrderKey = "ChartOrder";
+
+    /// <summary>
+    /// 图表顺序（通道索引）：本次运行中用户调整的，或从偏好读到的；都没有时为 null。
+    /// 有了它就不再读取，用户的调整不会被读到的旧顺序盖掉，写入失败时本次运行仍然有效。只在界面线程使用。
+    /// </summary>
+    private int[]? _chartOrder;
+
+    /// <summary>最近一次保存。写入按提交顺序进行，它完成时之前的也已完成；不会抛出。</summary>
+    private Task _chartOrderSave = Task.CompletedTask;
+
+    /// <summary>采集开始时恢复顺序的任务；不会抛出（测试用）。</summary>
+    internal Task ChartOrderLoad { get; private set; } = Task.CompletedTask;
+
+    /// <summary>退出前等已提交的图表顺序写完。</summary>
+    internal Task WaitForChartOrderSaveAsync() => _chartOrderSave;
+
+    private async Task SaveChartOrderAsync(int[] order)
     {
         if (_preferencesService == null) return;
-
-        var order = ChannelConfigs.Select(c => c.ChannelIndex).ToArray();
-        await _preferencesService.SetPreferenceAsync("ChartOrder", order);
+        try { await _preferencesService.SetPreferenceAsync(ChartOrderKey, order); }
+        catch (Exception ex) { Serilog.Log.Warning(ex, "保存图表顺序失败，本次运行仍使用调整后的顺序"); }
     }
 
-    public async Task LoadChartOrderAsync()
+    private async Task LoadChartOrderAsync()
     {
-        if (_preferencesService == null) return;
-
-        var order = await _preferencesService.GetPreferenceAsync<int[]>("ChartOrder");
-        if (order == null || order.Length != ChannelConfigs.Count) return;
-
-        var reordered = new List<ChannelDisplayConfig>();
-        foreach (var index in order)
+        try
         {
-            var config = ChannelConfigs.FirstOrDefault(c => c.ChannelIndex == index);
-            if (config != null) reordered.Add(config);
+            if (_chartOrder == null && _preferencesService is { } preferences)
+            {
+                // 这个库的异步读取实际同步执行，不占界面线程。
+                var saved = await Task.Run(() => preferences.GetPreferenceAsync<int[]>(ChartOrderKey));
+                _chartOrder ??= saved; // 读取期间用户可能已经调整
+            }
+            ApplyChartOrder();
         }
+        catch (Exception ex) { Serilog.Log.Warning(ex, "读取图表顺序失败，使用默认顺序"); }
+    }
 
-        if (reordered.Count == ChannelConfigs.Count)
+    /// <summary>按 <see cref="_chartOrder"/> 排列通道；与当前通道不是一一对应（通道数或编号变了、内容损坏）时保持默认顺序。</summary>
+    private void ApplyChartOrder()
+    {
+        if (_chartOrder is not { } order || !order.Order().SequenceEqual(ChannelConfigs.Select(c => c.ChannelIndex).Order())) return;
+        for (int target = 0; target < order.Length; target++)
         {
-            ChannelConfigs.Clear();
-            foreach (var config in reordered)
-                ChannelConfigs.Add(config);
+            int current = target;
+            while (ChannelConfigs[current].ChannelIndex != order[target]) current++;
+            if (current != target) ChannelConfigs.Move(current, target);
         }
     }
 

@@ -217,10 +217,69 @@ public class ShutdownUpdateTests
         await deletion;
     });
 
-    private static TaskCompletionSource NewCompletion() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private static async Task WaitForAsync(Func<bool> predicate)
+    [Fact]
+    public Task ClosingWhileTheDatabaseIsBusy_ReportsSoonAndKeepsTheWindowUsable() => WpfTestHost.RunAsync(async () =>
     {
-        var until = DateTime.UtcNow.AddSeconds(3);
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Settings.ReleaseSave.TrySetResult();
+        await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        using (var blocker = new SqliteConnection($"Data Source={fixture.DatabasePath}"))
+        {
+            blocker.Open();
+            using var transaction = blocker.BeginTransaction();
+            fixture.Connection.Feed("1,2,3\n");
+            await WaitForAsync(() => fixture.Main.SessionListVM.IsDatabaseBusy, seconds: 15);
+            Assert.Equal("数据库正忙，正在等待保存", fixture.Main.SaveStateText);
+
+            // 窗口关闭按钮走的就是这一步；失败后窗口提示“请先完成保存”。
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var exit = fixture.Window.PrepareForExitAsync();
+            int responsive = 0;
+            while (!exit.IsCompleted) { await Task.Delay(50); responsive++; }
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => exit);
+            Assert.True(error is TimeoutException or IOException or SqliteException, error.ToString());
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), $"用了 {clock.Elapsed.TotalSeconds:F1} 秒"); // 约 5 秒；余量留给繁忙的机器
+            Assert.True(responsive > 10, "等待期间界面线程没有响应");
+            Assert.True(fixture.Window.IsEnabled);
+            Assert.NotNull(fixture.Main.SessionListVM.ActiveSessionId);
+        }
+        await fixture.Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await fixture.Window.PrepareForExitAsync();
+        var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        Assert.Equal(1, session.TotalReadings);
+        Assert.NotNull(session.EndedAt);
+    });
+
+    [Fact]
+    public Task ExitWaitsForTheChartOrderToBeWritten() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Settings.ReleaseSave.TrySetResult();
+        fixture.Bus.PublishAcquisitionStarted(new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 2, ChannelNamesOverride = ["A", "B"], ChannelUnitsOverride = ["nT", "nT"]
+        });
+        await WpfTestHost.PumpAsync();
+        var preferences = new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(new DatabaseInitializer(fixture.DatabasePath));
+        Task exit;
+        using (var blocker = new SqliteConnection($"Data Source={fixture.DatabasePath}"))
+        {
+            blocker.Open();
+            using var transaction = blocker.BeginTransaction();
+            fixture.Main.RealtimeChartVM.ReorderChannels(1, 0);
+            exit = App.PrepareForExitAsync(fixture.Main, fixture.Settings);
+            await Task.Delay(100);
+            Assert.False(exit.IsCompleted);
+        }
+        await exit;
+        Assert.Equal([1, 0], await preferences.GetPreferenceAsync<int[]>("ChartOrder"));
+        fixture.Bus.PublishAcquisitionStopped();
+    });
+
+    private static TaskCompletionSource NewCompletion() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private static async Task WaitForAsync(Func<bool> predicate, int seconds = 3)
+    {
+        var until = DateTime.UtcNow.AddSeconds(seconds);
         while (!predicate() && DateTime.UtcNow < until) await Task.Delay(10);
         Assert.True(predicate(), "等待更新/退出界面状态超时");
     }
@@ -254,7 +313,7 @@ public class ShutdownUpdateTests
             var connection = new TestConnection();
             var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), bus, corrector, profiles);
             var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, profiles);
-            var chart = new RealtimeChartViewModel(bus);
+            var chart = new RealtimeChartViewModel(bus, new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(database));
             var history = new HistoryPlaybackViewModel(storage, bus, corrector, profiles);
             var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), profiles, bus, storage);
             var commands = new DeviceCommandViewModel(bus, settings);

@@ -206,6 +206,10 @@
                                                     <Setter Property="Background" Value="#1F3F2E"/>
                                                     <Setter Property="TextElement.Foreground" Value="{DynamicResource OkOnDarkBrush}"/>
                                                 </DataTrigger>
+                                                <DataTrigger Binding="{Binding SessionListVM.IsDatabaseBusy}" Value="True">
+                                                    <Setter Property="Background" Value="#4A3F1E"/>
+                                                    <Setter Property="TextElement.Foreground" Value="{DynamicResource WarnOnDarkBrush}"/>
+                                                </DataTrigger>
                                                 <DataTrigger Binding="{Binding HasStorageError}" Value="True">
                                                     <Setter Property="Background" Value="#4A2420"/>
                                                     <Setter Property="TextElement.Foreground" Value="{DynamicResource ErrOnDarkBrush}"/>
