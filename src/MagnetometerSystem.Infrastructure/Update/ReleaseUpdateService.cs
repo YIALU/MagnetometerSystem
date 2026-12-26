@@ -87,7 +87,7 @@ public class ReleaseUpdateService : IUpdateService, IDisposable
         {
             // 含 TaskCanceledException（超时）、HttpRequestException（断网/DNS 失败）等
             return CertificateDateError.IsOnlyProblem(ex)
-                ? UpdateCheckResult.Failed($"{ex.Message} {ex.GetBaseException().Message}") with { IsCertificateDateError = true }
+                ? UpdateCheckResult.Failed($"{ex.Message} {ex.GetBaseException().Message}") with { CertificateDate = CertificateDateError.Classify(ex) }
                 : UpdateCheckResult.Failed(ex.Message);
         }
     }

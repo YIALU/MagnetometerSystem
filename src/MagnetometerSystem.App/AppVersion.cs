@@ -54,6 +54,16 @@ public static class AppVersion
     /// </summary>
     public static DateTime BuildTime { get; } = ReadBuildTime();
 
+    /// <summary>Release 构建注入的构建时间；没有注入时为 null，不用文件时间代替（它来自电脑时钟）。</summary>
+    public static DateTime? BuildTimeUtc => ReadInjectedBuildTime();
+
+    private static DateTime? ReadInjectedBuildTime()
+    {
+        var raw = typeof(AppVersion).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "BuildTimeUtc")?.Value;
+        return DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var utc) ? utc.ToUniversalTime() : null;
+    }
+
     private static string ReadInformationalVersion()
     {
         var attr = typeof(AppVersion).Assembly
@@ -65,16 +75,7 @@ public static class AppVersion
     {
         try
         {
-            var metadata = typeof(AppVersion).Assembly
-                .GetCustomAttributes<AssemblyMetadataAttribute>()
-                .FirstOrDefault(a => a.Key == "BuildTimeUtc");
-
-            if (metadata?.Value is { Length: > 0 } raw &&
-                DateTime.TryParse(raw, CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind, out var utc))
-            {
-                return utc.ToLocalTime();
-            }
+            if (ReadInjectedBuildTime() is { } utc) return utc.ToLocalTime();
         }
         catch { }
 

@@ -95,11 +95,11 @@ public partial class AboutDialog : Window
                     if (result.WarningMessage != null) Log.Warning("部分更新平台检查失败: {Message}", result.WarningMessage);
                     break;
 
-                case UpdateCheckStatus.Failed when result.IsCertificateDateError:
-                    // 时间不对时浏览器同样打不开下载页面，不再询问是否打开。
+                case UpdateCheckStatus.Failed when result.CertificateDate != CertificateDateProblem.None:
+                    // 浏览器同样会拒绝这张证书，不再询问是否打开下载页面。
                     Log.Warning("手动检查更新失败，网站证书日期没有通过检查: {Message}", result.ErrorMessage);
-                    UpdateStatusText.Text = "暂时无法检查新版本。" + TimeSettings.CertificateDateHint;
-                    TimeSettingsButton.Visibility = Visibility.Visible;
+                    UpdateStatusText.Text = "暂时无法检查新版本。" + TimeSettings.Hint(result.CertificateDate);
+                    if (result.CertificateDate == CertificateDateProblem.Unconfirmed) TimeSettingsButton.Visibility = Visibility.Visible;
                     break;
 
                 default:

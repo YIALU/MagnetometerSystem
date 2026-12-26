@@ -3,6 +3,7 @@ using System.Net.Http;
 using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Feedback;
+using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Diagnostics;
 using MagnetometerSystem.Infrastructure.Feedback;
 
@@ -19,8 +20,8 @@ public partial class FeedbackViewModel(IFeedbackClient client, FeedbackDraftStor
     [ObservableProperty] private string _contact = "";
     [ObservableProperty] private string _status = "";
     [ObservableProperty] private bool _isSubmitting;
-    /// <summary>这次提交因网站证书的日期没有通过检查而失败，显示“打开时间设置”。</summary>
-    [ObservableProperty] private bool _isCertificateDateError;
+    /// <summary>这次提交因网站证书的日期没有通过检查而失败，且不能排除电脑时间不准：显示“打开时间设置”。</summary>
+    [ObservableProperty] private bool _showTimeSettings;
     [ObservableProperty] private bool _hasSubmitted;
     [ObservableProperty] private string? _issueUrl;
     [ObservableProperty] private bool _isInitialized;
@@ -153,7 +154,7 @@ public partial class FeedbackViewModel(IFeedbackClient client, FeedbackDraftStor
     {
         var request = Snapshot(); var error = FeedbackValidation.Error(request);
         if (error is not null) { Status = error; return; }
-        IsSubmitting = true; IsCertificateDateError = false; Status = "正在提交…";
+        IsSubmitting = true; ShowTimeSettings = false; Status = "正在提交…";
         var saved = false;
         try
         {
@@ -169,9 +170,10 @@ public partial class FeedbackViewModel(IFeedbackClient client, FeedbackDraftStor
         }
         catch (Exception ex)
         {
-            IsCertificateDateError = saved && CertificateDateError.IsOnlyProblem(ex);
+            var certificateDate = saved ? CertificateDateError.Classify(ex) : CertificateDateProblem.None;
+            ShowTimeSettings = certificateDate == CertificateDateProblem.Unconfirmed;
             Status = !saved ? "草稿保存失败，本次未提交，请保留当前填写内容。"
-                : IsCertificateDateError ? "本次没有提交，内容已保留。" + TimeSettings.CertificateDateHint
+                : certificateDate != CertificateDateProblem.None ? "本次没有提交，内容已保留。" + TimeSettings.Hint(certificateDate)
                 : ex is TaskCanceledException or HttpRequestException
                 ? "暂时未能确认提交结果，内容已保留，请稍后重试。"
                 : ex is InvalidOperationException ? ex.Message : "提交失败，内容已保留，请重试。";
