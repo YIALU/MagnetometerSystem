@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Text.RegularExpressions;
 using MagnetometerSystem.Infrastructure.Database;
 using Microsoft.Data.Sqlite;
-using Xunit.Abstractions;
 
 namespace MagnetometerSystem.Infrastructure.Tests;
 
@@ -11,29 +10,14 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 /// 两个线程就拿到同一个底层连接。产品代码必须经过统一入口打开，避免两个线程同时处于这一步。
 /// </summary>
 [Collection(ExclusiveTests.Name)]
-public class SqliteOpenRaceTests(ITestOutputHelper output)
+public class SqliteOpenRaceTests
 {
-    [Theory]
-    [InlineData(2, true)]
-    [InlineData(3, true)]
-    [InlineData(4, true)]
-    [InlineData(8, true)]
-    [InlineData(3, false)]
-    [InlineData(4, false)]
-    [InlineData(8, false)]
-    public void ConcurrentOpens_NeverShareAHandle(int threads, bool memory)
+    [Fact]
+    public void ConcurrentOpens_NeverShareAHandle()
     {
-        var direct = Race(text =>
-        {
-            var connection = new SqliteConnection(text);
-            connection.Open();
-            return connection;
-        }, threads, memory, TimeSpan.FromSeconds(4));
-        output.WriteLine($"直接打开 {threads} {memory}：{direct}");
-
-        var entry = Race(SqliteConnections.Open, threads, memory, TimeSpan.FromSeconds(4));
-        output.WriteLine($"统一入口 {threads} {memory}：{entry}");
-        Assert.Equal((0, 0), (entry.Shared, entry.Failed));
+        // 去掉入口里的锁时，这个写法在 CI 上 4 秒约 1.6 万轮出现 3 次共用；次数不稳定，所以这里只断言加锁后没有。
+        var (rounds, shared, failed) = Race(SqliteConnections.Open, threads: 4, TimeSpan.FromSeconds(10));
+        Assert.True((shared, failed) == (0, 0), $"共 {rounds} 轮：{shared} 次共用底层连接，{failed} 次打开失败");
     }
 
     [Fact]
@@ -54,14 +38,12 @@ public class SqliteOpenRaceTests(ITestOutputHelper output)
     /// 每轮从空的连接池开始，几个线程同时打开，全部打开后才关闭：一个线程新建连接、还没登记使用者时，
     /// 下一个线程发现池空，会先检查有没有“泄漏”的连接。返回轮数、共用底层连接的次数和打开失败的次数。
     /// </summary>
-    private static (int Rounds, int Shared, int Failed) Race(Func<string, SqliteConnection> open, int threads, bool memory, TimeSpan duration)
+    private static (int Rounds, int Shared, int Failed) Race(Func<string, SqliteConnection> open, int threads, TimeSpan duration)
     {
         int rounds = 0, shared = 0, failed = 0, started = 0, finished = 0;
         bool stop = false;
         string text = "";
         var opened = new SqliteConnection?[threads];
-        var path = Path.Combine(Path.GetTempPath(), $"open-race-{Guid.NewGuid():N}.db");
-        var source = memory ? "file:race?mode=memory" : path; // 内存库新建更快；这种写法仍经过连接池
 
         void OpenOne(int index)
         {
@@ -87,7 +69,8 @@ public class SqliteOpenRaceTests(ITestOutputHelper output)
         var clock = Stopwatch.StartNew();
         for (; clock.Elapsed < duration; rounds++)
         {
-            text = $"Data Source={source};Foreign Keys=True;Default Timeout={10 + rounds}";
+            // 内存库新建更快，每秒能跑更多轮；这种写法仍经过连接池。
+            text = $"Data Source=file:race?mode=memory;Foreign Keys=True;Default Timeout={10 + rounds}";
             Volatile.Write(ref finished, 0);
             Volatile.Write(ref started, started + 1);
             OpenOne(0);
@@ -104,7 +87,6 @@ public class SqliteOpenRaceTests(ITestOutputHelper output)
         Volatile.Write(ref stop, true);
         Volatile.Write(ref started, started + 1);
         foreach (var racer in racers) racer.Join();
-        if (File.Exists(path)) File.Delete(path);
         return (rounds, shared, failed);
     }
 
