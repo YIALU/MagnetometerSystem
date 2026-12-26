@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Threading;
@@ -203,11 +204,19 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     [NotifyCanExecuteChangedFor(nameof(AddGroupCommand), nameof(ImportCatalogCommand), nameof(ExportCatalogCommand))]
     private bool _isCatalogLoaded;
 
-    /// <summary>读取失败时的说明；读取成功后为 null。</summary>
+    /// <summary>读取失败、与另一个窗口的修改合并或没有保存时的说明；读取成功、正常保存后为 null。</summary>
     [ObservableProperty]
     private string? _catalogNotice;
 
     private Task? _catalogLoad;
+
+    /// <summary>上次读到或写入的目录原文（没有保存过时为 null）：保存前据此发现另一个窗口的修改。</summary>
+    private string? _savedCatalogJson;
+
+    /// <summary>与 <see cref="_savedCatalogJson"/> 对应的各组内容：据此知道本窗口改了哪些组。</summary>
+    private List<string> _savedGroups = [];
+
+    private readonly SemaphoreSlim _catalogSaveGate = new(1, 1);
 
     /// <summary>
     /// 读取已保存的命令目录，须在数据库初始化（含迁移）完成后调用。
@@ -220,9 +229,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private async Task LoadCatalogAsync()
     {
         CommandCatalog catalog;
+        string? raw;
         try
         {
-            var saved = await _configService.GetAsync<CommandCatalog>(CatalogKey);
+            raw = await _configService.GetRawAsync(CatalogKey);
+            var saved = raw is null ? null : JsonSerializer.Deserialize<CommandCatalog>(raw);
             catalog = saved is null ? CommandCatalog.CreateDefault() : RequireComplete(saved);
         }
         catch (Exception ex)
@@ -233,6 +244,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         }
 
         ReplaceUserGroups(catalog);
+        (_savedCatalogJson, _savedGroups) = (raw, SerializeGroups(catalog.Groups));
         CatalogNotice = null;
         IsCatalogLoaded = true;
     }
@@ -290,10 +302,65 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private async Task SaveCatalogAsync()
     {
         if (!IsCatalogLoaded) return;
-        // 只持久化用户组：内置组由协议提供，写进去会在下次加载时重复叠加
-        var catalog = new CommandCatalog { Groups = [.. _userGroups] };
-        try { await _configService.SetAsync(CatalogKey, catalog); }
-        catch (Exception ex) { AddNote($"保存命令目录失败：{ex.Message}", "err"); }
+        // 逐次保存：同一窗口的上一次保存还没有返回时，不能把它当成另一个窗口的修改。
+        await _catalogSaveGate.WaitAsync();
+        try
+        {
+            bool merged = false;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                // 只持久化用户组：内置组由协议提供，写进去会在下次加载时重复叠加
+                var catalog = new CommandCatalog { Groups = [.. _userGroups] };
+                var (json, groups) = (JsonSerializer.Serialize(catalog), SerializeGroups(catalog.Groups));
+                if (await _configService.TrySetRawAsync(CatalogKey, _savedCatalogJson, json))
+                {
+                    (_savedCatalogJson, _savedGroups) = (json, groups);
+                    CatalogNotice = merged ? CatalogMergedNotice : null;
+                    return;
+                }
+                merged |= MergeSavedCatalog(await _configService.GetRawAsync(CatalogKey));
+            }
+            throw new IOException("另一个窗口正在不断修改自定义命令");
+        }
+        catch (Exception ex)
+        {
+            AddNote($"保存命令目录失败：{ex.Message}", "err");
+            CatalogNotice = $"自定义命令没有保存，本窗口的修改仍在，下次修改时会再次保存。（{ex.Message}）";
+        }
+        finally { _catalogSaveGate.Release(); }
+    }
+
+    private const string CatalogMergedNotice =
+        "另一个窗口也修改了自定义命令，两边的修改已合并保存。同一组两边都改过时，本窗口的版本另存为“组名（本窗口）”。";
+
+    private static List<string> SerializeGroups(IEnumerable<CommandGroup> groups) => [.. groups.Select(g => JsonSerializer.Serialize(g))];
+
+    /// <summary>
+    /// 库中的目录已被另一个窗口改动：以它为准，再加上本窗口自上次读取或保存后新增、修改过的组；
+    /// 本窗口改过或删除的组，只有另一边没有动过时才去掉旧版本。两边都改过的组都保留。
+    /// 目录读不懂时抛出异常，不覆盖。返回界面上的组是否因此改变。
+    /// </summary>
+    private bool MergeSavedCatalog(string? raw)
+    {
+        var theirs = raw is null ? [] : RequireComplete(JsonSerializer.Deserialize<CommandCatalog>(raw)).Groups;
+        var theirJson = SerializeGroups(theirs);
+        var ourJson = SerializeGroups(_userGroups);
+        var ours = _userGroups.Where((_, i) => !_savedGroups.Contains(ourJson[i]) && !theirJson.Contains(ourJson[i])).ToList();
+        var result = theirs.Where((_, i) => !_savedGroups.Contains(theirJson[i]) || ourJson.Contains(theirJson[i])).ToList();
+        foreach (var group in ours)
+        {
+            if (result.Any(g => g.Id == group.Id))
+            {
+                group.Id = Guid.NewGuid().ToString();
+                group.Name += "（本窗口）";
+            }
+            result.Add(group);
+        }
+
+        (_savedCatalogJson, _savedGroups) = (raw, theirJson);
+        if (SerializeGroups(result).SequenceEqual(ourJson)) return false;
+        ReplaceUserGroups(new CommandCatalog { Groups = result });
+        return true;
     }
 
     /// <summary>内置组只读，拦下所有会被下次加载覆盖掉的编辑操作</summary>

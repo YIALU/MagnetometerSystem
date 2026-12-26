@@ -18,7 +18,10 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
     public long RejectedFrameCount { get; private set; }
     public string? LastError { get; private set; }
     public ParseRecordLog Records { get; } = new();
-    private readonly ByteRingBuffer _ring = new(131072);
+    /// <summary>单帧上限；长度字段声明的帧体再留出封装的余量，见 <see cref="TryReadLength"/>。</summary>
+    private const int MaxFrameLength = 131072;
+    // 留出一次 TCP 读取（16 KiB）的余量：最长的帧跨块时也不必扩容。
+    private readonly ByteRingBuffer _ring = new(MaxFrameLength + 16 * 1024);
     private readonly TimeProvider _timeProvider;
     private DateTime _receivedAtUtc;
 
@@ -35,13 +38,15 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
     {
         if (count <= 0) return;
         _receivedAtUtc = _timeProvider.GetUtcNow().UtcDateTime;
-        if (count > _ring.FreeSpace)
+        // 取尽后最多剩一个不完整的帧，再加本次数据即为所需空间，因此不论怎样拆块都不会丢合法帧。
+        // 剩余超过一帧说明它不可能成帧，或调用方没有取数：丢弃旧数据，内存占用不超过一帧加一次收包。
+        if (_ring.Count > MaxFrameLength)
         {
             Records.Skipped(_ring.Count, "接收缓冲区溢出，丢弃未成帧的数据");
             _ring.Clear();
             Reject("CTMBS 接收缓冲区溢出");
-            if (count > _ring.Capacity) { offset += count - _ring.Capacity; count = _ring.Capacity; }
         }
+        _ring.EnsureFreeSpace(count);
         _ring.Write(data, offset, count);
     }
 
@@ -229,7 +234,7 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
         }
         var digits = sb.ToString();
 
-        if (!int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out len) || len <= 0 || len > _ring.Capacity - 32)
+        if (!int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out len) || len <= 0 || len > MaxFrameLength - 32)
         {
             _ring.Skip(1); // 跳过 '$'，重同步
             len = 0;

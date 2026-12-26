@@ -49,6 +49,27 @@ public class AppConfigService : IAppConfigService
         await conn.ExecuteAsync(sql, new { Key = key, Value = json, UpdatedAt = updatedAt });
     }
 
+    public async Task<string?> GetRawAsync(string key)
+    {
+        using var conn = new SqliteConnection(_dbInit.ConnectionString);
+        await conn.OpenAsync();
+        return await conn.QueryFirstOrDefaultAsync<string>("SELECT value FROM settings WHERE key = @Key", new { Key = key });
+    }
+
+    public async Task<bool> TrySetRawAsync(string key, string? expected, string json)
+    {
+        using var conn = new SqliteConnection(_dbInit.ConnectionString);
+        await conn.OpenAsync();
+
+        const string sql = """
+            INSERT INTO settings (key, value, updated_at) VALUES (@Key, @Value, @UpdatedAt)
+            ON CONFLICT(key) DO UPDATE SET value = @Value, updated_at = @UpdatedAt WHERE settings.value = @Expected
+            """;
+
+        return await conn.ExecuteAsync(sql,
+            new { Key = key, Value = json, UpdatedAt = DateTime.UtcNow.ToString("O"), Expected = expected }) > 0;
+    }
+
     public async Task<AppSettings> LoadSettingsAsync()
     {
         var settings = new AppSettings();

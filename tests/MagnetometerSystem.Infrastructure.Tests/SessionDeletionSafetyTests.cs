@@ -27,7 +27,7 @@ public sealed class SessionDeletionSafetyTests : IAsyncLifetime
     {
         _collecting.Dispose();
         _other.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(DbPath);
         Directory.Delete(_directory, recursive: true);
         return Task.CompletedTask;
     }

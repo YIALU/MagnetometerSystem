@@ -30,7 +30,7 @@ public sealed class CorrectionBatchSaveTests : IAsyncLifetime
     {
         await _storage.RetryPendingWritesAsync();
         _storage.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(_database.DatabasePath);
         Directory.Delete(_directory, recursive: true);
     }
 

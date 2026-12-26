@@ -12,7 +12,12 @@ namespace MagnetometerSystem.Core.Protocol;
 /// </summary>
 public class AsciiLineParser : IDataParser
 {
-    private readonly ByteRingBuffer _ringBuffer = new(131072);
+    // 上限与 ConfigurableAsciiParser 相同：单行（不含行尾），以及调用方一直不取数时未处理的数据。
+    private const int MaxLineLength = 131072;
+    private const int MaxPendingBytes = 32 * MaxLineLength;
+    private readonly ByteRingBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
+    /// <summary>当前行已因超长（或缓冲溢出）丢弃开头：直到行尾的剩余字节都属于它，不能当成新的一行。</summary>
+    private bool _discardingLine;
     private readonly char[] _delimiters;
     private readonly Encoding _encoding;
     private int _expectedChannels;
@@ -32,28 +37,50 @@ public class AsciiLineParser : IDataParser
 
     public void Feed(byte[] data, int offset, int count)
     {
+        // 只在调用方不取数时才会到达上限；正常每次收包后都会取尽，只剩不足一行。
+        if (_ringBuffer.Count > MaxPendingBytes)
+        {
+            _discardingLine = _ringBuffer.Peek(_ringBuffer.Count - 1) != (byte)'\n';
+            _ringBuffer.Clear();
+        }
+        _ringBuffer.EnsureFreeSpace(count);
         _ringBuffer.Write(data, offset, count);
     }
 
     public bool TryParse(out MagnetometerReading? reading)
     {
         reading = null;
+        // 空行、注释和无效行消费后继续找下一行：返回 false 表示数据不足，不能挡住已收到的行。
+        while (true)
+        {
+            // 查找行尾 \n
+            int newlinePos = _ringBuffer.IndexOf((byte)'\n');
+            int length = newlinePos < 0 ? _ringBuffer.Count : newlinePos;
+            if (_discardingLine || length > MaxLineLength)
+            {
+                _ringBuffer.Skip(newlinePos < 0 ? length : newlinePos + 1);
+                _discardingLine = newlinePos < 0;
+                if (newlinePos < 0) return false;
+                continue;
+            }
+            if (newlinePos < 0)
+                return false;
 
-        // 查找行尾 \n
-        int newlinePos = _ringBuffer.IndexOf((byte)'\n');
-        if (newlinePos < 0)
-            return false;
+            // 读取整行（含 \n）
+            var lineBytes = _ringBuffer.ReadBytes(newlinePos + 1);
+            var line = _encoding.GetString(lineBytes).Trim('\r', '\n', ' ');
 
-        // 读取整行（含 \n）
-        var lineBytes = _ringBuffer.ReadBytes(newlinePos + 1);
-        var line = _encoding.GetString(lineBytes).Trim('\r', '\n', ' ');
+            // 跳过空行和注释行（以 # 或 // 开头）
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("//"))
+                continue;
 
-        if (string.IsNullOrWhiteSpace(line))
-            return false;
+            if (TryParseLine(line, out reading)) return true;
+        }
+    }
 
-        // 跳过注释行（以 # 或 // 开头）
-        if (line.StartsWith('#') || line.StartsWith("//"))
-            return false;
+    private bool TryParseLine(string line, out MagnetometerReading? reading)
+    {
+        reading = null;
 
         // 分割字段
         var parts = line.Split(_delimiters, StringSplitOptions.RemoveEmptyEntries);
@@ -94,5 +121,6 @@ public class AsciiLineParser : IDataParser
     public void Reset()
     {
         _ringBuffer.Clear();
+        _discardingLine = false;
     }
 }

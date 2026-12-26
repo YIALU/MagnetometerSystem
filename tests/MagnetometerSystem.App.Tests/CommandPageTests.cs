@@ -471,6 +471,9 @@ public sealed class CommandPageTests
         public Task<T?> GetAsync<T>(string key) => FailReads
             ? Task.FromException<T?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetAsync<T>(key);
         public Task SetAsync<T>(string key, T value) => inner.SetAsync(key, value);
+        public Task<string?> GetRawAsync(string key) => FailReads
+            ? Task.FromException<string?>(new SqliteException("SQLite Error 14: 'unable to open database file'.", 14)) : inner.GetRawAsync(key);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => inner.TrySetRawAsync(key, expected, json);
         public Task<AppSettings> LoadSettingsAsync() => inner.LoadSettingsAsync();
         public Task SaveSettingsAsync(AppSettings settings) => inner.SaveSettingsAsync(settings);
     }
@@ -479,6 +482,8 @@ public sealed class CommandPageTests
     {
         public Task<T?> GetAsync<T>(string key) => Task.FromResult(default(T));
         public Task SetAsync<T>(string key, T value) => Task.CompletedTask;
+        public Task<string?> GetRawAsync(string key) => Task.FromResult<string?>(null);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => Task.FromResult(true);
         public Task<AppSettings> LoadSettingsAsync() => Task.FromResult(new AppSettings());
         public Task SaveSettingsAsync(AppSettings settings) => Task.CompletedTask;
     }

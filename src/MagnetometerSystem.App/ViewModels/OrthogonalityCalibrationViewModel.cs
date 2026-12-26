@@ -1185,17 +1185,13 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     /// <summary>
     /// 从会话读取拟合样本：按“拟合通道”中所选的通道（换了会话时先按名称重新建议）。
-    /// 通道元数据不一致、所选通道无效或单位不同时不加载，保留原有样本。
+    /// 读取成功后才切换到该会话；读取失败、没有数据或元数据不一致时，来源、通道选项和样本都不变，只说明原因。
+    /// 读得出来但认不出三轴时切换过去，由用户选择通道，原有样本保留。
     /// </summary>
     internal async Task LoadSessionDataAsync(SessionInfo session)
     {
-        if (!ReferenceEquals(_loadedSession, session))
-        {
-            // 换了会话：来源切到“已保存会话”，通道选项换成该会话的通道并按名称重新建议。
-            _loadedSession = session;
-            if (DataSource != CalibrationDataSource.Session) DataSource = CalibrationDataSource.Session;
-            else RefreshFittingChannels();
-        }
+        var (source, loaded) = (DataSource, _loadedSession);
+        bool switching = !ReferenceEquals(loaded, session) || source != CalibrationDataSource.Session;
         var version = ++_sessionLoadVersion;
         // 导入文件、开始实时采集等替换样本时都会推进这批数据的代号。
         var generation = _samples.Generation;
@@ -1204,13 +1200,11 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             if (session.ChannelNames.Length != session.ChannelCount || session.ChannelUnits.Length != session.ChannelCount)
                 throw new ArgumentException("会话的通道名称、单位与通道数不一致，未加载拟合数据。");
             var map = Fitting.SelectedMap();
-            bool dual = map.Length == 6;
-            int requiredCols = map.Length;
-            var sourceUnit = FittingChannelMap.Validate(map, session.ChannelUnits, FittingGroups);
+            if (!switching) FittingChannelMap.Validate(map, session.ChannelUnits, FittingGroups);
             var readings = await _storageService.GetReadingsAsync(session.Id);
             // 读取期间又改了通道、换了会话或来源，或样本已被导入文件、实时采集替换：以后来的为准，丢弃这次结果。
             if (version != _sessionLoadVersion || generation != _samples.Generation || IsCollecting
-                || DataSource != CalibrationDataSource.Session || !ReferenceEquals(_loadedSession, session)) return;
+                || DataSource != source || !ReferenceEquals(_loadedSession, loaded)) return;
             if (readings.Count == 0)
             {
                 CollectionStatus = $"会话 '{session.Name}' 中没有数据";
@@ -1220,20 +1214,32 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             if (processedOnly > 0)
                 throw new ArgumentException($"会话 '{session.Name}' 有 {processedOnly:N0} 条{OrthogonalityCorrector.MissingOriginalDescription}，不能用于拟合（否则会重复扣除偏移）。未加载，原有样本保留。");
 
+            if (readings.Any(r => (r.OriginalChannelValues ?? r.ChannelValues).Length != session.ChannelCount))
+                throw new ArgumentException("会话读数与通道元数据不一致，未加载拟合数据。请按格式说明整理为明确三轴 CSV。");
+
+            if (switching)
+            {
+                // 换了会话：来源切到“已保存会话”，通道选项换成该会话的通道并按名称重新建议。
+                _loadedSession = session;
+                if (DataSource != CalibrationDataSource.Session) DataSource = CalibrationDataSource.Session;
+                else RefreshFittingChannels();
+                map = Fitting.SelectedMap();
+            }
+            bool dual = map.Length == 6;
+            var sourceUnit = FittingChannelMap.Validate(map, session.ChannelUnits, FittingGroups);
+
             var importedData = new List<double[]>();
             var importedDataSecond = new List<double[]>();
             foreach (var r in readings)
             {
                 // 拟合用校正前的原始值；已校正的读数再拟合会叠加上一次校正。
                 var v = r.OriginalChannelValues ?? r.ChannelValues;
-                if (v.Length != session.ChannelCount)
-                    throw new ArgumentException("会话读数与通道元数据不一致，未加载拟合数据。请按格式说明整理为明确三轴 CSV。");
                 importedData.Add(new[] { v[map[0]], v[map[1]], v[map[2]] });
                 if (dual)
                     importedDataSecond.Add(new[] { v[map[3]], v[map[4]], v[map[5]] });
             }
 
-            ReplaceSamples(importedData, importedDataSecond, sourceUnit, requiredCols, map, CurrentFittingSourceKey());
+            ReplaceSamples(importedData, importedDataSecond, sourceUnit, map.Length, map, CurrentFittingSourceKey());
             CollectionStatus = WithReferenceNotice($"已从会话 '{session.Name}' 加载 {importedData.Count} 个样本（{sourceUnit}，{string.Join("、", map.Select(i => session.ChannelNames[i]))}）");
 
             UpdateCoverageEstimate();

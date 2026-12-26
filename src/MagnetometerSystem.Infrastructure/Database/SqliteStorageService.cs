@@ -576,7 +576,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             UPDATE sessions SET name = @Name, notes = @Notes WHERE id = @Id
             """;
 
-        await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx);
+        if (await conn.ExecuteAsync(sql, new { Id = sessionId, Name = name, Notes = notes }, tx) == 0)
+            throw new InvalidOperationException("会话已不存在，可能已在另一个窗口中删除。");
         tx.Commit();
     }
 
@@ -717,10 +718,40 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         finally { _writeTurn.Release(); }
     }
 
+    /// <summary>
+    /// 打开写入读数的连接。几个线程同时打开连接时，Microsoft.Data.Sqlite 的连接池可能把刚取出的连接误当成泄漏的回收
+    /// （SqliteConnectionPool.ReclaimLeakedConnections），之后交出底层句柄已释放的连接，打开时抛出 ObjectDisposedException；
+    /// 失败的连接会回到池里，再从池里取仍可能是它。此时还没有写入任何内容，改用不经过连接池的连接再打开一次；仍失败则照常停住并保留待写数据。
+    /// </summary>
+    private async Task<SqliteConnection> OpenForWritingAsync()
+    {
+        var pooled = new SqliteConnection(_dbInit.ConnectionString);
+        try
+        {
+            await pooled.OpenAsync();
+            return pooled;
+        }
+        catch (ObjectDisposedException ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"连接池交出了已释放的连接，改用独立连接保存: {ex.Message}");
+        }
+
+        var separate = new SqliteConnection(new SqliteConnectionStringBuilder(_dbInit.ConnectionString) { Pooling = false }.ToString());
+        try
+        {
+            await separate.OpenAsync();
+            return separate;
+        }
+        catch
+        {
+            separate.Dispose();
+            throw;
+        }
+    }
+
     private async Task WriteBatchInTurnAsync(IReadOnlyList<MagnetometerReading> batch)
     {
-        using var conn = new SqliteConnection(_dbInit.ConnectionString);
-        await conn.OpenAsync();
+        using var conn = await OpenForWritingAsync();
 
         var sessionToNames = new Dictionary<string, string[]>();
         foreach (var r in batch)

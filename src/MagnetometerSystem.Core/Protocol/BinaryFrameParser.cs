@@ -12,7 +12,9 @@ namespace MagnetometerSystem.Core.Protocol;
 /// </summary>
 public class BinaryFrameParser : IDataParser
 {
-    private readonly ByteRingBuffer _ringBuffer = new(131072);
+    /// <summary>调用方一直不取数时未处理数据的上限；单帧不超过 260 字节，正常取尽后只剩不足一帧。</summary>
+    private const int MaxPendingBytes = 131072;
+    private readonly ByteRingBuffer _ringBuffer = new(MaxPendingBytes + 16 * 1024);
     private readonly byte _header1;
     private readonly byte _header2;
     private readonly byte _tail;
@@ -28,10 +30,23 @@ public class BinaryFrameParser : IDataParser
 
     public void Feed(byte[] data, int offset, int count)
     {
+        if (_ringBuffer.Count > MaxPendingBytes) _ringBuffer.Clear();
+        _ringBuffer.EnsureFreeSpace(count);
         _ringBuffer.Write(data, offset, count);
     }
 
     public bool TryParse(out MagnetometerReading? reading)
+    {
+        // 坏帧消耗字节后继续找帧：返回 false 表示数据不足，不能挡住已收到的有效帧。
+        while (true)
+        {
+            int before = _ringBuffer.Count;
+            if (TryParseFrame(out reading)) return true;
+            if (_ringBuffer.Count >= before) return false;
+        }
+    }
+
+    private bool TryParseFrame(out MagnetometerReading? reading)
     {
         reading = null;
 

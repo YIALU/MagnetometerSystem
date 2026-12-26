@@ -274,6 +274,8 @@ public class DeviceCommandSerializationTests
     {
         public Task<T?> GetAsync<T>(string key) => Task.FromResult(default(T));
         public Task SetAsync<T>(string key, T value) => Task.CompletedTask;
+        public Task<string?> GetRawAsync(string key) => Task.FromResult<string?>(null);
+        public Task<bool> TrySetRawAsync(string key, string? expected, string json) => Task.FromResult(true);
         public Task<AppSettings> LoadSettingsAsync() => Task.FromResult(new AppSettings());
         public Task SaveSettingsAsync(AppSettings settings) => Task.CompletedTask;
     }

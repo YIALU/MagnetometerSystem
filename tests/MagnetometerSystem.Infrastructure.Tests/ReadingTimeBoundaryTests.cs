@@ -31,7 +31,7 @@ public sealed class ReadingTimeBoundaryTests : IAsyncLifetime
     public Task DisposeAsync()
     {
         _storage.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(_database.DatabasePath);
         Directory.Delete(_directory, recursive: true);
         return Task.CompletedTask;
     }

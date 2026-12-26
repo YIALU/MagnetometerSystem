@@ -17,7 +17,7 @@ public sealed class CorrectionIndexUpgradeTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestPools.Clear(DbPath);
         Directory.Delete(_directory, recursive: true);
     }
 
