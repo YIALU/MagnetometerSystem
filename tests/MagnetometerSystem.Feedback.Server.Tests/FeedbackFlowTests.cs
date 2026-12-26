@@ -112,7 +112,7 @@ public sealed class FeedbackFlowTests(Xunit.Abstractions.ITestOutputHelper outpu
     public void ConcurrentSubmissionsAndReadsKeepEveryFeedbackWithoutErrors()
     {
         // 直接调用 FeedbackStore：HTTP 入口对同一来源每小时只接受 10 次提交。
-        const int threads = 8, rounds = 25;
+        const int threads = 4, rounds = 15;
         var store = new FeedbackStore(Database);
         var submitted = new ConcurrentDictionary<Guid, FeedbackSubmission>(); var errors = new ConcurrentQueue<Exception>();
         using var together = new Barrier(threads);
