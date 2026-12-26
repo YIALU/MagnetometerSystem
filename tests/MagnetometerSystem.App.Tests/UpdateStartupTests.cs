@@ -8,7 +8,7 @@ using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.Views.Dialogs;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Database;
-using IUserPreferencesService = MagnetometerSystem.Infrastructure.Services.IUserPreferencesService;
+using MagnetometerSystem.Infrastructure.Services;
 
 namespace MagnetometerSystem.App.Tests;
 

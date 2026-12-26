@@ -44,50 +44,7 @@ public partial class App : Application
 
             var services = new ServiceCollection();
 
-            services.AddSingleton<IConnectionFactory, ConnectionFactory>();
-            services.AddSingleton<DataBus>();
-
-            services.AddTransient<ConnectionViewModel>();
-            services.AddTransient<RealtimeChartViewModel>();
-            services.AddTransient<MainViewModel>();
-
-            services.AddSingleton(_ => new DatabaseInitializer
-            {
-                AnotherInstanceRunning = _anotherInstanceRunning || OtherAppProcessRunning()
-            });
-            services.AddSingleton<IDataStorageService, SqliteStorageService>();
-            services.AddTransient<IDataExporter, CsvExporter>();
-            services.AddTransient<SessionListViewModel>();
-
-            services.AddTransient<HistoryPlaybackViewModel>();
-            services.AddTransient<AnalysisViewModel>();
-
-            services.AddSingleton<OrthogonalityCorrector>();
-            services.AddSingleton<IOrthogonalityService, OrthogonalityCalculator>();
-            services.AddSingleton<ICalibrationRepository, SqliteCalibrationRepository>();
-            services.AddTransient<OrthogonalityCalibrationViewModel>();
-
-            services.AddSingleton<IAppConfigService, AppConfigService>();
-            services.AddSingleton<Infrastructure.Services.IUserPreferencesService, Infrastructure.Services.UserPreferencesService>();
-
-            services.AddSingleton(new UpdateOptions
-            {
-                CurrentVersion = AppVersion.Number,
-                PackageKind = AppVersion.PackageKind
-            });
-            services.AddSingleton<IUpdateService, MultiPlatformUpdateService>();
-            services.AddSingleton<UpdateCoordinator>();
-            services.AddSingleton<Core.Feedback.IFeedbackClient>(_ => new Infrastructure.Feedback.FeedbackClient(
-                new HttpClient { Timeout = TimeSpan.FromSeconds(30) }, FeedbackCoordinator.Endpoint));
-            services.AddSingleton(new Infrastructure.Feedback.FeedbackDraftStore(System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MagnetometerSystem", "feedback", "draft.json")));
-            services.AddSingleton<Core.Feedback.IFeedbackLogSource>(_ => new Infrastructure.Feedback.FeedbackLogCollector(() => GlobalErrorHandler.LogDirectory));
-            services.AddSingleton<FeedbackCoordinator>();
-
-            services.AddTransient<SensorCalibrationViewModel>();
-            services.AddTransient<SettingsViewModel>();
-            services.AddTransient<DeviceCommandViewModel>();
-
+            ConfigureServices(services, () => _anotherInstanceRunning || OtherAppProcessRunning());
             Services = services.BuildServiceProvider();
 
             // 先显示窗口，再异步初始化
@@ -103,6 +60,54 @@ public partial class App : Application
             new StartupErrorDialog(ex).ShowDialog();
             Shutdown();
         }
+    }
+
+    /// <summary>产品使用的全部服务注册。单独成方法，测试可以检查同一份注册。</summary>
+    internal static void ConfigureServices(IServiceCollection services, Func<bool> anotherInstanceRunning)
+    {
+        services.AddSingleton<IConnectionFactory, ConnectionFactory>();
+        services.AddSingleton<DataBus>();
+
+        services.AddTransient<ConnectionViewModel>();
+        services.AddTransient<RealtimeChartViewModel>();
+        services.AddTransient<MainViewModel>();
+
+        services.AddSingleton(_ => new DatabaseInitializer
+        {
+            AnotherInstanceRunning = anotherInstanceRunning()
+        });
+        services.AddSingleton<IDataStorageService, SqliteStorageService>();
+        services.AddTransient<IDataExporter, CsvExporter>();
+        services.AddTransient<SessionListViewModel>();
+
+        services.AddTransient<HistoryPlaybackViewModel>();
+        services.AddTransient<AnalysisViewModel>();
+
+        services.AddSingleton<OrthogonalityCorrector>();
+        services.AddSingleton<IOrthogonalityService, OrthogonalityCalculator>();
+        services.AddSingleton<ICalibrationRepository, SqliteCalibrationRepository>();
+        services.AddTransient<OrthogonalityCalibrationViewModel>();
+
+        services.AddSingleton<IAppConfigService, AppConfigService>();
+        services.AddSingleton<Infrastructure.Services.IUserPreferencesService, Infrastructure.Services.UserPreferencesService>();
+
+        services.AddSingleton(new UpdateOptions
+        {
+            CurrentVersion = AppVersion.Number,
+            PackageKind = AppVersion.PackageKind
+        });
+        services.AddSingleton<IUpdateService, MultiPlatformUpdateService>();
+        services.AddSingleton<UpdateCoordinator>();
+        services.AddSingleton<Core.Feedback.IFeedbackClient>(_ => new Infrastructure.Feedback.FeedbackClient(
+            new HttpClient { Timeout = TimeSpan.FromSeconds(30) }, FeedbackCoordinator.Endpoint));
+        services.AddSingleton(new Infrastructure.Feedback.FeedbackDraftStore(System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MagnetometerSystem", "feedback", "draft.json")));
+        services.AddSingleton<Core.Feedback.IFeedbackLogSource>(_ => new Infrastructure.Feedback.FeedbackLogCollector(() => GlobalErrorHandler.LogDirectory));
+        services.AddSingleton<FeedbackCoordinator>();
+
+        services.AddTransient<SensorCalibrationViewModel>();
+        services.AddTransient<SettingsViewModel>();
+        services.AddTransient<DeviceCommandViewModel>();
     }
 
     private async Task InitializeAsync(MainViewModel mainVm)
@@ -259,6 +264,7 @@ public partial class App : Application
         }
         await mainVm.DeviceCommandVM.WaitForCatalogSavesAsync();
         await mainVm.SessionListVM.WaitForEditsAsync();
+        await mainVm.RealtimeChartVM.WaitForChartOrderSaveAsync();
         await mainVm.SettingsVM.SavePendingUpdateSourceAsync();
         await SaveCurrentSettingsAsync(mainVm, configService);
     }

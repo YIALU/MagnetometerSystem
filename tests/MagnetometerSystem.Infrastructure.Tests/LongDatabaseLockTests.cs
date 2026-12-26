@@ -1,0 +1,193 @@
+using System.Diagnostics;
+using Dapper;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Infrastructure.Configuration;
+using MagnetometerSystem.Infrastructure.Database;
+using Microsoft.Data.Sqlite;
+
+namespace MagnetometerSystem.Infrastructure.Tests;
+
+/// <summary>另一个程序长时间占着数据库写锁时的实时保存。</summary>
+public sealed class LongDatabaseLockTests : IAsyncLifetime
+{
+    private readonly string _directory = Path.Combine(Path.GetTempPath(), "long-lock-" + Guid.NewGuid().ToString("N"));
+    private readonly DataBus _bus = new();
+    private readonly List<Exception> _faults = [];
+    private DatabaseInitializer _database = null!;
+    private SqliteStorageService _storage = null!;
+    private string _session = "";
+    private int _next;
+
+    public async Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_directory);
+        _database = new DatabaseInitializer(Path.Combine(_directory, "readings.db"));
+        await _database.InitializeAsync();
+        _bus.AcquisitionFaulted += error => { lock (_faults) _faults.Add(error); };
+    }
+
+    /// <param name="limits">不指定时用产品的上限。</param>
+    private async Task StartAsync(StorageBusyLimits? limits = null)
+    {
+        _storage = limits is null ? new SqliteStorageService(_database, _bus) : new SqliteStorageService(_database, _bus, limits);
+        _session = await _storage.StartSessionAsync("会话", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
+        }, new ConnectionConfig());
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_storage.WriteStatus.LastError != null) await _storage.RetryPendingWritesAsync();
+        _storage.Dispose();
+        TestPools.Clear(_database.DatabasePath);
+        Directory.Delete(_directory, recursive: true);
+    }
+
+    [Fact]
+    public async Task LockHeldLongerThanTheOldLimit_DoesNotStopRecording_AndEveryReadingIsSavedInOrder()
+    {
+        await StartAsync();
+        var saves = new List<Task>();
+        using (Occupy())
+        {
+            // 以前最多等 3 次、共约 6.6 秒就停止采集。
+            for (var held = Stopwatch.StartNew(); held.Elapsed < TimeSpan.FromSeconds(8); await Task.Delay(50))
+                saves.Add(SaveNext(2));
+            lock (_faults) Assert.Empty(_faults);
+        }
+        await Task.WhenAll(saves).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Empty(_faults);
+        await AssertAllSavedInOrderAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReachingEitherLimit_StopsRecording_KeepsEverything_AndRetrySavesInOrder(bool timeLimit)
+    {
+        await StartAsync(timeLimit
+            ? new StorageBusyLimits(TimeSpan.FromMilliseconds(500), long.MaxValue)
+            : new StorageBusyLimits(TimeSpan.FromHours(1), 1_000));
+        // 停止采集的通知发出时，排在后面的批次还没有转入保留列表；此时提交的尾批不能插到它们前面。
+        _bus.AcquisitionFaulted += _ => Observe(SaveNext(3));
+        using (Occupy())
+        {
+            for (int i = 0; i < 20; i++) Observe(SaveNext(2));
+            await WaitUntilAsync(() => _storage.WriteStatus.LastError != null);
+            await WaitUntilAsync(() => _storage.WriteStatus.PendingReadings == 43);
+            Assert.False(_storage.WriteStatus.IsDatabaseBusy);
+            Assert.Equal(5, Assert.IsType<SqliteException>(Assert.Single(_faults)).SqliteErrorCode);
+            Assert.Equal(0, _storage.WriteStatus.SavedReadings);
+        }
+        await _storage.RetryPendingWritesAsync();
+        await _storage.EndSessionAsync(_session);
+
+        await AssertAllSavedInOrderAsync();
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        Assert.Equal(43, session.TotalReadings);
+        Assert.NotNull(session.EndedAt);
+    }
+
+    [Fact]
+    public async Task StoppingWhileWaiting_GivesUpSoon_AndRetryBehavesAsBefore()
+    {
+        await StartAsync(new StorageBusyLimits(TimeSpan.FromHours(1), long.MaxValue));
+        using (Occupy())
+        {
+            Observe(SaveNext(2));
+            await WaitUntilAsync(() => _storage.WriteStatus.IsDatabaseBusy);
+            // 约 5 秒，不是采集中的上限；等待方先到时报超时，写入方先到时报保存失败。
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => _storage.EndSessionAsync(_session)).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(error is TimeoutException or IOException, error.ToString());
+            await WaitUntilAsync(() => _storage.WriteStatus.LastError != null);
+            // 仍被占用时点重试：再次报告失败，不会按采集中的上限一直等。
+            await Assert.ThrowsAnyAsync<Exception>(() => _storage.RetryPendingWritesAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(2, _storage.WriteStatus.PendingReadings);
+            Assert.Null(Assert.Single(await _storage.GetSessionsAsync()).EndedAt);
+            Assert.True(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session)); // 其他窗口仍不能删除
+        }
+        await _storage.RetryPendingWritesAsync();
+        await _storage.EndSessionAsync(_session);
+        await AssertAllSavedInOrderAsync();
+        Assert.Equal(2, Assert.Single(await _storage.GetSessionsAsync()).TotalReadings);
+        Assert.False(DatabaseLocks.IsSessionHeld(_database.DatabasePath, _session));
+    }
+
+    [Fact]
+    public async Task ShortWrites_GetTheirTurnWhileTheLiveSaveIsWaiting()
+    {
+        await StartAsync();
+        var settings = new AppConfigService(_database);
+        Task live, setting;
+        using (Occupy())
+        {
+            live = SaveNext(1);
+            await WaitUntilAsync(() => _storage.WriteStatus.IsDatabaseBusy);
+            // 实时保存等待期间会让出轮次，不是占着等到底。
+            Assert.True(await _database.WriteTurns.Turn.WaitAsync(TimeSpan.FromSeconds(10)));
+            _database.WriteTurns.Turn.Release();
+            setting = settings.SetAsync("while.busy", 7);
+            Assert.False(setting.IsCompleted);
+        }
+        await Task.WhenAll(live, setting).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(7, await settings.GetAsync<int>("while.busy"));
+        Assert.Empty(_faults);
+        await AssertAllSavedInOrderAsync();
+    }
+
+    [Fact]
+    public async Task OtherErrors_StillStopRecordingWithoutWaiting()
+    {
+        await StartAsync(new StorageBusyLimits(TimeSpan.FromHours(1), long.MaxValue));
+        await ExecuteAsync("CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
+        var error = await Assert.ThrowsAsync<SqliteException>(() => SaveNext(1).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Contains("disk failure", error.Message);
+        Assert.Single(_faults);
+        Assert.Equal(1, _storage.WriteStatus.PendingReadings);
+        Assert.False(_storage.WriteStatus.IsDatabaseBusy);
+        await ExecuteAsync("DROP TRIGGER refuse;");
+        await _storage.RetryPendingWritesAsync();
+        await AssertAllSavedInOrderAsync();
+    }
+
+    private async Task ExecuteAsync(string sql)
+    {
+        using var connection = SqliteConnections.Open(_database.ConnectionString);
+        await connection.ExecuteAsync(sql);
+    }
+
+    /// <summary>不等这次保存；它的失败由各用例从存储状态核对。</summary>
+    private static void Observe(Task save) => _ = save.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (var clock = Stopwatch.StartNew(); !condition(); await Task.Delay(15))
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), "等待存储状态超时");
+    }
+
+    /// <summary>接着上次的序号再保存几条，通道值就是序号。</summary>
+    private Task SaveNext(int count) => _storage.SaveReadingsAsync(Enumerable.Range(0, count).Select(_ => new MagnetometerReading
+    {
+        SessionId = _session, Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [_next++]
+    }).ToArray());
+
+    /// <summary>按写入数据库的先后（自增 ID）核对序号：无缺漏、无重复、顺序不变。</summary>
+    private async Task AssertAllSavedInOrderAsync()
+    {
+        using var connection = SqliteConnections.Open(_database.ConnectionString);
+        var values = await connection.QueryAsync<double>("SELECT CAST(json_extract(data, '$.values[0]') AS REAL) FROM readings ORDER BY id");
+        Assert.Equal(Enumerable.Range(0, _next).Select(i => (double)i), values);
+        Assert.Equal(0, _storage.WriteStatus.PendingReadings);
+    }
+
+    /// <summary>另一个程序占着数据库写锁，释放时回滚。</summary>
+    private IDisposable Occupy()
+    {
+        var connection = SqliteConnections.Open($"Data Source={_database.DatabasePath}");
+        connection.BeginTransaction();
+        return connection;
+    }
+}

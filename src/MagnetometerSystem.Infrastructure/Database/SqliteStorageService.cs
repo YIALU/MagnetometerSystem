@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -27,15 +28,22 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     private long _savedReadings;
     private int _queuedBatches;
     private Exception? _writeError;
-    private sealed record PendingBatch(MagnetometerReading[] Readings)
+    private long _pendingBytes;
+    private long _nextBatchSequence;
+    private bool _databaseBusy;
+    private long? _drainStarted;
+    private readonly StorageBusyLimits _busyLimits;
+    /// <param name="Sequence">接收顺序；失败后保留的批次按它重写，不受谁先进入保留列表影响。</param>
+    private sealed record PendingBatch(MagnetometerReading[] Readings, long Sequence)
     {
+        public long Bytes { get; } = Readings.Sum(StorageBusyLimits.EstimateBytes);
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     public event Action<StorageWriteStatus>? WriteStatusChanged;
     public StorageWriteStatus WriteStatus
     {
-        get { lock (_writeLock) return new(_savedReadings, _pendingReadings, _writeError?.Message); }
+        get { lock (_writeLock) return new(_savedReadings, _pendingReadings, _writeError?.Message, _databaseBusy); }
     }
 
     // 仅用于等待失败队列转入保留列表；落库确认依据待保存读数计数。
@@ -50,8 +58,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     // 本实例正在采集的会话锁，直到会话成功结束才释放；进程异常退出时由操作系统释放。
     private readonly Dictionary<string, DatabaseLocks.Hold> _activeSessions = new();
 
-    public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus)
+    public SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus) : this(dbInit, dataBus, StorageBusyLimits.Default) { }
+
+    internal SqliteStorageService(DatabaseInitializer dbInit, DataBus dataBus, StorageBusyLimits busyLimits)
     {
+        _busyLimits = busyLimits;
         _dbInit = dbInit;
         _writeTurn = dbInit.WriteTurns.Turn;
         _dataBus = dataBus;
@@ -177,8 +188,9 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             foreach (var chunk in snapshot.Chunk(BatchSize))
             {
-                var batch = new PendingBatch(chunk);
+                var batch = new PendingBatch(chunk, _nextBatchSequence++);
                 _pendingReadings += chunk.Length;
+                _pendingBytes += batch.Bytes;
                 if (_writeError != null)
                 {
                     _failedBatches.Add(batch);
@@ -200,23 +212,30 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public async Task WaitForPendingWritesAsync(int timeoutMs = 5000)
     {
         if (timeoutMs <= 0) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var elapsed = Stopwatch.StartNew();
+        long? saved = null;
         while (true)
         {
             lock (_writeLock)
             {
+                // 占用解除后积压较多时逐批写完即可，只要还在写就不算超时。
+                if (saved != _savedReadings) elapsed.Restart();
+                saved = _savedReadings;
                 if (_writeError != null)
                     throw new IOException("读数尚未全部保存，请修复存储问题后重试。", _writeError);
                 if (_pendingReadings == 0) return;
+                _drainStarted ??= Stopwatch.GetTimestamp();
             }
             if (elapsed.ElapsedMilliseconds >= timeoutMs)
-                throw new TimeoutException($"等待落库超过 {timeoutMs} ms；仍有 {WriteStatus.PendingReadings} 条待保存。");
+                throw new TimeoutException($"超过 {timeoutMs} ms 没有读数写入数据库；仍有 {WriteStatus.PendingReadings} 条待保存。");
             await Task.Delay(15).ConfigureAwait(false);
         }
     }
 
     public async Task RetryPendingWritesAsync()
     {
+        lock (_writeLock)
+            if (_pendingReadings > 0) _drainStarted ??= Stopwatch.GetTimestamp();
         // 失败后新批次直接留在内存，等待消费者把先前队列转入保留列表。
         while (Volatile.Read(ref _queuedBatches) > 0 || !_writerIdle)
             await Task.Delay(15).ConfigureAwait(false);
@@ -224,7 +243,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            tasks = _failedBatches.Select(old => new PendingBatch(old.Readings)).Select(batch =>
+            if (_failedBatches.Count > 0) _drainStarted = Stopwatch.GetTimestamp();
+            tasks = _failedBatches.OrderBy(old => old.Sequence).Select(old => new PendingBatch(old.Readings, old.Sequence)).Select(batch =>
             {
                 _writeChannel.Writer.TryWrite(batch);
                 Interlocked.Increment(ref _queuedBatches);
@@ -483,7 +503,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     }
 
     /// <summary>
-    /// 分批删除，批次之间让出写锁。每批行数按上一批的实际占锁时间调整：实时保存单次最多等 2 秒，每批控制在 1 秒以内；
+    /// 分批删除，批次之间让出写锁。每批行数按上一批的实际占锁时间调整：实时保存单次最多等 1 到 2 秒（旧版本为 2 秒），每批控制在 1 秒以内；
     /// 占锁较短时加大，避免慢速磁盘上每次提交的固定开销拖长总时间。
     /// 数据删完后才删除会话行，删除标记随之级联清除。
     /// </summary>
@@ -644,6 +664,9 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                     {
                         _pendingReadings -= batch.Readings.Length;
                         _savedReadings += batch.Readings.Length;
+                        _pendingBytes -= batch.Bytes;
+                        _databaseBusy = false;
+                        if (_pendingReadings == 0) _drainStarted = null;
                     }
                     batch.Completion.TrySetResult();
                 }
@@ -654,6 +677,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
                     {
                         firstFailure = _writeError == null;
                         _writeError ??= ex;
+                        _databaseBusy = false;
+                        _drainStarted = null;
                         _failedBatches.Add(batch);
                     }
                     // Stop producers synchronously before scheduling any UI notification.
@@ -669,32 +694,61 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         _writerIdle = true;
     }
 
-    // SQLite 瞬时错误码：忙 / 被锁。多进程或长事务下可能短暂出现，退避重试通常即可成功。
+    // SQLite 瞬时错误码：忙 / 被锁。其他程序或长事务占用数据库时出现，释放后即可成功。
     private const int SqliteBusy = 5;    // SQLITE_BUSY
     private const int SqliteLocked = 6;  // SQLITE_LOCKED
 
     internal static bool IsBusy(SqliteException ex) => ex.SqliteErrorCode is SqliteBusy or SqliteLocked;
 
+    /// <summary>
+    /// 写一个批次。只有 busy/locked 才在原处等待并重试：后面的批次留在队列里，顺序不变；失败的事务已整体回滚，重做不会重复。
+    /// 到达上限时抛出原来的错误，由消费者停止采集并保留数据。
+    /// </summary>
     private async Task WriteBatchAsync(IReadOnlyList<MagnetometerReading> batch)
     {
-        const int maxAttempts = 3;
-        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        long? busySince = null;
+        while (true)
         {
             try
             {
                 await WriteBatchOnceAsync(batch);
-                return; // 成功落库
+                if (busySince is { } since)
+                    Trace.TraceInformation($"数据库恢复可写，实时保存共等待 {Stopwatch.GetElapsedTime(since).TotalSeconds:F1} 秒");
+                return;
             }
-            catch (SqliteException ex)
-                when (IsBusy(ex) && attempt < maxAttempts)
+            catch (SqliteException ex) when (IsBusy(ex))
             {
-                int delayMs = attempt switch { 1 => 50, 2 => 150, _ => 450 };
-                System.Diagnostics.Trace.TraceWarning(
-                    $"SqliteStorageService.WriteBatchAsync 第 {attempt}/{maxAttempts} 次 busy/locked，{delayMs}ms 后重试: {ex.Message}");
-                await Task.Delay(delayMs);
+                bool firstTime = busySince == null;
+                busySince ??= Stopwatch.GetTimestamp();
+                if (BusyLimitReached(busySince.Value)) throw;
+                if (firstTime)
+                {
+                    lock (_writeLock) _databaseBusy = true;
+                    PublishWriteStatus();
+                    Trace.TraceWarning($"数据库被占用，实时保存正在等待: {ex.Message}");
+                }
             }
+            await Task.Delay(50); // 轮次已让出，排队的短写入可以先试
         }
     }
+
+    /// <summary>
+    /// 采集中按 <see cref="StorageBusyLimits"/> 等待。有人在等全部保存完成（停止采集、退出、点重试）时不再有新读数，
+    /// 只再等 <see cref="DrainBusyTimeout"/>，用户不用等满采集中的上限。
+    /// </summary>
+    private bool BusyLimitReached(long busySince)
+    {
+        lock (_writeLock)
+        {
+            if (_drainStarted is { } drain) return Stopwatch.GetElapsedTime(Math.Max(drain, busySince)) >= DrainBusyTimeout;
+            return Stopwatch.GetElapsedTime(busySince) >= _busyLimits.Wait || _pendingBytes >= _busyLimits.PendingBytes;
+        }
+    }
+
+    private static readonly TimeSpan DrainBusyTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>实时保存占着轮次等其他程序的时间（秒），与短写入相同；到时让出轮次再试。</summary>
+    private const int BusyAttemptSeconds = 1;
 
     private async Task WriteBatchOnceAsync(IReadOnlyList<MagnetometerReading> batch)
     {
@@ -719,6 +773,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             }
         }
 
+        conn.DefaultTimeout = BusyAttemptSeconds;
         using var tx = conn.BeginTransaction();
 
         const string sql = """

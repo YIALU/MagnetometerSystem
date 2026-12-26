@@ -18,6 +18,7 @@ using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Configuration;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
+using MagnetometerSystem.Infrastructure.Services;
 using MagnetometerSystem.Infrastructure.Update;
 
 namespace MagnetometerSystem.App.Tests;
@@ -640,6 +641,7 @@ public class RealtimeWorkspaceTests
             var bus = new DataBus();
             using var vm = new RealtimeChartViewModel(bus, preferences);
             bus.PublishAcquisitionStarted(config); await WpfTestHost.PumpAsync();
+            await vm.ChartOrderLoad; // 在后台读取
             change?.Invoke(vm);
             var order = vm.ChannelConfigs.Select(c => c.ChannelIndex).ToArray();
             bus.PublishAcquisitionStopped(); await WpfTestHost.PumpAsync();
@@ -653,18 +655,79 @@ public class RealtimeWorkspaceTests
         Assert.Equal([0, 1, 2, 3, 4], await StartAsync(Configuration(5)));
     });
 
+    [Fact]
+    public Task ChannelOrderReadLate_DoesNotOverrideTheUsersDrag() => WpfTestHost.RunAsync(async () =>
+    {
+        var read = new TaskCompletionSource();
+        var preferences = new MemoryPreferences { BeforeRead = () => read.Task };
+        await preferences.SetPreferenceAsync("ChartOrder", new[] { 3, 2, 1, 0 });
+        var bus = new DataBus();
+        using var vm = new RealtimeChartViewModel(bus, preferences);
+        bus.PublishAcquisitionStarted(Configuration()); await WpfTestHost.PumpAsync();
+        vm.ReorderChannels(1, 0);
+        read.SetResult();
+        await vm.ChartOrderLoad;
+        Assert.Equal([1, 0, 2, 3], vm.ChannelConfigs.Select(c => c.ChannelIndex));
+        await vm.WaitForChartOrderSaveAsync();
+        Assert.Equal([1, 0, 2, 3], preferences.Get<int[]>("ChartOrder"));
+        bus.PublishAcquisitionStopped(); await WpfTestHost.PumpAsync();
+    });
+
+    [Theory]
+    [InlineData(new[] { 0, 0, 1, 2 })] // 编号重复
+    [InlineData(new[] { 4, 3, 2, 1 })] // 编号变了
+    [InlineData(new[] { 2, 1, 0 })]
+    [InlineData(new int[0])]
+    public Task SavedOrderThatDoesNotMatchTheChannels_IsIgnored(int[] saved) => WpfTestHost.RunAsync(async () =>
+    {
+        var preferences = new MemoryPreferences();
+        await preferences.SetPreferenceAsync("ChartOrder", saved);
+        var bus = new DataBus();
+        using var vm = new RealtimeChartViewModel(bus, preferences);
+        bus.PublishAcquisitionStarted(Configuration()); await WpfTestHost.PumpAsync();
+        await vm.ChartOrderLoad;
+        Assert.Equal([0, 1, 2, 3], vm.ChannelConfigs.Select(c => c.ChannelIndex));
+        bus.PublishAcquisitionStopped(); await WpfTestHost.PumpAsync();
+    });
+
+    [Fact]
+    public Task FailingPreferences_DoNotDisturbAcquisition_AndTheDraggedOrderStaysForThisRun() => WpfTestHost.RunAsync(async () =>
+    {
+        var preferences = new MemoryPreferences { Failure = new IOException("数据库不可用") };
+        var bus = new DataBus();
+        using var vm = new RealtimeChartViewModel(bus, preferences);
+        bus.PublishAcquisitionStarted(Configuration()); await WpfTestHost.PumpAsync();
+        await vm.ChartOrderLoad; // 失败只写日志，任务正常完成，不会留下未观察异常
+        vm.ReorderChannels(3, 0);
+        await vm.WaitForChartOrderSaveAsync();
+        bus.PublishAcquisitionStopped(); await WpfTestHost.PumpAsync();
+
+        bus.PublishAcquisitionStarted(Configuration()); await WpfTestHost.PumpAsync();
+        await vm.ChartOrderLoad;
+        Assert.Equal([3, 0, 1, 2], vm.ChannelConfigs.Select(c => c.ChannelIndex));
+        bus.PublishAcquisitionStopped(); await WpfTestHost.PumpAsync();
+    });
+
     /// <summary>内存中的偏好设置，按 JSON 保存，读回的是新对象。</summary>
     private sealed class MemoryPreferences : IUserPreferencesService
     {
+        public Func<Task>? BeforeRead { get; init; }
+        public Exception? Failure { get; init; }
         private readonly Dictionary<string, string> _json = new();
 
         public T? Get<T>(string key) =>
             _json.TryGetValue(key, out var json) ? System.Text.Json.JsonSerializer.Deserialize<T>(json) : default;
 
-        public Task<T?> GetPreferenceAsync<T>(string key) => Task.FromResult(Get<T>(key));
+        public async Task<T?> GetPreferenceAsync<T>(string key)
+        {
+            if (Failure != null) throw Failure;
+            if (BeforeRead != null) await BeforeRead();
+            return Get<T>(key);
+        }
 
         public Task SetPreferenceAsync<T>(string key, T value)
         {
+            if (Failure != null) throw Failure;
             _json[key] = System.Text.Json.JsonSerializer.Serialize(value);
             return Task.CompletedTask;
         }

@@ -44,6 +44,8 @@ public partial class SessionListViewModel : ObservableObject
 
     [ObservableProperty] private string _storageStatus = "就绪";
     [ObservableProperty] private string? _storageError;
+    /// <summary>数据库被其他程序占用，实时保存正在等待；采集继续。</summary>
+    [ObservableProperty] private bool _isDatabaseBusy;
     [ObservableProperty] private long _pendingReadingCount;
     [ObservableProperty] private long _savedReadingCount;
     [ObservableProperty] private string _firstCorrectionChannels = "";
@@ -294,8 +296,7 @@ public partial class SessionListViewModel : ObservableObject
             if (flushTimer != null) await flushTimer.DisposeAsync();
             OnUi(() => IsRecording = false);
             if (ActiveSessionId is not { } sessionId) return;
-            await FlushBufferAsync();
-            await _storageService.WaitForPendingWritesAsync();
+            await FlushAndWaitAsync();
             await _storageService.EndSessionAsync(sessionId);
             // 接纳 = 进入本会话缓冲的条数；已提交 = 本会话期间存储服务确认写入数据库的条数。
             Serilog.Log.Information("采集会话已结束 {SessionId}: 接纳 {Accepted} 条，已提交 {Saved} 条",
@@ -369,6 +370,19 @@ public partial class SessionListViewModel : ObservableObject
         return _storageService.SaveReadingsAsync(batch);
     }
 
+    /// <summary>
+    /// 提交缓冲中的尾批并等全部待写读数落库。必须等 <see cref="IDataStorageService.WaitForPendingWritesAsync"/>：
+    /// 只等尾批自己的任务时，存储不知道有人在等，数据库被占用时会按采集中的上限等下去。
+    /// </summary>
+    private async Task FlushAndWaitAsync()
+    {
+        var tail = FlushBufferAsync();
+        // 下面先抛出时尾批的失败没有人再等；数据仍保留在存储中。
+        _ = tail.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        await _storageService.WaitForPendingWritesAsync();
+        await tail;
+    }
+
     private static void OnUi(Action action)
     {
         if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
@@ -424,7 +438,9 @@ public partial class SessionListViewModel : ObservableObject
             SavedReadingCount = Math.Max(0, status.SavedReadings - _savedBaseline);
             lock (_bufferLock) PendingReadingCount = status.PendingReadings + _readingBuffer.Count;
             StorageError = status.LastError;
+            IsDatabaseBusy = status.IsDatabaseBusy;
             StorageStatus = status.LastError != null ? "保存失败 · 数据待重试"
+                : status.IsDatabaseBusy ? $"数据库正忙，正在等待保存，{PendingReadingCount:N0} 条待写"
                 : PendingReadingCount > 0 ? "正在保存" : IsRecording ? "自动保存中" : "全部保存完成";
         }
         if (Application.Current?.Dispatcher is { } dispatcher) dispatcher.BeginInvoke(Update);
@@ -441,7 +457,7 @@ public partial class SessionListViewModel : ObservableObject
             Serilog.Log.Information("重试保存会话 {SessionId}，待保存 {Pending} 条", recoveredSessionId, _storageService.WriteStatus.PendingReadings);
             await _storageService.RetryPendingWritesAsync();
             if (generation != Volatile.Read(ref _sessionGeneration)) return;
-            await FlushBufferAsync();
+            await FlushAndWaitAsync();
             if (generation != Volatile.Read(ref _sessionGeneration)) return;
             if (!Volatile.Read(ref _acceptingReadings) && recoveredSessionId != null)
             {
