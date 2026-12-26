@@ -117,6 +117,47 @@ public class UnfinishedDeletionActionsTests
         Assert.Equal("历史（删除未完成）", stored.Name);
         Assert.Null(stored.Notes);
         Assert.True(f.Sessions.SelectedSession!.IsDeletionPending);
+        Assert.Empty(f.Dialogs.Notifications); // 列表和详情已说明原因，不再弹窗
+    });
+
+    [Theory]
+    [InlineData("重命名")]
+    [InlineData("编辑备注")]
+    public Task SaveFailure_IsReportedAndNothingChanges(string entry) => RunAsync(async f =>
+    {
+        await f.SelectAsync();
+        f.Execute("CREATE TRIGGER fail_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, '磁盘已满'); END");
+        f.Dialogs.TextAnswer = "新内容";
+
+        await f.InvokeAsync(entry);
+
+        var message = Assert.Single(f.Dialogs.Notifications).Message;
+        Assert.Contains("没有保存", message);
+        Assert.Contains("磁盘已满", message);
+        Assert.Equal("历史", f.Sessions.SelectedSession!.Name);
+        Assert.Null(f.Sessions.SelectedSession.Notes);
+
+        // 故障排除后可以再次保存，成功时不提示。
+        f.Execute("DROP TRIGGER fail_update");
+        await f.InvokeAsync(entry);
+        Assert.Single(f.Dialogs.Notifications);
+        var stored = Assert.Single(await f.Storage.GetSessionsAsync());
+        Assert.Equal("新内容", entry == "重命名" ? stored.Name : stored.Notes);
+    });
+
+    [Theory]
+    [InlineData("重命名")]
+    [InlineData("编辑备注")]
+    public Task SessionDeletedWhileTyping_IsReportedAsNotSaved(string entry) => RunAsync(async f =>
+    {
+        await f.SelectAsync();
+        f.Dialogs.TextAnswer = "新内容";
+        f.Dialogs.BeforeAnswer = () => f.Execute("DELETE FROM sessions");
+
+        await f.InvokeAsync(entry);
+
+        Assert.Contains("没有保存", Assert.Single(f.Dialogs.Notifications).Message);
+        Assert.Empty(f.Sessions.Sessions);
     });
 
     [Fact]
@@ -300,6 +341,15 @@ public class UnfinishedDeletionActionsTests
             Directory.CreateDirectory(_path + ".locks");
             _otherWindowLock = new FileStream(Path.Combine(_path + ".locks", $"session-{Id}.lock"),
                 FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+
+        public void Execute(string sql)
+        {
+            using var connection = new SqliteConnection($"Data Source={_path};Foreign Keys=False");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            command.ExecuteNonQuery();
         }
 
         public async Task SelectAsync(string? id = null)

@@ -167,11 +167,11 @@ public class CalibrationCsvImporterTests
     [Fact]
     public void RowsAreSplitOnlyByTheHeaderSeparator()
     {
-        // 小数逗号不能被拆成两列，把 5 当成 Y。
+        // 小数逗号不能被拆成两列，把 5 当成 Y；写法一致时按小数读入。
         var result = CalibrationCsvImporter.Parse(["X;Y;Z", "1,5;2,5;3,5", "1;2;3"], dual: false);
 
-        AssertSamples(result.First, [1, 2, 3]);
-        Assert.Equal(1, result.SkippedLines);
+        AssertSamples(result.First, [1.5, 2.5, 3.5], [1, 2, 3]);
+        Assert.Equal(0, result.SkippedLines);
     }
 
     [Fact]
@@ -258,4 +258,130 @@ public class CalibrationCsvImporterTests
         AssertSamples(grouped.Second, [4, 5, 6]);
         AssertSamples(CalibrationCsvImporter.Parse(["2026-10-07 08:00:00;1,2,3"], dual: false).First, [1, 2, 3]);
     }
+
+    // ---- 制表符分隔、逗号作小数点（没有表头），以及有表头的小数逗号 ----
+
+    [Fact]
+    public void TabFileWithDecimalCommas_IsReadCorrectly()
+    {
+        var single = CalibrationCsvImporter.Parse(["28000,5\t-2500,2\t42000,1", "28001\t-2500,25\t4,2E4", "--\t7,5\t8,5"], dual: false);
+        Assert.Null(single.Error);
+        AssertSamples(single.First, [28000.5, -2500.2, 42000.1], [28001, -2500.25, 42000]);
+        Assert.Equal(1, single.SkippedLines);
+
+        // 只有一列带小数：以前按逗号多拆一列，得到 28000、-2500、2。
+        var partial = CalibrationCsvImporter.Parse(["28000\t-2500,2\t42000"], dual: false);
+        AssertSamples(partial.First, [28000, -2500.2, 42000]);
+
+        var dual = CalibrationCsvImporter.Parse(["1,5\t2,5\t3,5\t4,5\t5,5\t6,5"], dual: true);
+        AssertSamples(dual.First, [1.5, 2.5, 3.5]);
+        AssertSamples(dual.Second, [4.5, 5.5, 6.5]);
+    }
+
+    [Theory]
+    [InlineData("07.10.2026 08:00:00")]
+    [InlineData("2026-10-07 08:00:00,123")]
+    [InlineData("2026-10-07T08:00:00")]
+    public void TabFileWithDecimalCommas_KeepsTimestampAndExtraColumnsInPlace(string time)
+    {
+        var result = CalibrationCsvImporter.Parse([$"{time}\t48123,456\t2,5\t3,5\t25,1", $"{time}\t4,5\t5,5\t6,5\t25,2"], dual: false);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [48123.456, 2.5, 3.5], [4.5, 5.5, 6.5]);
+    }
+
+    [Theory]
+    [InlineData("1,234\t2,345\t3,456")]                 // 小数点还是千位分隔符
+    [InlineData("1.234,5\t2,5\t3,5")]                   // 同时有点和逗号
+    [InlineData("1,5\t2.5\t3")]                         // 两种小数点
+    [InlineData("1,5\t2,5")]                            // 按制表符只有两列，按逗号有四列
+    [InlineData("1,5\t2,5\t3,5|1,2,3")]                 // 有的行没有制表符
+    [InlineData("1,5\t2,5;3,5")]                        // 制表符和分号混用
+    public void TabAndCommaThatCannotBeTold_AreRejectedWithAReason(string text)
+    {
+        var result = CalibrationCsvImporter.Parse(text.Split('|'), dual: false);
+        Assert.Empty(result.First);
+        Assert.Contains("小数点", result.Error);
+        Assert.Contains("表头", result.Error);
+    }
+
+    /// <summary>时间里的毫秒逗号不能另拆出一列，把 123 当成 X。</summary>
+    [Theory]
+    [InlineData('\t')]
+    [InlineData(';')]
+    public void MillisecondCommaInTheTimestamp_DoesNotShiftTheAxes(char separator)
+    {
+        string Row(string text) => text.Replace('|', separator);
+        var result = CalibrationCsvImporter.Parse(
+            [Row("2026-10-07 08:00:00,123|1.5|2.5|3.5"), Row("2026-10-07 08:00:01,456|4|5|6")], dual: false);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [1.5, 2.5, 3.5], [4, 5, 6]);
+
+        // 数值之间用逗号分隔时，不能确定时间里的逗号是不是分隔符。
+        var mixed = CalibrationCsvImporter.Parse([Row("2026-10-07 08:00:00,123|1,2,3")], dual: false);
+        Assert.Empty(mixed.First);
+        Assert.NotNull(mixed.Error);
+    }
+
+    [Theory]
+    [InlineData(';')]
+    [InlineData('\t')]
+    public void HeaderFileWithDecimalCommas_IsReadByColumnName(char separator)
+    {
+        string Row(string text) => text.Replace('|', separator);
+        var single = CalibrationCsvImporter.Parse(
+            [Row("Time|Z [nT]|X [nT]|Y [nT]|Note"), Row("2026-10-07 08:00:00,123|42000,1|28000,5|-2500,2|ok, 1.5"), Row("t|3|1|2|")], dual: false);
+        Assert.Null(single.Error);
+        AssertSamples(single.First, [28000.5, -2500.2, 42000.1], [1, 2, 3]);
+        Assert.Equal("nT", single.Unit);
+
+        var dual = CalibrationCsvImporter.Parse([Row("X1|Y1|Z1|X2|Y2|Z2"), Row("1,5|2,5|3,5|4,5|5,5|6,5")], dual: true);
+        AssertSamples(dual.First, [1.5, 2.5, 3.5]);
+        AssertSamples(dual.Second, [4.5, 5.5, 6.5]);
+    }
+
+    [Fact]
+    public void QuotedCommaInTheHeader_DoesNotSplitDecimalCommas()
+    {
+        // 以前表头里出现逗号就把数据也按逗号拆开，得到 5、2、5。
+        var result = CalibrationCsvImporter.Parse(["X;Y;Z;\"Temp, board\"", "1,5;2,5;3,5;25,1"], dual: false);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [1.5, 2.5, 3.5]);
+
+        // 没有引号时表头本身分不清列。
+        var unclear = CalibrationCsvImporter.Parse(["X;Y;Z;Temp, board", "1,5;2,5;3,5;25,1"], dual: false);
+        Assert.Empty(unclear.First);
+        Assert.Contains("逗号", unclear.Error);
+    }
+
+    [Fact]
+    public void HeaderFileWithUndeterminedCommas_SkipsThoseRowsAndSaysWhy()
+    {
+        var result = CalibrationCsvImporter.Parse(["X;Y;Z", "1,234;2;3", "4;5;6"], dual: false);
+        AssertSamples(result.First, [4, 5, 6]);
+        Assert.Equal(1, result.SkippedLines);
+        Assert.Contains("第 2 行", Assert.Single(result.SkippedDetails));
+        Assert.Contains("逗号", result.SkippedDetails[0]);
+    }
+
+    /// <summary>逗号分隔、小数点的文件：制表符只是对齐用的空白，或与逗号同为分隔符时，结果与以前相同。</summary>
+    [Theory]
+    [InlineData("28000.5,-2500.2,42000.1")]
+    [InlineData("28000.5,\t-2500.2,\t42000.1")]
+    [InlineData("28000.5 ,\t-2500.2\t, 42000.1")]
+    [InlineData("2026-10-07 08:00:00,28000.5,-2500.2,42000.1")]
+    [InlineData("2026-10-07 08:00:00\t28000.5,-2500.2,42000.1")]
+    [InlineData("28000.5,-2500.2,42000.1\t25")]
+    public void CommaSeparatedDecimalPoints_AreUnchanged(string row)
+    {
+        var result = CalibrationCsvImporter.Parse([row, row], dual: false);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [28000.5, -2500.2, 42000.1], [28000.5, -2500.2, 42000.1]);
+        Assert.Equal(0, result.SkippedLines);
+    }
+
+    [Theory]
+    [InlineData("28000,\t-2500,42000")]                 // 只有部分逗号后面补了制表符
+    [InlineData("28000,-2500\t,42000")]
+    public void CommaSeparatedIntegersWithTabPadding_AreUnchanged(string row) =>
+        AssertSamples(CalibrationCsvImporter.Parse([row], dual: false).First, [28000, -2500, 42000]);
 }
