@@ -285,13 +285,12 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// 读取数据库中的目录时核对：组、命令或参数缺失（null）的目录不能使用。单条命令的其他问题不影响读取，
+    /// 读取数据库中的目录时核对：没有组列表，或组没有命令列表的目录不能使用。单条命令不完整或不合法不影响读取，
     /// 只在发送时拦住那一条（见 <see cref="CommandDefinition"/>）。
     /// </summary>
     private static CommandCatalog RequireComplete(CommandCatalog? catalog)
     {
-        var complete = catalog?.Groups?.All(g => g?.Commands?.All(c =>
-            c?.Parameters?.All(p => p is { EnumMap: not null, EnumOptions: not null }) == true) == true) == true;
+        var complete = catalog?.Groups?.All(g => g?.Commands is not null) == true;
         return complete ? catalog! : throw new InvalidDataException("命令目录内容不完整");
     }
 
@@ -688,7 +687,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         if (parameters.Length != 1) return false;
         var mode = values.TryGetValue(parameters[0].Key, out var value) && !string.IsNullOrEmpty(value)
             ? value : parameters[0].DefaultValue;
-        return mode == "0";
+        return CommandFrameBuilder.ResolveEnumValue(parameters[0], mode) == "0"; // 与实际发出的数值一致
     }
 
     private async Task SendFrameAsync(byte[] data, string display, DeviceCommand? command = null, bool awaitCtmbsRealtime = false)
@@ -828,18 +827,25 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         return claims[0].Name;
     }
 
-    /// <summary>在 _responseGate 内调用：没有命令在等待时收到的数据，是否为之前超时的命令迟到的应答；是则返回命令名称。</summary>
+    /// <summary>在 _responseGate 内调用：没有命令在等待时收到的数据，是否为之前超时的命令迟到的应答；是则返回命令名称。一次可能收到几条命令的应答，全部核销。</summary>
     private string? TakeLateReply(byte[] data)
     {
         _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
         if (_unanswered.Count == 0) return null;
         _lateBuffer.AddRange(data);
         if (_lateBuffer.Count > 65536) _lateBuffer.RemoveRange(0, _lateBuffer.Count - 65536);
-        var late = _lateBuffer.ToArray();
-        if (_unanswered.FirstOrDefault(u => late.AsSpan().IndexOf(u.Reply) >= 0) is not { } command) return null;
-        _unanswered.Remove(command);
-        _lateBuffer.RemoveRange(0, late.AsSpan().IndexOf(command.Reply) + command.Reply.Length);
-        return command.Name;
+        var names = new List<string>();
+        while (true)
+        {
+            var late = _lateBuffer.ToArray();
+            var (command, at) = _unanswered.Select(u => (Command: u, At: late.AsSpan().IndexOf(u.Reply)))
+                .Where(m => m.At >= 0).OrderBy(m => m.At).FirstOrDefault();
+            if (command is null) break;
+            _unanswered.Remove(command);
+            _lateBuffer.RemoveRange(0, at + command.Reply.Length);
+            names.Add(command.Name);
+        }
+        return names.Count == 0 ? null : string.Join("、", names.Distinct());
     }
 
     private static readonly byte[] CtmbsAck = "$ack\n"u8.ToArray();
