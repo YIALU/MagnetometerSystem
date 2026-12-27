@@ -195,4 +195,35 @@ public class FormulaEvaluatorTests
     [InlineData("-CH0^2")] // 不支持 ^；平方写成 pow(CH0,2)，负号在函数外时先算乘方
     public void TryValidate_RejectsIncompleteOrUnsupportedMinus(string formula) =>
         Assert.False(FormulaEvaluator.TryValidate(formula, out _));
+
+    // ---- 复制来的数学负号与无法识别的字符（Issue #36 复核）----
+
+    [Theory]
+    [InlineData("\u2212CH0", -5)]
+    [InlineData("CH0\u2212CH1", 3)]
+    [InlineData("\u22125 + CH0", 0)]
+    [InlineData("2*\u2212(CH0 \u2212 CH1)", -6)]
+    [InlineData("pow(CH0,\u22122)", 0.04)]
+    public void MathematicalMinusSign_IsAMinus(string formula, double expected)
+    {
+        Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2]), precision: 12);
+        Assert.True(FormulaEvaluator.TryValidate(formula, out var error), error);
+    }
+
+    [Theory]
+    [InlineData("\u2013CH0", 1)]               // 短横线
+    [InlineData("CH0 # CH1", 5)]
+    [InlineData("CH0;", 4)]
+    [InlineData("\uFF08CH0-CH1\uFF09*2", 1)]   // 全角括号：跳过后变成 CH0-CH1*2
+    [InlineData("CH0 + 1.2.3", 7)]             // 读不成数字的一段原来也被丢掉
+    [InlineData("1.2.3 CH0", 1)]
+    [InlineData("CH0*-1.2.3", 6)]
+    [InlineData("CH0 + \uFF15", 7)]            // 全角数字
+    [InlineData("CH0\U0001F600", 4)]
+    public void UnrecognizedText_IsRejectedWithItsPosition(string formula, int position)
+    {
+        Assert.False(FormulaEvaluator.TryValidate(formula, out var error));
+        Assert.Contains($"第 {position} 个字符", error);
+        Assert.Throws<FormatException>(() => new FormulaEvaluator(formula));
+    }
 }

@@ -288,4 +288,33 @@ public class CsvExporterTests : IAsyncLifetime
         Assert.Equal([[0.1 + 0.2, -1e-7, 49999.123456789], [4d, 5, 6]], imported.First);
         Assert.Equal(0, imported.SkippedLines);
     }
+
+    /// <summary>Issue #35 复核：真实 SQLite → 导出 → 校正导入，第一个通道名带各种分隔符时每行仍取 X、Y、Z。</summary>
+    [Theory]
+    [InlineData("Aux")]
+    [InlineData("Aux,board")]
+    [InlineData("Aux;board")]
+    [InlineData("Aux\tboard")]
+    [InlineData("Aux\"board")]
+    [InlineData("a;\"b,c\"\td")]
+    public async Task ExportWithSeparatorsInChannelNames_ImportsTheRightAxes(string name)
+    {
+        var sessionId = await _storageService.StartSessionAsync("round trip", new SensorConfig
+        {
+            Type = SensorType.Generic, SampleRate = 10, ChannelCountOverride = 5,
+            ChannelNamesOverride = [name, "X", "Y", "Z", "Temp"], ChannelUnitsOverride = ["V", "nT", "nT", "nT", "°C"],
+        }, new ConnectionConfig());
+        await _storageService.SaveReadingsAsync(Enumerable.Range(0, 100).Select(i =>
+            new MagnetometerReading { SessionId = sessionId, Timestamp = DateTime.UtcNow.AddMilliseconds(i), ChannelValues = [99, 1, 2, 3, 25] }).ToList());
+        await _storageService.WaitForPendingWritesAsync();
+
+        await _exporter.ExportAsync(sessionId, _csvPath, new ExportOptions { IncludeHeader = true, IncludeUnits = true });
+        var imported = MagnetometerSystem.Core.Calibration.CalibrationCsvImporter.Parse(await File.ReadAllLinesAsync(_csvPath), dual: false);
+
+        Assert.Null(imported.Error);
+        Assert.Equal(100, imported.First.Count);
+        Assert.All(imported.First, row => Assert.Equal([1d, 2, 3], row));
+        Assert.Equal(0, imported.SkippedLines);
+        Assert.Equal("nT", imported.Unit);
+    }
 }

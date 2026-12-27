@@ -160,6 +160,22 @@ public sealed class CommandPageTests
     [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[null]}]}")]
     [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":null}]}]}")]
     [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    [InlineData("{}")]
+    [InlineData("[]")]
+    [InlineData("{\"groups\":[]}")]
+    [InlineData("{\"Name\":\"三轴\",\"Category\":1,\"Commands\":[]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\"}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":null,\"Commands\":[]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Template\":null}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Encoding\":99}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Checksum\":99}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":null}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"DefaultValue\":null}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"Type\":99}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"Endian\":99}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[null]}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[{\"Label\":null}]}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"Type\":3,\"EnumOptions\":[null]}]}]}]}")]
     public Task IncompleteImportLeavesMemoryAndDatabaseUntouched(string json) => WpfTestHost.RunAsync(async () =>
     {
         using var files = new TempDatabase();
@@ -188,6 +204,85 @@ public sealed class CommandPageTests
             "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}"));
         await using var restarted = await files.StartAsync();
         Assert.Equal(["Imported"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task ImportThatCannotBeSaved_LeavesMemoryAndDatabaseUntouched() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var saved = await files.ReadRawCatalogAsync();
+        var import = files.WriteFile("import.json", "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}");
+        app.Config.BeforeCatalogSave = Task.FromException(new SqliteException("SQLite Error 13: 'database or disk is full'.", 13));
+
+        Assert.NotNull(await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(import)));
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+        Assert.Equal(saved, await files.ReadRawCatalogAsync());
+
+        app.Config.BeforeCatalogSave = Task.CompletedTask;
+        await app.Commands.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>旧版本可能已把不合法的命令存进数据库：目录照常读入、不改写，只有这条命令不能发送。</summary>
+    [Theory]
+    [InlineData("\"Encoding\":1,\"FrameHeader\":\"AA 55\",\"Checksum\":99", "Checksum")]
+    [InlineData("\"Encoding\":99", "Encoding")]
+    [InlineData("\"Parameters\":[{\"Key\":null}]", "Key")]
+    [InlineData("\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[null]}]", "EnumMap")]
+    [InlineData("\"Encoding\":1,\"Parameters\":[{\"Key\":\"a\",\"Type\":5,\"DefaultValue\":\"1\",\"Endian\":99}]", "Endian")]
+    public Task InvalidCommandAlreadyInTheDatabase_OnlyBlocksThatCommand(string definition, string reason) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        var raw = "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"Custom\",\"Commands\":[{\"Id\":\"b\",\"Name\":\"Bad\"," + definition
+            + "},{\"Id\":\"p\",\"Name\":\"Ping\",\"Template\":\"PING\",\"AppendNewline\":false}]}]}";
+        await files.CreateLegacyAsync(CustomCatalog(), raw);
+        await using var app = await files.StartAsync();
+        var vm = app.Commands;
+        Assert.True(vm.IsCatalogLoaded);
+        Assert.Equal(["Bad", "Ping"], Assert.Single(vm.Groups).Commands.Select(c => c.Name));
+
+        await using var device = new RecordingConnection();
+        app.Bus.PublishConnectionChanged(device);
+        vm.ResponseTimeoutMs = 1;
+        vm.SelectedCommand = vm.Groups[0].Commands[0];
+        Assert.Contains(reason, vm.PreviewText);
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Empty(device.Sent);
+        Assert.StartsWith("未发送", vm.WriteStatus);
+        Assert.Contains(reason, vm.WriteStatus);
+        vm.SelectedCommand = vm.Groups[0].Commands[1];
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Equal("PING"u8.ToArray(), Assert.Single(device.Sent));
+        app.Bus.PublishConnectionChanged(null);
+
+        // 继续编辑、保存后，那条命令仍在库中。
+        await vm.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+        Assert.Equal(["Bad", "Ping"], restarted.Commands.Groups[0].Commands.Select(c => c.Name));
+    });
+
+    /// <summary>协议 JSON 是命令的另一个入口：命令缺内容时协议仍可使用，只拦住这条命令。</summary>
+    [Fact]
+    public Task IncompleteCommandsInAProtocol_DoNotBreakTheCommandPage() => WpfTestHost.RunAsync(() =>
+    {
+        var protocol = ProtocolConfig.FromJson("""
+            {"Name":"P","Commands":[null,{"Name":"空组","Commands":null},{"Name":"组","Commands":[null,
+              {"Name":"Bad","Parameters":[{"Key":"a","EnumMap":[null]}]},{"Name":"NoParams","Parameters":null},{"Name":"Ping","Template":"PING","AppendNewline":false}]}]}
+            """)!;
+        using var vm = new DeviceCommandViewModel(new DataBus(), new MemoryConfig());
+        vm.SetProtocolCommands(protocol.Commands);
+        foreach (var group in vm.Groups.ToArray())
+        {
+            vm.SelectedGroup = group;
+            foreach (var command in vm.CurrentCommands.ToArray()) vm.SelectedCommand = command;
+        }
+        Assert.Equal(["Bad", "NoParams", "Ping"], vm.CurrentCommands.Select(c => c.Name));
+        Assert.Equal("PING", vm.PreviewText);
+        return Task.CompletedTask;
     });
 
     // ---- 两个窗口同时编辑命令目录 ----

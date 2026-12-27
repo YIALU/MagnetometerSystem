@@ -216,4 +216,51 @@ public class CommandParameterValidationTests
     [InlineData("停止实时推送", "GET /19+X122PWZK0000+stp /http/1.1\n")]
     public void CtmbsCommands_DefaultBytesUnchanged(string name, string expected) =>
         Assert.Equal(expected, Encoding.UTF8.GetString(Build(Find(ProtocolConfig.CreateCtmbs3X2000().Commands, name))));
+
+    // ---- 命令定义与枚举选项的范围（Issue #36 复核）----
+
+    [Theory]
+    [InlineData(CommandEncoding.BinaryFrame)]
+    [InlineData(CommandEncoding.AsciiTemplate)]
+    [InlineData(CommandEncoding.CtmbsRequest)]
+    public void UndefinedEnumsInACommand_AreRejectedByName(CommandEncoding encoding)
+    {
+        DeviceCommand Command()
+        {
+            var command = One(encoding, new() { Type = CommandParameterType.U16 });
+            command.Parameters.Insert(0, new() { Name = "设备ID", Key = "deviceId", DefaultValue = "1", Type = CommandParameterType.U8 });
+            return command;
+        }
+        Build(Command(), ("v", "4660")); // 对照：没有改动时可以构帧
+
+        var checksum = Command(); checksum.Checksum = (ChecksumKind)99;
+        Assert.Contains("Checksum", Rejected(checksum, ("v", "4660")));
+        var endian = Command(); endian.Parameters[1].Endian = (Endianness)99;
+        Assert.Contains("Endian", Rejected(endian, ("v", "4660")));
+        var type = Command(); type.Parameters[1].Type = (CommandParameterType)99;
+        Assert.Contains("参数甲", Rejected(type, ("v", "4660")));
+        var undefined = Command(); undefined.Encoding = (CommandEncoding)99;
+        Assert.Contains("Encoding", Rejected(undefined, ("v", "4660")));
+    }
+
+    [Fact]
+    public void EnumOptionsStillHaveToBeInsideTheDeclaredRange()
+    {
+        var cmd = One(CommandEncoding.AsciiTemplate, new() { Type = CommandParameterType.Enum, EnumOptions = ["1", "50", "AUTO"], Max = 10 });
+        Assert.Contains("不大于 10", Rejected(cmd, ("v", "50")));
+        Assert.Equal("SET 1", Encoding.UTF8.GetString(Build(cmd, ("v", "1"))));
+        Assert.Equal("SET AUTO", Encoding.UTF8.GetString(Build(cmd, ("v", "AUTO")))); // 定义里写明的文字选项没有大小可比
+
+        var map = One(CommandEncoding.BinaryFrame, new() { Type = CommandParameterType.U8, EnumMap = [new("低", 1), new("高", 50)], Max = 10 });
+        Assert.Contains("10", Rejected(map, ("v", "高")));
+        Assert.Equal([1], Build(map, ("v", "低")));
+    }
+
+    [Fact]
+    public void CtmbsRequestSendsTheMappedValueNotTheLabel()
+    {
+        var cmd = One(CommandEncoding.CtmbsRequest, new() { Type = CommandParameterType.String, EnumMap = [new("快速", 5)] });
+        cmd.Parameters.Insert(0, new() { Name = "设备ID", Key = "deviceId", DefaultValue = "X1" });
+        Assert.Equal("GET /11+X1+set+5 /http/1.1", Encoding.UTF8.GetString(Build(cmd, ("v", "快速"))));
+    }
 }
