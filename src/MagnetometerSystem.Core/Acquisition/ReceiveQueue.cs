@@ -16,9 +16,10 @@ public readonly record struct ReceivedBlock
     internal byte[] Bytes { get; }
 }
 
-/// <summary>启用记录时，只有追加成功的块才能交给解析器。默认不记录。</summary>
+/// <summary>记录环节先于解析。追加成功后才能消费该块；本版本尚未接入文件实现。</summary>
 public interface IBlockRecorder
 {
+    string Location { get; }
     ValueTask AppendAsync(ReceivedBlock block);
 }
 

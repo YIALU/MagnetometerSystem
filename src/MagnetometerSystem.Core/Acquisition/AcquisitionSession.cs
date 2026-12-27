@@ -77,6 +77,11 @@ internal sealed class AcquisitionSession
                 FlushIfNeeded(id, periodic: true);
             }, null, FlushIntervalMs, FlushIntervalMs);
         }
+        catch (Exception ex)
+        {
+            lock (_buffer) _error = ex;
+            throw;
+        }
         finally { _lifecycle.Release(); }
         Changed?.Invoke();
     }

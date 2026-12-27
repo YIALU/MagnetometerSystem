@@ -212,6 +212,50 @@ public class ProtocolFlowTests
         finally { bus.PublishConnectionChanged(null); listener.Stop(); }
     });
 
+    private sealed class FailedRecording : IBlockRecorder
+    {
+        public string Location => "rx-0001.bin";
+        public ValueTask AppendAsync(ReceivedBlock block) => throw new IOException("测试空间不足");
+    }
+
+    [Fact]
+    public Task FailedRecordingStaysVisibleAfterTheDatabaseTailIsSaved() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"failed-recording-{Guid.NewGuid():N}.db");
+        var db = new DatabaseInitializer(path);
+        await db.InitializeAsync();
+        var bus = new DataBus();
+        using var storage = new SqliteStorageService(db, bus);
+        var engine = new AcquisitionEngine(bus, storage);
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, new NoCalibrationRepository());
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var accept = listener.AcceptTcpClientAsync();
+            await engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+            {
+                Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
+                AutoReconnect = false
+            }, ProtocolConfig.CreateDefaultAsciiTriaxial(), 100, new FailedRecording());
+            using var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3));
+            await peer.GetStream().WriteAsync("1,2,3\n"u8.ToArray());
+            await WaitForAsync(() => !engine.IsActive && !vm.IsAcquiring && vm.StatusMessage.Contains("写入失败"));
+            Assert.Contains("rx-0001.bin", vm.LastError);
+            Assert.Contains("测试空间不足", vm.LastError);
+            Assert.Contains("第 1 块", vm.StatusMessage);
+            Assert.DoesNotContain("会话已保存", vm.StatusMessage);
+            Assert.Equal(0, Assert.Single(await storage.GetSessionsAsync()).TotalReadings);
+        }
+        finally
+        {
+            await engine.StopAsync();
+            storage.Dispose();
+            using (var connection = new SqliteConnection(db.ConnectionString)) SqliteConnection.ClearPool(connection);
+            foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(path + suffix);
+        }
+    });
+
     [Fact]
     public Task DeviceCommandVm_ReceivesAckWhileMeasurementWorkerIsBlocked() => WpfTestHost.RunAsync(async () =>
     {

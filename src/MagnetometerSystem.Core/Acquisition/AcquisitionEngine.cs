@@ -16,15 +16,22 @@ namespace MagnetometerSystem.Core.Acquisition;
 public sealed class AcquisitionEngine
 {
     private readonly DataBus _bus;
+    private readonly long _receiveCapacity;
+    private readonly TimeSpan _receiveWait;
     private readonly AcquisitionSession _session;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private volatile Receiver? _current;
+    private volatile AcquisitionFault? _openFailure;
     private volatile AcquisitionDisplay _display = new();
 
     public AcquisitionEngine(DataBus bus, IDataStorageService storage, TimeProvider? time = null)
+        : this(bus, storage, time ?? TimeProvider.System, ReceiveQueue.DefaultCapacity, TimeSpan.FromSeconds(10)) { }
+
+    internal AcquisitionEngine(DataBus bus, IDataStorageService storage, TimeProvider time, long receiveCapacity, TimeSpan receiveWait)
     {
+        (_receiveCapacity, _receiveWait) = (receiveCapacity, receiveWait);
         _bus = bus;
-        _session = new(bus, storage, time ?? TimeProvider.System);
+        _session = new(bus, storage, time);
         _session.Changed += () => Notify(SaveChanged);
         bus.AcceptanceFaulted += OnFault;
     }
@@ -42,7 +49,10 @@ public sealed class AcquisitionEngine
     public long ReceivedBytes => _current?.Bytes ?? 0;
     public long UnacceptedBytes => _current?.Unaccepted ?? 0;
     public long ParseErrors => _current?.Errors ?? 0;
-    public string? ReceiveError => _current?.ReceiveError;
+    // 三项可以同时存在。例如记录失败触发停止，尾批保存又发生故障。
+    public AcquisitionFault? ReceiveFault => _current?.ReceiveFault;
+    public AcquisitionFault? ConnectionFault => _current?.ConnectionFault ?? _openFailure;
+    public AcquisitionFault? DatabaseFault => _current?.DatabaseFault;
     public string? LastDiagnostic => _current?.LastDiagnostic;
     public Exception? StopError => _current?.StopError;
     public void SetDisplay(AcquisitionDisplay display) => _display = display;
@@ -85,7 +95,17 @@ public sealed class AcquisitionEngine
         {
             if (IsActive) throw new InvalidOperationException("上一个会话尚未完成保存，请先重试存储。");
             var parser = ParserFactory.Create(frozen, _bus.Clock);
-            var receiver = new Receiver(this, factory.Create(connection), config, parser, recorder);
+            _openFailure = null;
+            _current = null;
+            IDeviceConnection device;
+            try { device = factory.Create(connection); }
+            catch (Exception ex)
+            {
+                _openFailure = new(AcquisitionFaultSource.Connection, ex.Message, Endpoint(connection), 0, 0, 0, 0, 0);
+                Notify(StateChanged);
+                throw;
+            }
+            var receiver = new Receiver(this, device, config, parser, recorder);
             _current = receiver;
             try
             {
@@ -98,6 +118,8 @@ public sealed class AcquisitionEngine
             }
             catch (Exception start)
             {
+                if (_session.State.Failure != null) receiver.DatabaseFailed(start);
+                else receiver.ConnectionFailed(start.Message);
                 try { await StopCoreAsync(receiver); }
                 catch (Exception cleanup) { throw new AggregateException(start, cleanup); }
                 throw;
@@ -105,6 +127,9 @@ public sealed class AcquisitionEngine
         }
         finally { _lifecycle.Release(); }
     }
+
+    private static string Endpoint(ConnectionConfig config) => config.Type == ConnectionType.Tcp
+        ? $"{config.IpAddress}:{config.Port}" : config.PortName;
 
     public Task StopAsync() => StopAsync(null);
 
@@ -122,6 +147,7 @@ public sealed class AcquisitionEngine
 
     private async Task StopCoreAsync(Receiver receiver)
     {
+        bool endingSession = false;
         try
         {
             if (!receiver.Disconnected)
@@ -131,14 +157,22 @@ public sealed class AcquisitionEngine
             }
             await receiver.DrainAsync().ConfigureAwait(false);
             if (ReferenceEquals(_bus.CurrentConnection, receiver.Device)) _bus.PublishConnectionChanged(null);
+            endingSession = true;
             await _bus.PublishAcquisitionStoppingAsync().ConfigureAwait(false);
             receiver.StopError = null;
+            if (_session.State.Failure == null) receiver.DatabaseFault = null;
             receiver.Finished = true;
             _bus.PublishAcquisitionStopped();
         }
         catch (Exception error)
         {
             receiver.StopError = error;
+            if (endingSession)
+            {
+                receiver.DatabaseFailed(error);
+                receiver.LogUnaccepted();
+            }
+            else receiver.ConnectionFailed(error.Message);
             throw;
         }
         finally { Notify(StateChanged); }
@@ -156,6 +190,7 @@ public sealed class AcquisitionEngine
         var receiver = _current;
         if (generation != _bus.AcceptanceGeneration || receiver == null || receiver.Finished || receiver.Faulted) return;
         receiver.Faulted = true;
+        receiver.DatabaseFailed(error);
         ScheduleStop(receiver);
         Notify(StateChanged);
     }
@@ -174,7 +209,7 @@ public sealed class AcquisitionEngine
     private sealed class Receiver(AcquisitionEngine owner, IDeviceConnection device, SensorConfig config,
         IDataParser parser, IBlockRecorder? recorder)
     {
-        private readonly ReceiveQueue _queue = new(ReceiveQueue.DefaultCapacity, TimeSpan.FromSeconds(10));
+        private readonly ReceiveQueue _queue = new(owner._receiveCapacity, owner._receiveWait);
         private readonly AcquisitionPreview _preview = new();
         private readonly ISensorAdapter _adapter = SensorAdapterFactory.Create(config);
         private readonly string[] _units = config.ChannelUnits.ToArray();
@@ -185,14 +220,16 @@ public sealed class AcquisitionEngine
         private ReceivedBlock? _arrival;
         private bool _insideSegment;
         private bool _disposed;
+        private int _loggedBoundary;
         public IDeviceConnection Device => device;
         public volatile bool Connected, Disconnected, Finished, Faulted;
-        public volatile string? ReceiveError, LastDiagnostic;
+        public volatile AcquisitionFault? ReceiveFault, DatabaseFault, ConnectionFault;
+        public volatile string? LastDiagnostic;
         public volatile Exception? StopError;
         public int StopScheduled;
         public long Bytes => Interlocked.Read(ref _bytes);
         public long Errors => Interlocked.Read(ref _errors);
-        public long Unaccepted => Faulted || ReceiveError != null ? Math.Max(0, Bytes - Interlocked.Read(ref _lastAcceptedEnd)) : 0;
+        public long Unaccepted => Faulted || DatabaseFault != null || ReceiveFault != null ? Math.Max(0, Bytes - Interlocked.Read(ref _lastAcceptedEnd)) : 0;
 
         public async Task ConnectAsync()
         {
@@ -242,10 +279,31 @@ public sealed class AcquisitionEngine
         private void ConnectionChanged(object? sender, bool connected)
         {
             Connected = connected;
+            if (connected) ConnectionFault = null;
             owner.UpdateState();
         }
 
-        private void Error(object? sender, string error) => Diagnose(error);
+        private void Error(object? sender, string error)
+        {
+            ConnectionFailed(error);
+            Diagnose(error);
+        }
+
+        public void ConnectionFailed(string reason) =>
+            ConnectionFault = AtProgress(AcquisitionFaultSource.Connection, reason, Endpoint(device.Config));
+
+        public void DatabaseFailed(Exception error)
+        {
+            var failure = AtProgress(AcquisitionFaultSource.Database, error.Message, owner.SaveState.SessionId);
+            Interlocked.CompareExchange(ref DatabaseFault, failure, null);
+        }
+
+        private AcquisitionFault AtProgress(AcquisitionFaultSource source, string reason, string? location)
+        {
+            var save = owner.SaveState;
+            return new(source, reason, location, Interlocked.Read(ref _segment), Interlocked.Read(ref _sequence),
+                Bytes, save.Accepted, save.Saved);
+        }
 
         private void SegmentChanged(object? sender, bool started)
         {
@@ -262,7 +320,7 @@ public sealed class AcquisitionEngine
             var sequence = ++_sequence;
             Interlocked.Add(ref _bytes, data.Length);
             if (!_insideSegment) SegmentChanged(sender, true); // 只实现 DataReceived 的连接在首次交付时开段。
-            if (ReceiveError != null) return;
+            if (ReceiveFault != null) return;
             _arrival = new(sequence, _segment, time, data.ToArray());
         }
 
@@ -271,15 +329,28 @@ public sealed class AcquisitionEngine
             if (_arrival is not { } block) return;
             _arrival = null;
             if (!_queue.Enqueue(block))
-                FailReceive($"接收积压超过内存或等待上限，第 {block.Sequence} 块起未入队，已停止接收。");
+                FailReceive(AcquisitionFaultSource.ReceiveBacklog, "接收积压超过内存或等待上限",
+                    block, Bytes - block.Data.Length, Endpoint(device.Config));
         }
 
-        private void FailReceive(string error)
+        private void FailReceive(AcquisitionFaultSource source, string reason, ReceivedBlock block,
+            long offset, string location)
         {
-            ReceiveError = error;
+            var state = owner.SaveState;
+            var fault = new AcquisitionFault(source, reason, location, block.Segment, block.Sequence, offset,
+                state.Accepted, state.Saved);
+            // 记录器可能在处理积压时失败。保留最早无法确认的字节位置。
+            var previous = ReceiveFault;
+            while (previous == null || offset < previous.ByteOffset)
+            {
+                var found = Interlocked.CompareExchange(ref ReceiveFault, fault, previous);
+                if (ReferenceEquals(previous, found)) break;
+                previous = found;
+            }
             RequestStop();
             owner.ScheduleStop(this);
-            Diagnose(error);
+            Trace.TraceError($"采集停收 {source}，段 {block.Segment}，块 {block.Sequence}，位置 {offset}: {reason}");
+            owner.UpdateState();
         }
 
         private void Diagnose(string message)
@@ -313,7 +384,8 @@ public sealed class AcquisitionEngine
                     catch (Exception ex)
                     {
                         recorderFailed = true;
-                        FailReceive($"记录第 {block.Sequence} 块失败，已停止接收: {ex.Message}");
+                        FailReceive(AcquisitionFaultSource.Recording, ex.Message, block,
+                            offset - block.Data.Length, recorder.Location);
                         continue;
                     }
                 }
@@ -356,7 +428,14 @@ public sealed class AcquisitionEngine
             }
             _parser.Reset();
             if (latestHostReading.HasValue) owner._session.IncludeReadingTime(latestHostReading.Value);
-            if (Faulted) Trace.TraceError($"保存故障：收到 {Bytes} 字节，最后接纳帧之后有 {Unaccepted} 字节未接纳。");
+            LogUnaccepted();
+        }
+
+        // 普通订阅者返回后才有准确的最后一帧位置。不要在刚断开、积压还未排空时估算。
+        public void LogUnaccepted()
+        {
+            if ((DatabaseFault != null || ReceiveFault != null) && Interlocked.Exchange(ref _loggedBoundary, 1) == 0)
+                Trace.TraceError($"采集故障：收到 {Bytes} 字节，最后接纳帧之后有 {Unaccepted} 字节未接纳。");
         }
     }
 }

@@ -12,6 +12,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="MagnetometerSystem.Infrastructure.Tests" />
     <InternalsVisibleTo Include="MagnetometerSystem.Core.Tests" />
   </ItemGroup>
 

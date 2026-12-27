@@ -23,7 +23,8 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
     private DatabaseInitializer _database = null!;
     private DataBus _bus = null!;
     private SqliteStorageService _storage = null!;
-    private AcquisitionEngine _engine = null!;
+    private AcquisitionEngine? _instance;
+    private AcquisitionEngine Engine => _instance ??= new AcquisitionEngine(_bus, _storage, _time);
     private int _ended, _stopped;
 
     public async Task InitializeAsync()
@@ -33,7 +34,6 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         await _database.InitializeAsync();
         _bus = new DataBus { Clock = new AcquisitionClock(_time) };
         _storage = new SqliteStorageService(_database, _bus);
-        _engine = new AcquisitionEngine(_bus, _storage, _time);
         _bus.ReadingReceived += _accepted.Enqueue;
         _bus.SessionEnded += _ => Interlocked.Increment(ref _ended);
         _bus.AcquisitionStopped += () => Interlocked.Increment(ref _stopped);
@@ -42,7 +42,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        try { await _engine.StopAsync().WaitAsync(Limit); }
+        try { await Engine.StopAsync().WaitAsync(Limit); }
         finally
         {
             _listener.Stop();
@@ -53,9 +53,11 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ImmediateFirstFrameAndMixedInputMatchTheOriginalAcquisition(bool binary)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task ImmediateFirstFrameAndMixedInputMatchTheOriginalAcquisition(bool binary, bool record)
     {
         // 与 App.Tests 的 AcquisitionBoundaryTests 使用同一组输入，含坏帧和残尾。
         var protocol = binary ? ProtocolConfig.CreateDefaultBinaryTriaxialSegments() : ProtocolConfig.CreateDefaultAsciiTriaxial();
@@ -63,13 +65,16 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         var rest = binary ? Convert.FromHexString("0C000080400000A0400000C040AC0D" +
             "AA550C0000F0C00000004100001041D30DAA550C000000000000304100004041830DAA55")
             : ",6\r\n-7.5,8,9\n0,11,12\n13,14"u8.ToArray();
-        using var peer = await StartAsync(first, protocol);
+        var recorder = record ? new PausedRecorder() : null;
+        recorder?.Release.TrySetResult();
+        using var peer = await StartAsync(first, protocol, recorder, record: record);
         await peer.GetStream().WriteAsync(rest);
         await WaitForBytesAsync(first.Length + rest.Length);
-        await _engine.StopAsync().WaitAsync(Limit);
+        await Engine.StopAsync().WaitAsync(Limit);
         var session = Assert.Single(await _storage.GetSessionsAsync());
         await CheckRowsAsync(session, [[100, 2, 3], [-7.5, 8, 9], [0, 11, 12]]);
-        Assert.True(_engine.ParseErrors > 0);
+        recorder?.CheckSegments([[.. first, .. rest]]);
+        Assert.True(Engine.ParseErrors > 0);
         Assert.Equal(protocol.DerivedChannelNames, session.ChannelNames);
         Assert.Equal(protocol.DerivedChannelUnits, session.ChannelUnits);
     }
@@ -87,7 +92,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
             await peer.GetStream().WriteAsync("7,8,0\n"u8.ToArray());
             await WaitForBytesAsync(24);
         }
-        await _engine.StopAsync().WaitAsync(Limit);
+        await Engine.StopAsync().WaitAsync(Limit);
         var session = Assert.Single(await _storage.GetSessionsAsync());
         await CheckRowsAsync(session, smallSync
             ? [[1, 2, 3], [4, 5, 6], [7, 8, 9], [7, 8, 0]]
@@ -113,11 +118,11 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
             await peer.GetStream().WriteAsync(rest);
             await WaitForBytesAsync(first.Length + rest.Length);
             Assert.Empty(_accepted);
-            Assert.Equal(0, _engine.SaveState.Accepted);
+            Assert.Equal(0, Engine.SaveState.Accepted);
             _time.Advance(TimeSpan.FromSeconds(1));
-            var stop = _engine.StopAsync();
-            await WaitUntilAsync(() => _engine.IsStoppedUnsaved);
-            var again = _engine.StopAsync();
+            var stop = Engine.StopAsync();
+            await WaitUntilAsync(() => Engine.IsStoppedUnsaved);
+            var again = Engine.StopAsync();
             Assert.False(stop.IsCompleted);
             Assert.False(again.IsCompleted);
             Assert.True(_bus.IsLiveAcquisitionActive);
@@ -149,17 +154,17 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         {
             using (var peer = await StartAsync(first, recorder: recorder, reconnect: true))
             {
-                id = _engine.SaveState.SessionId;
+                id = Engine.SaveState.SessionId;
                 Assert.NotNull(id);
                 await recorder.Entered.Task.WaitAsync(Limit);
             }
             using var reconnected = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
             await reconnected.GetStream().WriteAsync(next);
             await WaitForBytesAsync(first.Length + next.Length);
-            Assert.Equal(id, _engine.SaveState.SessionId);
+            Assert.Equal(id, Engine.SaveState.SessionId);
             Assert.Empty(_accepted);
             recorder.Release.TrySetResult();
-            await _engine.StopAsync().WaitAsync(Limit);
+            await Engine.StopAsync().WaitAsync(Limit);
         }
         finally { recorder.Release.TrySetResult(); }
         recorder.CheckSegments([first, next]);
@@ -170,7 +175,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         _accepted.Clear();
         _time.Advance(TimeSpan.FromMinutes(1));
         using var fresh = await StartAsync("12\n13,14,15\n"u8.ToArray());
-        await _engine.StopAsync().WaitAsync(Limit);
+        await Engine.StopAsync().WaitAsync(Limit);
         var sessions = await _storage.GetSessionsAsync();
         Assert.Equal(2, sessions.Count);
         Assert.Equal(2, sessions.Single(s => s.Id == id).TotalReadings);
@@ -187,7 +192,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         var tail = "7,8,9\n"u8.ToArray();
         var recorder = new PausedRecorder(first.Length + pending.Length);
         using var peer = await StartAsync(first, recorder: recorder);
-        await WaitUntilAsync(() => _engine.SaveState.Saved == 1);
+        await WaitUntilAsync(() => Engine.SaveState.Saved == 1);
         using var db = SqliteConnections.Open(_database.ConnectionString);
         await db.ExecuteAsync("CREATE TRIGGER fail_live BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
         try
@@ -199,21 +204,29 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
                 _time.Advance(TimeSpan.FromSeconds(1));
                 await peer.GetStream().WriteAsync(pending);
                 await WaitUntilAsync(() => _storage.WriteStatus.PendingReadings == 1);
-                Assert.Equal(2, _engine.SaveState.Accepted);
-                Assert.Equal(1, _engine.SaveState.Saved);
+                Assert.Equal(2, Engine.SaveState.Accepted);
+                Assert.Equal(1, Engine.SaveState.Saved);
                 // 后一帧已经收齐，仍在记录环节等待；这时让前一批事务失败。
                 await peer.GetStream().WriteAsync(tail);
                 await WaitForBytesAsync(first.Length + pending.Length + tail.Length);
                 await recorder.Entered.Task.WaitAsync(Limit);
             }
             finally { turn.Release(); }
-            await WaitUntilAsync(() => _engine.IsStoppedUnsaved && !_engine.SaveState.Recording);
+            await WaitUntilAsync(() => Engine.IsStoppedUnsaved && !Engine.SaveState.Recording);
             recorder.Release.TrySetResult();
-            await Assert.ThrowsAsync<IOException>(() => _engine.StopAsync().WaitAsync(Limit));
+            await Assert.ThrowsAsync<IOException>(() => Engine.StopAsync().WaitAsync(Limit));
             Assert.True(_bus.IsLiveAcquisitionActive);
             Assert.Equal(0, _stopped);
-            Assert.Equal(1, _engine.SaveState.Pending);
-            Assert.Equal(tail.Length, _engine.UnacceptedBytes);
+            Assert.Equal(1, Engine.SaveState.Pending);
+            var failure = Assert.IsType<AcquisitionFault>(Engine.DatabaseFault);
+            Assert.Equal(AcquisitionFaultSource.Database, failure.Source);
+            Assert.Contains("disk failure", failure.Reason);
+            Assert.Equal(Engine.SaveState.SessionId, failure.Location);
+            Assert.Equal(2, failure.AcceptedReadings);
+            Assert.Equal(1, failure.SavedReadings);
+            Assert.Equal(1, failure.Segment);
+            Assert.Equal(first.Length + pending.Length + tail.Length, failure.ByteOffset);
+            Assert.Equal(tail.Length, Engine.UnacceptedBytes);
             Assert.Null(Assert.Single(await _storage.GetSessionsAsync()).EndedAt);
             Assert.Equal(1, await db.ExecuteScalarAsync<long>("SELECT count(*) FROM readings"));
             recorder.CheckSegments([[.. first, .. pending, .. tail]]);
@@ -223,7 +236,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         {
             recorder.Release.TrySetResult();
             await db.ExecuteAsync("DROP TRIGGER fail_live;");
-            await _engine.RetryAsync().WaitAsync(Limit);
+            await Engine.RetryAsync().WaitAsync(Limit);
         }
         recorder.CheckSegments([[.. first, .. pending, .. tail]]);
         var session = Assert.Single(await _storage.GetSessionsAsync());
@@ -234,19 +247,56 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ReceiveTimeoutReportsTheFirstMissingBlockAndDrainsTheWholePrefix()
+    {
+        _instance = new AcquisitionEngine(_bus, _storage, _time, 5 * (ReceiveQueue.BlockOverhead + 1), TimeSpan.FromMilliseconds(100));
+        var recorder = new PausedRecorder();
+        using var peer = await StartAsync("1"u8.ToArray(), recorder: recorder);
+        try
+        {
+            await recorder.Entered.Task.WaitAsync(Limit);
+            int count = 1;
+            foreach (byte value in ",2,3\n4"u8.ToArray())
+            {
+                await peer.GetStream().WriteAsync(new byte[] { value });
+                await WaitForBytesAsync(++count);
+            }
+            await WaitUntilAsync(() => Engine.IsStoppedUnsaved);
+            var fault = Assert.IsType<AcquisitionFault>(Engine.ReceiveFault);
+            Assert.Equal(AcquisitionFaultSource.ReceiveBacklog, fault.Source);
+            Assert.Equal(1, fault.Segment);
+            Assert.Equal(7, fault.BlockSequence);
+            Assert.Equal(6, fault.ByteOffset);
+            Assert.Empty(_accepted);
+        }
+        finally { recorder.Release.TrySetResult(); }
+        await Engine.StopAsync().WaitAsync(Limit);
+        recorder.CheckSegments(["1,2,3\n"u8.ToArray()]);
+        Assert.Equal(1, Engine.UnacceptedBytes);
+        Assert.Equal(1, Engine.SaveState.Saved);
+        Assert.Equal(1, Assert.Single(await _storage.GetSessionsAsync()).TotalReadings);
+    }
+
+    [Fact]
     public async Task AFailedAppendStopsReceptionWithoutParsingOrReplayingTheFailedBlock()
     {
         var recorder = new RejectAfterFirstFrame();
         using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: recorder);
-        await WaitUntilAsync(() => _engine.SaveState.Accepted == 1);
+        await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
         await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
-        await WaitUntilAsync(() => !_engine.IsActive);
-        Assert.Contains($"第 {recorder.FailedSequence} 块", _engine.ReceiveError);
-        Assert.Contains("模拟追加失败", _engine.ReceiveError);
-        Assert.Equal(_engine.ReceivedBytes - 6, _engine.UnacceptedBytes);
-        Assert.Equal(1, _engine.SaveState.Accepted);
-        Assert.Equal(1, _engine.SaveState.Saved);
-        await _engine.RetryAsync();
+        await WaitUntilAsync(() => !Engine.IsActive);
+        var fault = Assert.IsType<AcquisitionFault>(Engine.ReceiveFault);
+        Assert.Equal(AcquisitionFaultSource.Recording, fault.Source);
+        Assert.Equal(1, fault.Segment);
+        Assert.Equal(recorder.FailedSequence, fault.BlockSequence);
+        Assert.Equal(6, fault.ByteOffset);
+        Assert.Equal(recorder.Location, fault.Location);
+        Assert.Contains("模拟追加失败", fault.Reason);
+        Assert.Null(Engine.DatabaseFault);
+        Assert.Equal(Engine.ReceivedBytes - 6, Engine.UnacceptedBytes);
+        Assert.Equal(1, Engine.SaveState.Accepted);
+        Assert.Equal(1, Engine.SaveState.Saved);
+        await Engine.RetryAsync();
         Assert.Equal(recorder.FailedSequence, recorder.Calls);
         var session = Assert.Single(await _storage.GetSessionsAsync());
         Assert.Equal([1d, 2, 3], Assert.Single(await _storage.GetReadingsAsync(session.Id)).ChannelValues);
@@ -254,6 +304,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
 
     private sealed class RejectAfterFirstFrame : IBlockRecorder
     {
+        public string Location => "rx-0001.bin";
         private int _bytes;
         public long FailedSequence { get; private set; }
         public long Calls { get; private set; }
@@ -270,10 +321,35 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         }
     }
 
-    private async Task<TcpClient> StartAsync(byte[] first, ProtocolConfig? protocol = null, IBlockRecorder? recorder = null, bool reconnect = false)
+    [Fact]
+    public async Task ConnectionFailureIdentifiesTheEndpointBeforeTheFirstBlock()
     {
+        int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _listener.Stop();
+        await Assert.ThrowsAsync<SocketException>(() => Engine.StartAsync(new ConnectionFactory(),
+            new ConnectionConfig { Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = port, AutoReconnect = false },
+            ProtocolConfig.CreateDefaultAsciiTriaxial(), 100, new PausedRecorder()));
+        var fault = Assert.IsType<AcquisitionFault>(Engine.ConnectionFault);
+        Assert.Equal(AcquisitionFaultSource.Connection, fault.Source);
+        Assert.Equal($"127.0.0.1:{port}", fault.Location);
+        Assert.NotEmpty(fault.Reason);
+        Assert.Equal(0, fault.BlockSequence);
+        Assert.False(Engine.IsActive);
+        Assert.Null(Engine.DatabaseFault);
+        Assert.Null(Engine.ReceiveFault);
+    }
+
+    private async Task<TcpClient> StartAsync(byte[] first, ProtocolConfig? protocol = null, IBlockRecorder? recorder = null,
+        bool reconnect = false, bool record = true)
+    {
+        if (record && recorder == null)
+        {
+            var ready = new PausedRecorder();
+            ready.Release.TrySetResult();
+            recorder = ready;
+        }
         var accept = _listener.AcceptTcpClientAsync();
-        var start = _engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+        var start = Engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
         {
             Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)_listener.LocalEndpoint).Port,
             AutoReconnect = reconnect, ReconnectDelayMs = 50, MaxReconnectAttempts = 2
@@ -292,8 +368,8 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
 
     private async Task WaitForBytesAsync(long count)
     {
-        await WaitUntilAsync(() => _engine.ReceivedBytes >= count);
-        Assert.Equal(count, _engine.ReceivedBytes);
+        await WaitUntilAsync(() => Engine.ReceivedBytes >= count);
+        Assert.Equal(count, Engine.ReceivedBytes);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)
@@ -304,12 +380,13 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
 
     private async Task CheckRowsAsync(SessionInfo session, double[][] expected)
     {
-        var state = _engine.SaveState;
+        var state = Engine.SaveState;
         Assert.Null(state.SessionId);
         Assert.False(state.Recording);
         Assert.Null(state.Failure);
         Assert.Null(state.WriteError);
-        Assert.Null(_engine.ReceiveError);
+        Assert.Null(Engine.ReceiveFault);
+        Assert.Null(Engine.DatabaseFault);
         Assert.False(_bus.IsLiveAcquisitionActive);
         Assert.Null(_bus.CurrentConnection);
         Assert.NotNull(session.EndedAtUtc);
@@ -326,6 +403,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
 
     private sealed class PausedRecorder(int passBytes = 0) : IBlockRecorder
     {
+        public string Location => "测试记录";
         private readonly List<(long Sequence, long Segment, DateTime ReceivedAtUtc, byte[] Data)> _blocks = [];
         private int _written;
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

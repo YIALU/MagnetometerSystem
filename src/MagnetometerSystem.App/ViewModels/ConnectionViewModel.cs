@@ -272,8 +272,18 @@ public partial class ConnectionViewModel : ObservableObject
         finally { IsConnecting = false; }
     }
 
+    private static string? ReceiveFailure(AcquisitionFault? fault) => fault?.Source switch
+    {
+        AcquisitionFaultSource.Recording =>
+            $"原始报文写入失败，已停止接收。{fault.Location}，第 {fault.Segment} 段，第 {fault.BlockSequence} 块，字节位置 {fault.ByteOffset}。{fault.Reason}",
+        AcquisitionFaultSource.ReceiveBacklog =>
+            $"{fault.Reason}，第 {fault.BlockSequence} 块起未入队，已停止接收。",
+        _ => null
+    };
+
     private void ShowState()
     {
+        var receiveError = ReceiveFailure(_engine.ReceiveFault);
         bool wasAcquiring = IsAcquiring;
         IsConnected = _engine.IsConnected;
         IsStoppedUnsaved = _engine.IsStoppedUnsaved;
@@ -287,20 +297,17 @@ public partial class ConnectionViewModel : ObservableObject
                 Serilog.Log.Information("已断开: 收到 {ReceivedBytes} 字节，接纳 {Accepted} 条，已提交 {Saved} 条，解析错误 {Errors} 处",
                     ReceivedByteCount, saved.Accepted, saved.Saved, ParseErrorCount);
             }
-            LastError = _engine.ReceiveError ?? _engine.LastDiagnostic ?? "";
-            StatusMessage = _engine.ReceiveError ?? "已断开 · 会话已保存";
+            LastError = receiveError ?? _engine.LastDiagnostic ?? "";
+            StatusMessage = receiveError ?? "已断开 · 会话已保存";
         }
         else if (_engine.StopError is { } stop)
             ReportError((IsStoppedUnsaved ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
                 + DatabaseErrorText.Describe(stop));
         else if (_engine.SaveState.Failure is { } fault)
             ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + DatabaseErrorText.Describe(fault));
-        else if (_engine.ReceiveError != null) ReportError(_engine.ReceiveError);
+        else if (receiveError != null) ReportError(receiveError);
         else StatusMessage = IsStoppedUnsaved ? "正在保存尾批数据..." :
             IsConnected ? "已连接 · 原始数据自动保存" : "连接中断 · 停止后可结束当前会话";
-        if (_engine.UnacceptedBytes > 0 && IsStoppedUnsaved)
-            Serilog.Log.Error("收到 {ReceivedBytes} 字节，最后接纳帧之后有 {UnacceptedBytes} 字节未接纳",
-                _engine.ReceivedBytes, _engine.UnacceptedBytes);
     }
 
     /// <summary>接收状态（计数、原始报文、解析记录）刷新到界面的最小间隔，与收发日志的节拍相同。</summary>
@@ -344,7 +351,7 @@ public partial class ConnectionViewModel : ObservableObject
         if (_engine.LastDiagnostic is { } message && _lastDiagnostic != message)
         {
             _lastDiagnostic = message;
-            if (_engine.IsActive && _engine.StopError == null && _engine.SaveState.Failure == null) ReportError(message);
+            if (_engine.IsActive && _engine.ReceiveFault == null && _engine.StopError == null && _engine.SaveState.Failure == null) ReportError(message);
         }
     }
 
