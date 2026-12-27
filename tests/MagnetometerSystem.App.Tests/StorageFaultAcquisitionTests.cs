@@ -66,6 +66,11 @@ public class StorageFaultAcquisitionTests
             Assert.Null(fixture.Bus.CurrentConnection);
             Assert.Equal(2, fixture.Engine.SaveState.Accepted);
             Assert.Equal(1_200_000, fixture.Engine.UnacceptedBytes);
+            await WpfTestHost.PumpAsync();
+            string gap = $"{1_200_000:N0} 字节";
+            Assert.Contains(gap, fixture.ConnectionVm.StatusMessage);
+            Assert.Contains("没有保存", fixture.ConnectionVm.StatusMessage);
+            Assert.DoesNotContain("已接收数据保留", fixture.ConnectionVm.StatusMessage);
             Assert.Equal(2, fixture.Storage.WriteStatus.PendingReadings);
             Assert.NotNull(fixture.Sessions.ActiveSessionId);
             Assert.Null(Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAt);
@@ -73,6 +78,10 @@ public class StorageFaultAcquisitionTests
             await fixture.ExecuteAsync("DROP TRIGGER fail_live_save;");
             await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
             await fixture.ConnectionVm.StopAcquisitionAsync();
+            await WpfTestHost.PumpAsync();
+            Assert.Contains(gap, fixture.ConnectionVm.StatusMessage);
+            Assert.Contains("没有保存", fixture.ConnectionVm.StatusMessage);
+            Assert.Equal(1_200_000, fixture.Engine.UnacceptedBytes);
             var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
             Assert.NotNull(session.EndedAt);
             Assert.Equal(2, session.TotalReadings);
@@ -617,6 +626,118 @@ public class StorageFaultAcquisitionTests
         Assert.Equal(stoppedAt, Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAtUtc);
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task UnpluggedPortIsClosedAgainImmediatelyOnManualAndAutomaticStops(bool automatic) => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        fixture.Transport.FailDisconnectOnce = true;
+        var end = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Bus.AcquisitionStopped += () => end.TrySetResult();
+        var accepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Bus.ReadingReceived += _ => accepted.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        fixture.Transport.Feed("0,1,2\n");
+        await accepted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (automatic) fixture.Bus.PublishAcquisitionFault(new IOException("停收"));
+        else await fixture.Engine.StopAsync();
+        await end.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(2, fixture.Transport.DisconnectCalls);
+        Assert.False(fixture.Engine.IsActive);
+        Assert.Null(fixture.Engine.StopError);
+        await fixture.AssertSessionCompleteAsync(1);
+    });
+
+    [Fact]
+    public Task RejectedSessionCreationOnlyReportsConnectionFailureAndCannotBeRetriedAsPendingData() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ExecuteAsync("CREATE TRIGGER refuse_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(FAIL, 'session unavailable'); END;");
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Contains("连接失败", fixture.ConnectionVm.LastError);
+        Assert.Contains("session unavailable", fixture.ConnectionVm.LastError);
+        Assert.False(fixture.Transport.IsConnected);
+        Assert.Null(fixture.Sessions.ActiveSessionId);
+        Assert.Null(fixture.Sessions.StorageError);
+        Assert.Null(fixture.Engine.SaveState.Failure);
+        await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+        Assert.Empty(await fixture.Storage.GetSessionsAsync());
+    });
+
+    [Fact]
+    public Task SessionTraceIncludesChannelsConnectionChangesFailureRecoveryAndTotals() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        using var output = new StringWriter();
+        using var trace = new System.Diagnostics.TextWriterTraceListener(TextWriter.Synchronized(output));
+        System.Diagnostics.Trace.Listeners.Add(trace);
+        try
+        {
+            await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+            string id = Assert.IsType<string>(fixture.Engine.SaveState.SessionId);
+            fixture.Transport.ChangeState(false);
+            fixture.Transport.ChangeState(true);
+            await fixture.ExecuteAsync("CREATE TRIGGER fail_trace BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
+            fixture.Transport.Feed("0,1,2\n");
+            await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<IOException>(() => fixture.Engine.StopAsync());
+            await fixture.ExecuteAsync("DROP TRIGGER fail_trace;");
+            await fixture.Engine.RetryAsync();
+            trace.Flush();
+            var log = output.ToString();
+            Assert.Contains("采集会话已创建 " + id, log);
+            Assert.Contains("通道", log);
+            Assert.Contains("X", log);
+            Assert.Contains("Z", log);
+            Assert.Contains("连接状态: 已断开", log);
+            Assert.Equal(2, log.Split("连接状态: 已连接").Length - 1);
+            Assert.Contains("重试保存会话 " + id, log);
+            Assert.Contains("重试保存完成", log);
+            Assert.Contains("采集会话已结束 " + id, log);
+            Assert.Contains("接纳 1 条，已提交 1 条", log);
+        }
+        finally
+        {
+            System.Diagnostics.Trace.Listeners.Remove(trace);
+            await fixture.ExecuteAsync("DROP TRIGGER IF EXISTS fail_trace;");
+        }
+    });
+
+    [Fact]
+    public Task PreviewExceptionStopsAndStillClosesTheAcceptedTail() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        var field = fixture.Receiver.GetType().GetField("_parser", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        field.SetValue(fixture.Receiver, new BrokenPreview((IDataParser)field.GetValue(fixture.Receiver)!));
+        fixture.Transport.Feed("0,1,2\n");
+        await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await fixture.Engine.StopAsync();
+        await WpfTestHost.PumpAsync();
+        Assert.Contains("诊断读取异常", fixture.Engine.ReceiveFault?.Reason);
+        Assert.Contains("诊断读取异常", fixture.ConnectionVm.StatusMessage);
+        Assert.False(fixture.Engine.IsActive);
+        await fixture.AssertSessionCompleteAsync(1);
+    });
+
+    private sealed class BrokenPreview(IDataParser inner) : IDataParser, IParserDiagnostics
+    {
+        public long RejectedFrameCount => 0;
+        public string? LastError => null;
+        public ParseRecordLog Records => throw new InvalidOperationException("诊断读取异常");
+        public long ConsumedBytes => inner.ConsumedBytes;
+        public void Feed(byte[] data, int offset, int count) => inner.Feed(data, offset, count);
+        public void Feed(byte[] data, int offset, int count, DateTime at) => inner.Feed(data, offset, count, at);
+        public bool TryParse(out MagnetometerReading? reading) => inner.TryParse(out reading);
+        public void Reset() => inner.Reset();
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         public required DatabaseInitializer Database { get; init; }
@@ -697,6 +818,9 @@ public class StorageFaultAcquisitionTests
         public event EventHandler<bool>? ConnectionStateChanged;
         public bool IsConnected { get; private set; }
         public ConnectionConfig Config { get; } = new();
+        public int DisconnectCalls { get; private set; }
+        public bool FailDisconnectOnce { get; set; }
+        public void ChangeState(bool connected) { IsConnected = connected; ConnectionStateChanged?.Invoke(this, connected); }
         public TaskCompletionSource DisconnectEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseDisconnect { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task ConnectAsync(CancellationToken ct = default) { IsConnected = true; ConnectionStateChanged?.Invoke(this, true); return Task.CompletedTask; }
@@ -704,6 +828,7 @@ public class StorageFaultAcquisitionTests
         {
             DisconnectEntered.TrySetResult();
             await ReleaseDisconnect.Task.ConfigureAwait(false);
+            if (++DisconnectCalls == 1 && FailDisconnectOnce) throw new IOException("端口已被拔出");
             IsConnected = false;
             ConnectionStateChanged?.Invoke(this, false);
         }

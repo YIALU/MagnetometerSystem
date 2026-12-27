@@ -144,6 +144,27 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DisconnectAndStopReportEachPartialFrameBeforeAnotherBlockArrives()
+    {
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Engine.DiagnosticsChanged += () => { if (Engine.ParseErrors > 0) changed.TrySetResult(); };
+        using (var peer = await StartAsync("1,2,3\n4,5"u8.ToArray(), reconnect: true)) { }
+        using var again = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
+        await changed.Task.WaitAsync(Limit); // 新段还没有任何字节
+        var first = Assert.Single(Engine.DrainDiagnostics().Records, r => r.Detail.Contains("残帧"));
+        Assert.Equal(3, first.ByteCount);
+        Assert.Contains("3 字节", first.Detail);
+        await again.GetStream().WriteAsync("7,8,9\n10,1"u8.ToArray());
+        await WaitForBytesAsync(19);
+        await Engine.StopAsync().WaitAsync(Limit);
+        var second = Assert.Single(Engine.DrainDiagnostics().Records, r => r.Detail.Contains("残帧"));
+        Assert.Equal(4, second.ByteCount);
+        Assert.Contains("4 字节", second.Detail);
+        Assert.Equal(2, Engine.ParseErrors);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [7, 8, 9]]);
+    }
+
+    [Fact]
     public async Task QueuedHalfFrameCannotCrossAReconnectOrAManualRestart()
     {
         var recorder = new PausedRecorder();
@@ -304,6 +325,26 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         Assert.Equal(recorder.FailedSequence, recorder.Calls);
         var session = Assert.Single(await _storage.GetSessionsAsync());
         Assert.Equal([1d, 2, 3], Assert.Single(await _storage.GetReadingsAsync(session.Id)).ChannelValues);
+    }
+
+    [Fact]
+    public async Task ThrowingRecorderLocationCannotHideAppendFailureOrBreakCleanup()
+    {
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: new BrokenRecorder());
+        await WaitUntilAsync(() => !Engine.IsActive);
+        await Engine.StopAsync().WaitAsync(Limit);
+        var failure = Assert.IsType<AcquisitionFault>(Engine.ReceiveFault);
+        Assert.Equal(AcquisitionFaultSource.Recording, failure.Source);
+        Assert.Contains("追加失败", failure.Reason);
+        Assert.Equal(0, failure.ByteOffset);
+        Assert.Equal(0, Engine.SaveState.Accepted);
+        Assert.NotNull(Assert.Single(await _storage.GetSessionsAsync()).EndedAtUtc);
+    }
+
+    private sealed class BrokenRecorder : IBlockRecorder
+    {
+        public string Location => throw new IOException("路径不可读");
+        public ValueTask AppendAsync(ReceivedBlock block) => throw new IOException("追加失败");
     }
 
     private sealed class RejectAfterFirstFrame : IBlockRecorder

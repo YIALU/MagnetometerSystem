@@ -20,6 +20,49 @@ namespace MagnetometerSystem.App.Tests;
 
 public class ShutdownUpdateTests
 {
+    [Fact]
+    public Task AConnectionReportsOnlyItsActualDisconnection() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.DoesNotContain(fixture.Main.Events, e => e.Text == "已断开");
+        await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Single(fixture.Main.Events, e => e.Text == "已断开");
+    });
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(1000)]
+    public Task SaveStatusDistinguishesNormalBatchingFromSustainedOrLargeBacklogs(int count) => WpfTestHost.RunAsync(async () =>
+    {
+        var clock = new MagnetometerSystem.Tests.ManualClock();
+        await using var fixture = await Fixture.CreateAsync(clock);
+        var main = fixture.Main;
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        var turn = fixture.Database.WriteTurns.Turn;
+        await turn.WaitAsync();
+        try
+        {
+            fixture.Connection.Feed(string.Concat(Enumerable.Repeat("1,2,3\n", count)));
+            await WaitForAsync(() => main.SessionListVM.PendingReadingCount == count);
+            if (count == 1)
+            {
+                Assert.Equal("正常", main.SaveStateText);
+                Assert.Equal("自动保存中", main.SessionListVM.StorageStatus);
+                clock.Advance(TimeSpan.FromSeconds(1));
+            }
+            await WaitForAsync(() => main.SaveStateText == "写入中");
+            Assert.Equal("正在保存", main.SessionListVM.StorageStatus);
+            Assert.Equal(count, main.SessionListVM.PendingReadingCount);
+        }
+        finally { turn.Release(); }
+        await WaitForAsync(() => main.SessionListVM.PendingReadingCount == 0);
+        Assert.Equal("正常", main.SaveStateText);
+        await main.ConnectionVM.StopAcquisitionAsync();
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -402,6 +445,7 @@ public class ShutdownUpdateTests
 
     private sealed class Fixture : IAsyncDisposable
     {
+        public required DatabaseInitializer Database { get; init; }
         public required DataBus Bus { get; init; }
         public required MainViewModel Main { get; init; }
         public required MainWindow Window { get; init; }
@@ -415,7 +459,7 @@ public class ShutdownUpdateTests
         public string Status => ((TextBlock)Dialog.FindName("StatusText")).Text;
         public void ClickUpdate() => ((Button)Dialog.FindName("UpdateButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
-        public static async Task<Fixture> CreateAsync()
+        public static async Task<Fixture> CreateAsync(TimeProvider? clock = null)
         {
             string path = Path.Combine(Path.GetTempPath(), $"shutdown_{Guid.NewGuid():N}.db");
             var database = new DatabaseInitializer(path);
@@ -427,7 +471,7 @@ public class ShutdownUpdateTests
             var settings = new DelayedSettings();
             var updates = new RecordingUpdateService();
             var connection = new TestConnection();
-            var engine = new AcquisitionEngine(bus, storage);
+            var engine = new AcquisitionEngine(bus, storage, clock);
             var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles);
             var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles);
             var chart = new RealtimeChartViewModel(bus, new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(database));
@@ -446,7 +490,7 @@ public class ShutdownUpdateTests
             });
             return new Fixture
             {
-                Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
+                Database = database, Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
                 Connection = connection, Settings = settings, Updates = updates, DatabasePath = path,
                 PreviousMainWindow = previous,
             };
