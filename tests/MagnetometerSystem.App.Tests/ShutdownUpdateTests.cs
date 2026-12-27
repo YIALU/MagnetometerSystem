@@ -519,6 +519,7 @@ public partial class ShutdownUpdateTests
             var updates = new RecordingUpdateService();
             var connection = new TestConnection();
             var engine = new AcquisitionEngine(bus, storage, clock);
+            if (raw) dialogs ??= new FakeDialogService { ConfirmAnswer = true };
             var catalog = raw ? new RawRecordingCatalog(database) { Inspect = inspect ?? RawVolume.Inspect } : null;
             var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles, catalog, dialogs);
             var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles, dialogs, catalog);

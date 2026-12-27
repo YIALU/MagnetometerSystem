@@ -11,6 +11,30 @@ public class RawRecordingFileTests
 {
     private static RawSession Session() => new(Guid.NewGuid().ToString(), "测试", DateTime.UtcNow, "{}", 100);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MovingTheDatabaseTreeKeepsLocalAndExternalAttachments(bool external)
+    {
+        using var tree = new Scratch();
+        using var outside = new Scratch();
+        using var moved = new Scratch();
+        var session = Session();
+        var file = tree.Catalog.Create(external ? outside.Root : null);
+        await file.PrepareAsync(session);
+        await file.AppendAsync(new(1, 1, session.StartedUtc, [0x00, 0xFF]));
+        file.EndWriting();
+        await file.CloseAsync(new(2, 0, 0, 0, "测试", null));
+        Directory.Move(tree.Root, moved.Root);
+        var item = moved.Catalog.Lookup(session.Id);
+        Assert.Equal("完整", item.State);
+        Assert.StartsWith(external ? outside.Root : moved.Root, item.Directory);
+        Assert.Equal(new byte[] { 0x00, 0xFF }, File.ReadAllBytes(Path.Combine(item.Directory!, "rx-0001.bin")));
+        var registered = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllBytes(
+            Path.Combine(moved.Catalog.CatalogDirectory, session.Id + ".json")))!;
+        Assert.Equal(external, Path.IsPathFullyQualified(registered.Directory!));
+    }
+
     [Fact]
     public async Task OccupiedSegmentIsNeverOverwritten()
     {
@@ -70,6 +94,9 @@ public class RawRecordingFileTests
         }
         finally { await file.CloseAsync(new(262144, 0, 0, 0, "正常停止", null)); }
         var index = File.ReadAllBytes(Path.Combine(file.Location, "blocks.idx"));
+        Assert.Equal("完整", directory.Catalog.Lookup(session.Id).State);
+        File.WriteAllBytes(Path.Combine(file.Location, "blocks.idx"), index[..^1]);
+        Assert.Equal("不完整", directory.Catalog.Lookup(session.Id).State);
         var row = index[^BlockRow.Size..];
         Assert.Equal(BlockKind.Stop, BlockRow.Read(row).Kind);
         Assert.Throws<InvalidDataException>(() => BlockRow.Read(row[..^1]));

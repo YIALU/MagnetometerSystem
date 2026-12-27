@@ -64,7 +64,8 @@ public sealed record RawVolume(long Available, DriveType Type, string Format)
 
 public sealed record RawAttachment(string Id, string? Directory, string State, long Size = 0);
 internal sealed record RawManifest(int Version, string Id, string Name, DateTime StartedUtc, double SampleRate,
-    string TimeRule, string State, RawProgress Progress, RawEnd? End);
+    string TimeRule, string State, RawProgress Progress, RawEnd? End,
+    long BlockIndexBytes, long FrameIndexBytes, long ProtocolBytes);
 
 /// <summary>登记留在实际数据库旁。只保存关联，不改 SQLite；删除会话不会删除登记和报文。</summary>
 public sealed class RawRecordingCatalog(DatabaseInitializer database)
@@ -130,9 +131,18 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
             throw new InvalidDataException("原始报文版本或会话编号不匹配");
         string state = manifest.State;
         long size = 0;
-        if (!File.Exists(Path.Combine(directory, "blocks.idx")) || !File.Exists(Path.Combine(directory, "frames.idx")) ||
-            !File.Exists(Path.Combine(directory, "protocol.json")))
-            state = "不完整";
+        // 列表只做轻量的完整性检查。逐块重新校验原文和恢复连续前缀留给离线读取。
+        if (state == "完整")
+        {
+            bool Matches(string name, long expected)
+            {
+                var info = new FileInfo(Path.Combine(directory, name));
+                return info.Exists && expected > 0 && info.Length == expected;
+            }
+            if (!Matches("blocks.idx", manifest.BlockIndexBytes) ||
+                !Matches("frames.idx", manifest.FrameIndexBytes) ||
+                !Matches("protocol.json", manifest.ProtocolBytes)) state = "不完整";
+        }
         long bytes = 0, segments = 0;
         foreach (var info in new DirectoryInfo(directory).EnumerateFiles())
         {

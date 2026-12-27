@@ -24,7 +24,7 @@ public sealed partial class RawFileRecorder : IRawRecording
     private FileStream _blocks = null!, _frames = null!;
     private FileStream? _rx;
     private readonly List<(string Path, long Bytes)> _segments = [];
-    private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes, _manifestBytes;
+    private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes, _manifestBytes, _blockBytes;
     private volatile bool _failed, _flushing;
     private readonly ConcurrentBag<Task> _abandoned = [];
     internal TimeSpan IoTimeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -112,7 +112,8 @@ public sealed partial class RawFileRecorder : IRawRecording
     {
         var manifest = new RawManifest(RawIndex.Version, _session.Id, _session.Name, _session.StartedUtc,
             _session.SampleRate, _session.TimeRule,
-            state, Progress with { Directory = ".", Complete = state == "完整" }, end);
+            state, Progress with { Directory = ".", Complete = state == "完整" }, end,
+            _blockBytes, _frameBytes, _metaBytes);
         var json = JsonSerializer.SerializeToUtf8Bytes(manifest);
         RawRecordingCatalog.Save(PathOf("manifest.json"), json, replace, () => _abandoned.IsEmpty);
         _manifestBytes = json.Length;
@@ -288,6 +289,7 @@ public sealed partial class RawFileRecorder : IRawRecording
                         Progress.Segment, end.Fault?.ByteOffset ?? Progress.Written, Status: end.Fault == null ? 0 : (int)end.Fault.Source + 1));
                     _blocks.Flush(true);
                 }
+                _blockBytes = _blocks.Position;
                 RefreshSize();
                 Release();
                 if (!_abandoned.IsEmpty) return;
