@@ -80,6 +80,11 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     }
 
     /// <inheritdoc />
+    public DateTime? GetSessionStartUtc(string sessionId)
+    {
+        lock (_activeSessions) return _activeSessions.GetValueOrDefault(sessionId)?.Clock.StartedUtc;
+    }
+
     public async Task<string> StartSessionAsync(string name, SensorConfig sensorConfig, ConnectionConfig connectionConfig)
     {
         var sessionId = Guid.NewGuid().ToString();

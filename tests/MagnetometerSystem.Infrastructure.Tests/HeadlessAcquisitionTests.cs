@@ -13,7 +13,7 @@ using MagnetometerSystem.Tests;
 namespace MagnetometerSystem.Infrastructure.Tests;
 
 /// <summary>不用界面，直接从真实 TCP 对端送入字节，按接纳顺序和 SQLite 自增 ID 分别核对。</summary>
-public sealed class HeadlessAcquisitionTests : IAsyncLifetime
+public sealed partial class HeadlessAcquisitionTests : IAsyncLifetime
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
     private readonly string _directory = Path.Combine(Path.GetTempPath(), $"headless-{Guid.NewGuid():N}");

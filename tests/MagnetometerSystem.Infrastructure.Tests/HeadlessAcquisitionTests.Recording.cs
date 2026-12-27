@@ -1,0 +1,325 @@
+using System.Diagnostics;
+using System.IO.Hashing;
+using System.Net;
+using System.Text.Json;
+using Dapper;
+using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Core.Communication;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Recording;
+using Xunit.Abstractions;
+
+namespace MagnetometerSystem.Infrastructure.Tests;
+
+[Collection(ExclusiveTests.Name)]
+public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
+{
+    private RawRecordingCatalog Catalog => new(_database);
+
+    private static List<BlockRow> Blocks(string directory, string id)
+    {
+        var bytes = File.ReadAllBytes(Path.Combine(directory, "blocks.idx"));
+        Assert.Equal(RawIndex.Header("MSB1", Guid.Parse(id)), bytes[..RawIndex.HeaderSize]);
+        var rows = new List<BlockRow>();
+        long sequence = 0, elapsed = 0;
+        for (int at = RawIndex.HeaderSize; at < bytes.Length; at += BlockRow.Size)
+        {
+            var row = BlockRow.Read(bytes.AsSpan(at, BlockRow.Size));
+            rows.Add(row);
+            if (row.Kind != BlockKind.Data) continue;
+            Assert.Equal(++sequence, row.Sequence);
+            Assert.True(elapsed <= row.ElapsedTicks);
+            elapsed = row.ElapsedTicks;
+            var rx = File.ReadAllBytes(Path.Combine(directory, $"rx-{row.Segment:D4}.bin"));
+            Assert.Equal(Crc32.HashToUInt32(rx.AsSpan((int)row.Offset, row.Count)), row.Checksum);
+        }
+        Assert.Equal(BlockKind.Stop, rows[^1].Kind);
+        return rows;
+    }
+
+    private static List<RawFrame> Frames(string directory, string id)
+    {
+        var bytes = File.ReadAllBytes(Path.Combine(directory, "frames.idx"));
+        Assert.Equal(RawIndex.Header("MSF1", Guid.Parse(id)), bytes[..RawIndex.HeaderSize]);
+        var result = new List<RawFrame>();
+        for (int at = RawIndex.HeaderSize; at < bytes.Length;)
+        {
+            int size = BitConverter.ToInt32(bytes, at + 4);
+            Assert.True(size >= 40 && RawIndex.Verified(bytes.AsSpan(at, size)));
+            result.Add(new((RawFrameKind)BitConverter.ToInt32(bytes, at), BitConverter.ToInt64(bytes, at + 8),
+                BitConverter.ToInt64(bytes, at + 16), BitConverter.ToInt32(bytes, at + 32),
+                BitConverter.ToInt64(bytes, at + 24), System.Text.Encoding.UTF8.GetString(bytes, at + 36, size - 40)));
+            at += size;
+        }
+        return result;
+    }
+
+    [Theory]
+    [InlineData(1, 0, 100)]
+    [InlineData(0.1, 0, 10)]
+    [InlineData(0.1, -2, 8)]
+    public async Task RxIsIdenticalWithDifferentFrozenScales(double scale, double offset, double x)
+    {
+        var file = Catalog.Create();
+        var protocol = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        protocol.FieldMappings[0].Scale = scale;
+        protocol.FieldMappings[0].Offset = offset;
+        var bytes = "00100.00,2,3\r\n"u8.ToArray();
+        using var peer = await StartAsync(bytes, protocol, file);
+        protocol.FieldMappings[0].Scale = -1;
+        await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
+        Assert.Equal(bytes.Length, file.Progress.Written);
+        await WaitUntilAsync(() => file.Progress.Flushed == bytes.Length);
+        await Engine.StopAsync().WaitAsync(Limit);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [[x, 2, 3]]);
+        Assert.True(file.Progress.Complete);
+        Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin")));
+        var snapshot = ProtocolConfig.FromJson(File.ReadAllText(Path.Combine(file.Location, "protocol.json")));
+        Assert.Equal(scale, snapshot!.FieldMappings[0].Scale);
+        Assert.Equal(14, Assert.Single(Frames(file.Location, session.Id)).Length);
+        Assert.Equal(14, Blocks(file.Location, session.Id).Sum(b => b.Count));
+        Assert.Matches(@"^\d{8}-\d{6}_" + session.Id, Path.GetFileName(file.Location));
+        var path = Path.Combine(Catalog.CatalogDirectory, session.Id + ".json");
+        var item = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllText(path))!;
+        Assert.False(Path.IsPathRooted(item.Directory));
+        Assert.Equal(file.Location, Catalog.Lookup(session.Id).Directory);
+        await _storage.DeleteSessionAsync(session.Id);
+        Assert.Equal("完整", Catalog.Lookup(session.Id).State);
+        var moved = file.Location + "-moved";
+        Directory.Move(file.Location, moved);
+        Assert.Equal("路径或清单失效", Catalog.Lookup(session.Id).State);
+        Assert.Throws<InvalidDataException>(() => Catalog.Relink(Guid.NewGuid().ToString(), moved));
+        Assert.Equal(moved, Catalog.Relink(session.Id, moved).Directory);
+    }
+
+    [Fact]
+    public async Task SlowParserDoesNotBlockFileOrJoinFramesAcrossTcpReconnect()
+    {
+        var file = Catalog.Create();
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _bus.ReadingReceived += _ => { entered.TrySetResult(); release.Wait(Limit + Limit); };
+        var first = "1,2,3\n4,5,"u8.ToArray();
+        var second = "6\n#test\n7,8,9\n10,"u8.ToArray();
+        var start = _time.UtcNow;
+        try
+        {
+            using (var peer = await StartAsync(first, recorder: file, reconnect: true))
+                await entered.Task.WaitAsync(Limit);
+            using var again = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
+            _time.Advance(TimeSpan.FromSeconds(2));
+            _time.Jump(TimeSpan.FromHours(-8));
+            await again.GetStream().WriteAsync(second);
+            await WaitUntilAsync(() => file.Progress.Flushed == first.Length + second.Length);
+            Assert.Single(_accepted);
+            Assert.Equal(first, File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin")));
+            Assert.Equal(second, File.ReadAllBytes(Path.Combine(file.Location, "rx-0002.bin")));
+        }
+        finally { release.Set(); }
+        await Engine.StopAsync().WaitAsync(Limit);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [[1, 2, 3], [7, 8, 9]]);
+        var rows = Blocks(file.Location, session.Id);
+        Assert.Equal(2, rows.Count(r => r.Kind == BlockKind.Begin));
+        Assert.Equal(2, rows.Count(r => r.Kind == BlockKind.End));
+        Assert.Equal(TimeSpan.FromHours(-8).Ticks, Assert.Single(rows, r => r.Kind == BlockKind.ClockJump).ElapsedTicks);
+        Assert.Equal(start.AddSeconds(2).Ticks, rows.Last(r => r.Kind == BlockKind.Data).UtcTicks);
+        Assert.Equal(new[] { RawFrameKind.Accepted, RawFrameKind.Partial, RawFrameKind.Rejected, RawFrameKind.Skipped,
+            RawFrameKind.Accepted, RawFrameKind.Partial }, Frames(file.Location, session.Id).Select(f => f.Kind));
+        var last = Frames(file.Location, session.Id)[4];
+        Assert.Equal(new RawFrame(RawFrameKind.Accepted, 2, 8, 6, 2, ""), last);
+    }
+
+    [Fact]
+    public async Task NoValidReadingsStillPreservesRxAndDoesNotCopyTx()
+    {
+        var file = Catalog.Create();
+        var bytes = "$ack\n$err\n1,,3\r\nnoise\n4,5"u8.ToArray();
+        using var peer = await StartAsync(bytes, recorder: file);
+        await _bus.CurrentConnection!.SendAsync("command"u8.ToArray());
+        var tx = new byte[7];
+        await peer.GetStream().ReadExactlyAsync(tx).AsTask().WaitAsync(Limit);
+        Assert.Equal("command"u8.ToArray(), tx);
+        await Engine.StopAsync().WaitAsync(Limit);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, []);
+        Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin")));
+        var frames = Frames(file.Location, session.Id);
+        Assert.Equal(RawFrameKind.Partial, frames[^1].Kind);
+        Assert.Equal(bytes.Length, frames.Sum(f => f.Length));
+    }
+
+    [Theory]
+    [InlineData("rx")]
+    [InlineData("index")]
+    [InlineData("flush")]
+    [InlineData("frames")]
+    public async Task IoFailureStopsAndProtectsAcceptedPrefix(string operation)
+    {
+        var file = Catalog.Create();
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+        await WaitUntilAsync(() => Engine.SaveState.Accepted == 1 && file.Progress.Flushed == 6);
+        file.BeforeIo = step =>
+        {
+            if (step == operation) throw operation == "rx"
+                ? new UnauthorizedAccessException("权限被拒绝") : new IOException("空间已用尽");
+        };
+        await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
+        if (operation == "frames")
+        {
+            await WaitForBytesAsync(12);
+            await Engine.StopAsync().WaitAsync(Limit);
+        }
+        await WaitUntilAsync(() => !Engine.IsActive);
+        Assert.Equal(AcquisitionFaultSource.Recording, Engine.ReceiveFault?.Source);
+        Assert.Equal(file.Location, Engine.ReceiveFault?.Location);
+        Assert.Equal(operation is "rx" or "index" ? 1 : 2, Engine.SaveState.Accepted);
+        Assert.Equal(Engine.SaveState.Accepted, Engine.SaveState.Saved);
+        Assert.False(file.Progress.Complete);
+        Assert.Equal(operation == "frames" ? 12 : 6, file.Progress.Flushed);
+        Assert.NotEqual("完整", Catalog.Lookup(Assert.Single(await _storage.GetSessionsAsync()).Id).State);
+    }
+
+    [Fact]
+    public async Task StuckDriveIsIsolatedAndLateReturnCannotPublishBytes()
+    {
+        var file = Catalog.Create();
+        using var release = new ManualResetEventSlim();
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        file.BeforeIo = step =>
+        {
+            if (step != "rx") return;
+            release.Wait(Limit + Limit);
+            returned.TrySetResult();
+        };
+        file.IoTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+            await WaitUntilAsync(() => !Engine.IsActive);
+            Assert.Contains("未完成", Engine.ReceiveFault!.Reason);
+            Assert.Equal(0, Engine.SaveState.Accepted);
+        }
+        finally { release.Set(); }
+        await returned.Task.WaitAsync(Limit);
+        await file.Released.WaitAsync(Limit);
+        Assert.False(file.Progress.Complete);
+        Assert.Equal(0, file.Progress.Written);
+    }
+
+    [Fact]
+    public async Task LowSpaceBeforeConnectingBlocksDeviceAndMidstreamStopsRecording()
+    {
+        long available = RawVolume.StopBytes - 1;
+        var catalog = new RawRecordingCatalog(_database)
+        {
+            Inspect = _ => new(Interlocked.Read(ref available), DriveType.Removable, "FAT32")
+        };
+        var config = new ConnectionConfig { Type = ConnectionType.Tcp, IpAddress = "127.0.0.1",
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port, AutoReconnect = false };
+        await Assert.ThrowsAsync<RawRecordingException>(() => Engine.StartAsync(new ConnectionFactory(),
+            config, ProtocolConfig.CreateDefaultAsciiTriaxial(), 100, catalog.Create()));
+        Assert.False(_listener.Pending());
+        Assert.False(Engine.IsActive);
+        Assert.Contains("空间不足", Engine.ReceiveFault!.Reason);
+        Interlocked.Exchange(ref available, RawVolume.WarnBytes - 1);
+        var volume = await catalog.CheckAsync(catalog.DefaultDirectory);
+        Assert.Contains("4 GB", volume.Warning(1000, 500, 1000));
+        Assert.Contains("分钟", volume.Warning(1000, 500, 1000));
+        var file = catalog.Create();
+        file.SpaceInterval = TimeSpan.Zero;
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+        await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
+        Assert.Contains("空间即将不足", file.Progress.Warning);
+        Interlocked.Exchange(ref available, RawVolume.StopBytes - 1);
+        await WaitUntilAsync(() => !Engine.IsActive);
+        Assert.True(file.Progress.LowSpace);
+        Assert.Equal(AcquisitionFaultSource.Recording, Engine.ReceiveFault?.Source);
+    }
+
+    [Fact]
+    public async Task DatabaseFailureDrainsFileOnceAndRetryLeavesItUntouched()
+    {
+        var file = Catalog.Create();
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+        await WaitUntilAsync(() => Engine.SaveState.Saved == 1);
+        using var db = SqliteConnections.Open(_database.ConnectionString);
+        await db.ExecuteAsync("CREATE TRIGGER fail_live BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turn = _database.WriteTurns.Turn;
+        await turn.WaitAsync();
+        try
+        {
+            await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
+            await WaitUntilAsync(() => _storage.WriteStatus.PendingReadings == 1);
+            file.BeforeIo = step =>
+            {
+                if (step != "rx") return;
+                entered.TrySetResult();
+                release.Wait(Limit + Limit);
+            };
+            await peer.GetStream().WriteAsync("7,8,9\n"u8.ToArray());
+            await entered.Task.WaitAsync(Limit);
+        }
+        finally { turn.Release(); }
+        try { await WaitUntilAsync(() => Engine.IsStoppedUnsaved && !Engine.SaveState.Recording); }
+        finally { release.Set(); }
+        await Assert.ThrowsAsync<IOException>(() => Engine.StopAsync().WaitAsync(Limit));
+        Assert.Equal(6, Engine.UnacceptedBytes);
+        Assert.Equal(18, file.Progress.Flushed);
+        Assert.True(file.Progress.Complete);
+        var contents = Directory.GetFiles(file.Location).ToDictionary(p => p, File.ReadAllBytes);
+        Assert.Equal("1,2,3\n4,5,6\n7,8,9\n"u8.ToArray(), contents[Path.Combine(file.Location, "rx-0001.bin")]);
+        await db.ExecuteAsync("DROP TRIGGER fail_live;");
+        await Engine.RetryAsync().WaitAsync(Limit);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
+        foreach (var (path, before) in contents) Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
+    [Theory]
+    [InlineData(100, false)]
+    [InlineData(100, true)]
+    [InlineData(1000, false)]
+    [InlineData(1000, true)]
+    public async Task PacedTcpThroughput(int rate, bool enabled)
+    {
+        var file = Catalog.Create(enabled: enabled);
+        byte[] line = "00100.00,2,3\r\n"u8.ToArray();
+        using var peer = await StartAsync(line, recorder: file);
+        await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
+        using var process = Process.GetCurrentProcess();
+        var cpu = process.TotalProcessorTime;
+        long peakRx = 0, peakRows = 0, peakRam = 0;
+        var clock = Stopwatch.StartNew();
+        const int seconds = 5;
+        int count = rate * seconds;
+        for (int sent = 1; sent <= count;)
+        {
+            int due = Math.Min(count, (int)(clock.Elapsed.TotalSeconds * rate));
+            if (due < sent) { await Task.Delay(1); continue; }
+            while (sent <= due) { await peer.GetStream().WriteAsync(line); sent++; }
+            peakRx = Math.Max(peakRx, enabled ? Engine.ReceivedBytes - file.Progress.Written : 0);
+            peakRows = Math.Max(peakRows, Engine.SaveState.Pending);
+            peakRam = Math.Max(peakRam, Environment.WorkingSet);
+        }
+        await WaitForBytesAsync((count + 1) * line.Length);
+        var stop = Stopwatch.StartNew();
+        await Engine.StopAsync().WaitAsync(Limit);
+        stop.Stop();
+        var elapsed = clock.Elapsed.TotalSeconds;
+        double cpuPercent = (process.TotalProcessorTime - cpu).TotalSeconds / elapsed * 100;
+        Assert.Equal(count + 1, Engine.SaveState.Saved);
+        Assert.Null(Engine.ReceiveFault);
+        Assert.Equal(enabled, file.Progress.Complete);
+        Assert.Equal(enabled ? (count + 1) * line.Length : 0, file.Progress.Flushed);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        Assert.Equal(enabled ? "完整" : "未开启", Catalog.Lookup(session.Id).State);
+        output.WriteLine($"RAW-BENCH rate={rate} enabled={enabled} received={count + 1} rows/s={count / elapsed:F1} " +
+            $"cpuOneCore={cpuPercent:F1}% peakPendingBytes={peakRx} peakPendingRows={peakRows} " +
+            $"peakRssMiB={peakRam / 1048576.0:F1} stopMs={stop.Elapsed.TotalMilliseconds:F1} " +
+            $"fileBytes={(enabled ? Directory.GetFiles(file.Location).Sum(path => new FileInfo(path).Length) : 0)}");
+    }
+}

@@ -48,7 +48,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             _afterLineEnd = _ringBuffer.Peek(_ringBuffer.Count - 1) == _lineEnd;
             _discardingLine = !_afterLineEnd;
             _remainingHeaderLines = 0;
-            Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未处理的数据");
+            Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未处理的数据", offset: ConsumedBytes);
             _ringBuffer.Skip(_ringBuffer.Count);
             Reject("接收缓冲区溢出，已丢弃未处理的数据");
         }
@@ -64,7 +64,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             if (_discardingLine)
             {
                 int rest = end < 0 ? _ringBuffer.Count : end + 1;
-                Records.Skipped(rest, "超长行的剩余部分，丢弃");
+                Records.Skipped(rest, "超长行的剩余部分，丢弃", offset: ConsumedBytes);
                 _ringBuffer.Skip(rest);
                 if (end < 0) return false;
                 _discardingLine = false;
@@ -81,8 +81,8 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             var bytes = _ringBuffer.ReadBytes(end + 1);
             _afterLineEnd = true;
             var line = Encoding.ASCII.GetString(bytes).Trim('\r', '\n', ' ');
-            if (_remainingHeaderLines > 0) { _remainingHeaderLines--; Records.Skipped(bytes.Length, "跳过表头行"); continue; }
-            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("//")) { Records.Skipped(bytes.Length, "跳过空行 / 注释行"); continue; }
+            if (_remainingHeaderLines > 0) { _remainingHeaderLines--; Records.Skipped(bytes.Length, "跳过表头行", offset: ConsumedBytes - bytes.Length); continue; }
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("//")) { Records.Skipped(bytes.Length, "跳过空行 / 注释行", offset: ConsumedBytes - bytes.Length); continue; }
             var parts = SplitColumns(line);
             var values = new double[_config.FieldMappings.Count > 0 ? _config.FieldMappings.Count : parts.Length];
             string? problem = values.Length > 0 ? null : "没有可解析的字段";
@@ -106,7 +106,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             if (problem != null)
             {
                 Reject($"ASCII 报文{problem}，整帧已丢弃");
-                Records.Rejected(bytes.Length, problem, bytes, hex: false);
+                Records.Rejected(bytes.Length, problem, bytes, hex: false, offset: ConsumedBytes - bytes.Length);
                 continue;
             }
             Records.Accepted(bytes.Length, values.Length, bytes, hex: false);
@@ -169,7 +169,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         for (int i = 0; i < preview.Length; i++) preview[i] = _ringBuffer.Peek(i);
         var problem = $"单行超过 {MaxLineLength} 字节";
         Reject($"ASCII 报文{problem}，整行已丢弃");
-        Records.Rejected(length, problem, preview, hex: false);
+        Records.Rejected(length, problem, preview, hex: false, offset: ConsumedBytes);
         _ringBuffer.Skip(length);
         _discardingLine = end < 0;
         _afterLineEnd = !_discardingLine;

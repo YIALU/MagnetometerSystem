@@ -6,20 +6,23 @@ namespace MagnetometerSystem.Core.Acquisition;
 /// <summary>序号在一个会话内连续；连接段从 1 开始。数据归采集引擎所有。</summary>
 public readonly record struct ReceivedBlock
 {
-    internal ReceivedBlock(long sequence, long segment, DateTime receivedAtUtc, byte[] data) =>
-        (Sequence, Segment, ReceivedAtUtc, Bytes) = (sequence, segment, receivedAtUtc, data);
+    public ReceivedBlock(long sequence, long segment, DateTime receivedAtUtc, byte[] data, long elapsedTicks = 0) =>
+        (Sequence, Segment, ReceivedAtUtc, Bytes, ElapsedTicks) = (sequence, segment, receivedAtUtc, data, elapsedTicks);
 
     public long Sequence { get; }
     public long Segment { get; }
     public DateTime ReceivedAtUtc { get; }
+    public long ElapsedTicks { get; }
     public ReadOnlyMemory<byte> Data => Bytes;
     internal byte[] Bytes { get; }
 }
 
-/// <summary>记录环节先于解析。追加成功后才能消费该块；本版本尚未接入文件实现。</summary>
+/// <summary>记录环节先于解析。追加成功后才能消费该块。</summary>
 public interface IBlockRecorder
 {
     string Location { get; }
+    bool Enabled => true;
+    Task PrepareAsync(RawSession session) => Task.CompletedTask;
     ValueTask AppendAsync(ReceivedBlock block);
 }
 
@@ -72,13 +75,39 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
 
     // 段尾跟在最后一个已入队的块后面，序号 0 只供队列内部使用。空段不占位置，
     // 每个数据块至多带一个标记，所需的通道槽已计入每块固定开销。移交的尾块随队列结束收尾。
-    public void EndSegment(long segment)
+    public void EndSegment(long segment, ReceivedBlock? boundary = null)
     {
         lock (_gate)
         {
-            if (!_hasSegmentData || _inFlight != null) return;
+            if (_inFlight != null || (!_hasSegmentData && boundary == null)) return;
             _hasSegmentData = false;
-            _blocks.Writer.TryWrite(new ReceivedBlock(0, segment, default, []));
+            _blocks.Writer.TryWrite(boundary ?? new ReceivedBlock(0, segment, default, []));
+        }
+    }
+
+    // 不等首块。写入期间新到的同段数据组成下一批，限制有效字节和批次元数据。
+    public async IAsyncEnumerable<IReadOnlyList<ReceivedBlock>> ReadBatchesAsync()
+    {
+        await foreach (var first in ReadAllAsync().ConfigureAwait(false))
+        {
+            var batch = new List<ReceivedBlock> { first };
+            int bytes = first.Data.Length;
+            if (first.Sequence > 0)
+            {
+                lock (_gate)
+                {
+                    while (batch.Count < 4096 && _blocks.Reader.TryPeek(out var next) &&
+                        next.Sequence > 0 && next.Segment == first.Segment && bytes + next.Data.Length <= 256 * 1024)
+                    {
+                        if (!_blocks.Reader.TryRead(out next)) break;
+                        batch.Add(next);
+                        bytes += next.Data.Length;
+                        _bytes -= next.Data.Length + BlockOverhead;
+                    }
+                    if (batch.Count > 1) Monitor.Pulse(_gate);
+                }
+            }
+            yield return batch;
         }
     }
 
