@@ -154,9 +154,10 @@ public class LiveChainContinuityTests
             using (var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3)))
             {
                 // 断开前留下半帧：重连后必须丢弃，不能和新连接的首帧拼成一条错误读数。
-                var tail = Encoding.ASCII.GetBytes("9999,88");
-                await peer.GetStream().WriteAsync(Frames(0, 3).Concat(tail).ToArray());
-                await WaitForAsync(() => vm.ParsedReadingCount == 3);
+                var firstSegment = Frames(0, 3).Concat("9999,"u8.ToArray()).ToArray();
+                await peer.GetStream().WriteAsync(firstSegment);
+                // 等到半帧也实际送达，不能只凭前三条已解析就断开。
+                await WaitForAsync(() => vm.ReceivedByteCount == firstSegment.Length && vm.ParsedReadingCount == 3);
                 firstSession = Assert.IsType<string>(sessions.ActiveSessionId);
                 accept = listener.AcceptTcpClientAsync();
             } // 对端关闭连接，程序进入自动重连。
@@ -165,7 +166,8 @@ public class LiveChainContinuityTests
             {
                 await WaitForAsync(() => vm.IsConnected, TimeSpan.FromSeconds(5));
                 Assert.Equal(firstSession, sessions.ActiveSessionId); // 自动重连不新建会话。
-                await peer.GetStream().WriteAsync(Frames(3, 6));
+                // 前三个字段恰好能和上段残片拼成一条貌似合法的读数。
+                await peer.GetStream().WriteAsync("88,77,66\n"u8.ToArray().Concat(Frames(3, 6)).ToArray());
                 await WaitForAsync(() => vm.ParsedReadingCount == 6);
             }
             await vm.StopAcquisitionAsync();
