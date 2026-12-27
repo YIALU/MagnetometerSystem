@@ -82,15 +82,21 @@ public static class CommandDefinition
 
     /// <summary>
     /// 标签是数字，但与数值不相等。v0.6.46 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0，这时分不清要发哪一个。
-    /// 数值相等只是写法不同（05、5.0）的不算。
+    /// 数值相等只是写法不同（05、5.0）的不算；不是普通写法的（+5、5e+0）不在这里判断，选中发送时按 <see cref="FindUnusualNotation"/> 拦住。
     /// </summary>
-    internal static bool IsAnotherNumber(string label, long value) => IsNumber(label)
-        && !(decimal.TryParse(label, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number == value);
+    internal static bool IsAnotherNumber(string label, long value) =>
+        IsNumber(label) && FindUnusualNotation(label) < 0 && !IsSameNumber(label, value);
 
     internal static bool IsNumber(string label) => double.TryParse(label, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
 
-    /// <summary>文本是数字，并且与数值相等（写法可以不同）。</summary>
-    public static bool IsSameNumber(string text, long value) => IsNumber(text) && !IsAnotherNumber(text, value);
+    /// <summary>
+    /// 文本与整数精确相等。只接受可选负号、数字、可选的全零小数（5、05、5.0、-3），不经过浮点或 decimal，
+    /// 以免 1e-35 舍入成 0、4.999…9 舍入成 5。
+    /// </summary>
+    public static bool IsSameNumber(string text, long value) => IntegerNumber.Match(text) is { Success: true } match
+        && long.TryParse(match.Groups[1].ValueSpan, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) && number == value;
+
+    private static readonly Regex IntegerNumber = new(@"\A(-?[0-9]+)(\.0+)?\z", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// 普通写法的数字：可选负号、数字、可选小数部分（05、5.0、-3）。返回第一个不符合的字符的位置，全部符合时为 -1。
