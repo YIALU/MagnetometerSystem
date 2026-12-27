@@ -446,10 +446,27 @@ public class AcquisitionClockTests(ITestOutputHelper output)
         parser.Feed("3\n"u8.ToArray(), 0, 2, t);
         Assert.True(parser.TryParse(out var reading));
         Assert.Equal([3d], reading!.ChannelValues);
-        Assert.Equal(t, reading.TimestampUtc);
+        Assert.Equal(t.AddTicks(1), reading.TimestampUtc); // 自动重连仍是同一会话
         Assert.Equal(2, parser.ConsumedBytes);
         Assert.Equal(1, parser.RejectedFrameCount);
         Assert.Contains(parser.Records.Drain(), r => r.Outcome == ParseOutcome.Rejected);
+    }
+
+    [Fact]
+    public void ClockGoingBackAcrossAnUnfinishedSegmentStillUsesTheActualBlockTimes()
+    {
+        var parser = new ConfigurableAsciiParser(new ProtocolConfig());
+        var t = _system.UtcNow;
+        parser.Feed("1\n2\n"u8.ToArray(), 0, 4, t);
+        Assert.True(parser.TryParse(out _));
+        Assert.True(parser.TryParse(out _));
+        parser.Feed("3"u8.ToArray(), 0, 1, t.AddMilliseconds(500));
+        Assert.False(parser.TryParse(out _));
+        parser.Reset();
+        parser.Feed("4\n"u8.ToArray(), 0, 2, t);
+        Assert.True(parser.TryParse(out var reading));
+        Assert.Equal([4d], reading!.ChannelValues);
+        Assert.Equal(t, reading.TimestampUtc);
     }
 
     [Theory]

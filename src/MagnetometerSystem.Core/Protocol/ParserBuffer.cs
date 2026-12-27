@@ -73,10 +73,10 @@ internal sealed class ParserBuffer(int capacity)
 
     public void Reset()
     {
+        // 同一会话重连只切断字节流。段尾残片也可能来自新的块，先计入它的对时变化。
         _bytes.Clear();
-        _blocks.Clear();
+        Advance();
         _written = 0;
-        _current = default;
-        _lastReadingUtc = null;
+        _current = (0, LastByteUtc);
     }
 }

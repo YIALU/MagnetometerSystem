@@ -171,15 +171,17 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         var original = Assert.Single(await _storage.GetSessionsAsync());
         Assert.Equal(id, original.Id);
         await CheckRowsAsync(original, [[1, 2, 3], [7, 8, 9]]);
+        // 两段都在同一次时钟采样内，序号增量跨段连续，手动重开才清零。
+        Assert.Equal(new[] { _time.UtcNow, _time.UtcNow.AddTicks(1) }, _accepted.Select(r => r.TimestampUtc));
 
         _accepted.Clear();
-        _time.Advance(TimeSpan.FromMinutes(1));
         using var fresh = await StartAsync("12\n13,14,15\n"u8.ToArray());
         await Engine.StopAsync().WaitAsync(Limit);
         var sessions = await _storage.GetSessionsAsync();
         Assert.Equal(2, sessions.Count);
         Assert.Equal(2, sessions.Single(s => s.Id == id).TotalReadings);
         await CheckRowsAsync(sessions.Single(s => s.Id != id), [[13, 14, 15]]);
+        Assert.Equal(_time.UtcNow, Assert.Single(_accepted).TimestampUtc);
         Assert.Equal(2, _ended);
         Assert.Equal(2, _stopped);
     }

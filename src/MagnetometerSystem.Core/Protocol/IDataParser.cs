@@ -32,7 +32,7 @@ public interface IDataParser
     bool TryParse(out MagnetometerReading? reading);
 
     /// <summary>
-    /// 开始新段，清空残帧、接收时间和字节位置，保留累计诊断。
+    /// 开始新段，清空残帧和字节位置，保留本次会话的时间顺序与累计诊断。新会话使用新解析器。
     /// </summary>
     void Reset();
 }
