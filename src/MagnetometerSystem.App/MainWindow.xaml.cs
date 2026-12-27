@@ -43,10 +43,10 @@ public partial class MainWindow : Window
             // 即使保存同步完成，也必须等本次 Closing 事件返回后再关闭。
             await Dispatcher.InvokeAsync(Close);
         }
-        catch (MagnetometerSystem.Core.Acquisition.RawRecordingException ex)
+        catch (MagnetometerSystem.Core.Acquisition.RawRecordingException)
         {
             // 主窗口的报文故障提醒已经排入 Dispatcher。保留窗口，不再弹第二次。
-            Log.Error(ex, "退出时原始报文收尾失败");
+            Log.Error("退出时原始报文收尾失败");
         }
         catch (Exception ex)
         {

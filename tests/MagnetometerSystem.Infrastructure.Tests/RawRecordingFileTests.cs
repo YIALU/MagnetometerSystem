@@ -20,6 +20,7 @@ public class RawRecordingFileTests
         using var outside = new Scratch();
         using var moved = new Scratch();
         var session = Session();
+        if (external) Directory.CreateDirectory(outside.Root);
         var file = tree.Catalog.Create(external ? outside.Root : null);
         await file.PrepareAsync(session);
         await file.AppendAsync(new(1, 1, session.StartedUtc, [0x00, 0xFF]));
@@ -33,6 +34,107 @@ public class RawRecordingFileTests
         var registered = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllBytes(
             Path.Combine(moved.Catalog.CatalogDirectory, session.Id + ".json")))!;
         Assert.Equal(external, Path.IsPathFullyQualified(registered.Directory!));
+    }
+
+    [Fact]
+    public async Task PreflightCannotCreateMissingCustomDirectories()
+    {
+        using var directory = new Scratch();
+        Directory.CreateDirectory(directory.Root);
+        string missing = Path.Combine(directory.Root, "missing");
+        await Assert.ThrowsAsync<DirectoryNotFoundException>(() =>
+            directory.Catalog.CheckAsync(Path.Combine(missing, "nested")));
+        Assert.False(Directory.Exists(missing));
+    }
+
+    [Fact]
+    public async Task AFailedLookupLogsTheSessionButNotItsPath()
+    {
+        using var directory = new Scratch();
+        var session = Session();
+        var catalog = directory.Catalog;
+        var missing = Path.Combine(directory.Root, "unavailable");
+        catalog.Register(new(session.Id, missing, "未完成"));
+        using var output = new StringWriter();
+        using var listener = new TextWriterTraceListener(TextWriter.Synchronized(output));
+        Trace.Listeners.Add(listener);
+        try { Assert.Equal("路径或清单失效", catalog.Lookup(session.Id).State); }
+        finally { Trace.Listeners.Remove(listener); }
+        Assert.Contains(session.Id, output.ToString());
+        Assert.DoesNotContain(missing, output.ToString());
+    }
+
+    [Fact]
+    public async Task FailedPreparationDoesNotLeaveAnEmptySessionDirectory()
+    {
+        using var directory = new Scratch();
+        Directory.CreateDirectory(directory.Root);
+        File.WriteAllText(directory.Catalog.CatalogDirectory, "existing");
+        var file = directory.Catalog.Create();
+        await Assert.ThrowsAsync<RawRecordingException>(() => file.PrepareAsync(Session()));
+        Assert.False(Directory.Exists(file.Location));
+    }
+
+    [Fact]
+    public async Task TransientManifestLockIsRetriedWithoutLeavingATemporaryFile()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var directory = new Scratch();
+        var session = Session();
+        var file = directory.Catalog.Create();
+        await file.PrepareAsync(session);
+        await file.AppendAsync(new(1, 1, DateTime.UtcNow, [0x42]));
+        file.EndWriting();
+        string manifest = Path.Combine(file.Location, "manifest.json");
+        using var held = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var closing = file.CloseAsync(new(1, 0, 0, 0, "正常停止", null));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!closing.IsCompleted && !Directory.EnumerateFiles(file.Location, "manifest.json.*.tmp").Any())
+            await Task.Delay(5, deadline.Token);
+        await Task.Delay(30);
+        held.Dispose();
+        await closing;
+        Assert.True(file.Progress.Complete);
+        Assert.Equal("完整", directory.Catalog.Lookup(session.Id).State);
+        Assert.Empty(Directory.GetFiles(file.Location, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task ASecondFlushConfirmsWrittenBytesWithoutHidingTheFirstError()
+    {
+        using var directory = new Scratch();
+        var session = Session();
+        var file = directory.Catalog.Create();
+        await file.PrepareAsync(session);
+        await file.AppendAsync(new(1, 1, DateTime.UtcNow, [0x42]));
+        int flushes = 0;
+        file.BeforeIo = step =>
+        {
+            if (step == "flush" && ++flushes == 1) throw new IOException("首次刷盘失败");
+        };
+        var failure = await Assert.ThrowsAsync<RawRecordingException>(() => file.CheckpointAsync().AsTask());
+        file.EndWriting();
+        await file.CloseAsync(new(1, 0, 0, 0, failure.Message, null));
+        Assert.Equal(2, flushes);
+        Assert.Equal(1, file.Progress.Flushed);
+        var manifest = JsonSerializer.Deserialize<RawManifest>(File.ReadAllBytes(Path.Combine(file.Location, "manifest.json")))!;
+        Assert.Equal("不完整", manifest.State);
+        Assert.Contains("首次刷盘失败", manifest.End!.Reason);
+    }
+
+    [Fact]
+    public async Task AFrameIndexWriteCannotGrowTheRetryBufferWithoutLimit()
+    {
+        using var directory = new Scratch();
+        var file = directory.Catalog.Create();
+        await file.PrepareAsync(Session());
+        file.EndWriting();
+        try
+        {
+            Assert.Throws<RawRecordingException>(() =>
+                file.IndexFrame(new(RawFrameKind.Rejected, 1, 0, 1, 0, new string('x', 128 * 1024))));
+        }
+        finally { await file.CloseAsync(new(0, 0, 0, 0, "索引过长", null)); }
     }
 
     [Fact]

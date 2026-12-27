@@ -13,14 +13,15 @@ internal static class RawRecordingAlert
     private const uint Add = 0, Delete = 2, Icon = 2, Tip = 4, Info = 16, Error = 3, NoSound = 16, Tray = 2;
     private static uint _next;
 
-    public static async void Show(Window owner, string message)
+    public static async void Show(Window owner, string message, bool warning = false)
     {
         try
         {
-            try { SystemSounds.Hand.Play(); }
+            try { (warning ? SystemSounds.Exclamation : SystemSounds.Hand).Play(); }
             catch (Exception ex) { Trace.TraceWarning($"系统提示音不可用: {ex.Message}"); }
             if (owner.IsActive && owner.WindowState != WindowState.Minimized)
             {
+                if (warning) return; // 前台已有常驻空间横幅，不用弹窗遮住采集操作。
                 // 自定义窗口不会像系统警告框那样再次播放提示音。
                 var panel = new StackPanel { Margin = new Thickness(20) };
                 var dialog = new Window
@@ -47,8 +48,8 @@ internal static class RawRecordingAlert
             var data = new Notice
             {
                 Size = (uint)Marshal.SizeOf<Notice>(), Handle = handle, Id = ++_next,
-                Flags = Icon | Tip | Info, IconHandle = LoadIcon(IntPtr.Zero, new IntPtr(32513)),
-                Tooltip = "磁力仪数据采集与分析系统", Title = "原始报文", InfoFlags = Error | NoSound,
+                Flags = Icon | Tip | Info, IconHandle = LoadIcon(IntPtr.Zero, new IntPtr(warning ? 32515 : 32513)),
+                Tooltip = "磁力仪数据采集与分析系统", Title = "原始报文", InfoFlags = (warning ? 2u : Error) | NoSound,
                 Text = message.Length > 200 ? message[..196] + "…" : message
             };
             if (!Shell_NotifyIcon(Add, ref data))
@@ -59,7 +60,7 @@ internal static class RawRecordingAlert
             await Task.Delay(TimeSpan.FromSeconds(20));
             Shell_NotifyIcon(Delete, ref data);
         }
-        catch (Exception ex) { Trace.TraceError($"原始报文故障提醒失败: {ex.Message}"); }
+        catch (Exception) { Trace.TraceError("原始报文提醒失败。"); }
     }
 
     [StructLayout(LayoutKind.Sequential)]

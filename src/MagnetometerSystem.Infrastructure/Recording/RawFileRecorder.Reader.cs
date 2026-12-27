@@ -9,7 +9,13 @@ public sealed partial class RawFileRecorder
     private FileStream _indexReader = null!;
     private FileStream? _rxReader;
     private long _readSequence, _readSegment, _lastFrameWrite;
-    private readonly MemoryStream _frameRows = new();
+    // 最后一项可以越过批量阈值，但一项也不得大于阈值。失败后只保留这一批。
+    private const int FrameBatch = 64 * 1024;
+    private readonly MemoryStream _frameRows = new(2 * FrameBatch);
+    private bool _frameFailure;
+    internal TimeSpan FrameInterval { get; set; } = TimeSpan.FromSeconds(1);
+    internal Action<FileStream, ReadOnlyMemory<byte>> WriteFrames { get; set; } =
+        static (stream, bytes) => stream.Write(bytes.Span);
 
     private static FileStream Reader(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, FileOptions.SequentialScan);
@@ -72,18 +78,48 @@ public sealed partial class RawFileRecorder
     // 此处只在解析任务上执行，不进入接纳锁。帧索引与原文分别推进，关闭时再刷齐。
     public void IndexFrame(RawFrame frame)
     {
+        if (_frameFailure || System.Text.Encoding.UTF8.GetByteCount(frame.Detail) > FrameBatch - 40)
+        {
+            _frameFailure = _failed = true;
+            throw new RawRecordingException("帧索引条目超过可保存的长度");
+        }
         RawIndex.AppendFrame(_frameRows, frame);
-        if (_frameRows.Length >= 64 * 1024 || Stopwatch.GetElapsedTime(_lastFrameWrite) >= TimeSpan.FromSeconds(1))
-            RunAsync(FlushFrames).GetAwaiter().GetResult();
+        if (_frameRows.Length < FrameBatch && Stopwatch.GetElapsedTime(_lastFrameWrite) < FrameInterval) return;
+        try { RunAsync(() => FlushFrames(_frames)).GetAwaiter().GetResult(); }
+        catch (RawRecordingException ex)
+        {
+            _frameFailure = true;
+            throw new RawRecordingException($"帧索引写入失败，索引字节位置 {_frameBytes}。{ex.Message}", ex);
+        }
     }
 
-    private void FlushFrames()
+    private void FlushFrames(FileStream stream)
     {
         if (_frameRows.Length == 0) return;
         BeforeIo?.Invoke("frames");
-        _frames.Write(_frameRows.GetBuffer(), 0, checked((int)_frameRows.Length));
+        int skip = checked((int)(stream.Position - _frameBytes));
+        WriteFrames(stream, _frameRows.GetBuffer().AsMemory(skip, (int)_frameRows.Length - skip));
+        if (stream.Position != _frameBytes + _frameRows.Length) throw new IOException("帧索引写入长度不足");
         _frameRows.SetLength(0);
-        Interlocked.Exchange(ref _frameBytes, _frames.Position);
+        Interlocked.Exchange(ref _frameBytes, stream.Position);
         _lastFrameWrite = Stopwatch.GetTimestamp();
+    }
+
+    // 上一次可能只写进半行。核对会话、原长度和已写前缀，再补缺失的后缀，绝不覆盖已有文件。
+    private void RetryFrames()
+    {
+        using var stream = new FileStream(PathOf("frames.idx"), FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 1);
+        var header = new byte[RawIndex.HeaderSize];
+        stream.ReadExactly(header);
+        var extra = stream.Length - _frameBytes;
+        if (!header.SequenceEqual(RawIndex.Header("MSF1", Guid.Parse(_session.Id))) || extra < 0 || extra > _frameRows.Length)
+            throw new IOException("帧索引已变更，未补写");
+        stream.Position = _frameBytes;
+        var prefix = new byte[(int)extra];
+        stream.ReadExactly(prefix);
+        if (!prefix.AsSpan().SequenceEqual(_frameRows.GetBuffer().AsSpan(0, prefix.Length)))
+            throw new IOException("帧索引尾部已变更，未补写");
+        FlushFrames(stream);
+        stream.Flush(true);
     }
 }

@@ -48,6 +48,7 @@ public sealed partial class AcquisitionEngine
     public bool IsStoppedUnsaved => _current is { Disconnected: true, Finished: false };
     public long ReceivedBytes => _current?.Bytes ?? 0;
     public long UnacceptedBytes => _current?.Unaccepted ?? 0;
+    public string? ActiveRawSessionId => _current is { Finished: false } current ? current.RawSessionId : null;
     public RawProgress? RawProgress => _current?.Recording?.Progress;
     public long ParseErrors => _current?.Errors ?? 0;
     // 三项可以同时存在。例如记录失败触发停止，尾批保存又发生故障。
@@ -201,6 +202,19 @@ public sealed partial class AcquisitionEngine
             await StopAsync(receiver).ConfigureAwait(false);
             Trace.TraceInformation($"重试保存完成，会话 {id}");
         }
+        // 先独立完成读数提交和会话结束，再补帧索引。禁止与下一次开始或另一次补写交错。
+        if (receiver?.Recording == null) return;
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (ReferenceEquals(receiver, _current) && receiver.Finished)
+            {
+                try { await receiver.Recording.RetryCloseAsync(SaveState.Saved).ConfigureAwait(false); }
+                catch (Exception) { Trace.TraceWarning($"原始报文收尾重试未完成，会话 {receiver.RawSessionId}"); }
+                Notify(StateChanged);
+            }
+        }
+        finally { _lifecycle.Release(); }
     }
 
     private void OnFault(Exception error, long generation)
@@ -384,7 +398,9 @@ public sealed partial class AcquisitionEngine
             }
             RequestStop();
             owner.ScheduleStop(this);
-            Trace.TraceError($"采集停收 {source}，段 {block.Segment}，块 {block.Sequence}，位置 {offset}: {reason}");
+            if (source == AcquisitionFaultSource.Recording)
+                Trace.TraceError($"原始报文故障停收，会话 {RawSessionId}，段 {block.Segment}，块 {block.Sequence}，位置 {offset}");
+            else Trace.TraceError($"采集停收 {source}，段 {block.Segment}，块 {block.Sequence}，位置 {offset}: {reason}");
             owner.UpdateState();
         }
 

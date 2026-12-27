@@ -31,7 +31,8 @@ public partial class ShutdownUpdateTests
         Assert.StartsWith("原始报文写入失败，已停止采集", alert);
         Assert.Contains(vm.RawOpenLocation, alert);
         Assert.Contains("第 1 段，第 1 块，字节位置 0", banner.Text);
-        Assert.Contains("6 字节未确认", banner.Text);
+        Assert.Contains("6 字节没有写入，已丢失", banner.Text);
+        Assert.DoesNotContain("待写", vm.RawSummary);
         Assert.Equal(Visibility.Visible, banner.Visibility);
         Assert.Contains("重新连接", banner.Text);
         Assert.Equal(new byte[] { 0x42 }, File.ReadAllBytes(path));
@@ -48,30 +49,198 @@ public partial class ShutdownUpdateTests
     });
 
     [Fact]
-    public Task LowSpaceStopsOnceAndFat32ConfirmationCanCancelBeforeCreatingASession() => WpfTestHost.RunAsync(async () =>
+    public Task LowSpaceAndFat32AllowConfirmationOrCancelBeforeCreatingASession() => WpfTestHost.RunAsync(async () =>
     {
         var dialogs = new FakeDialogService();
-        long free = 2 * RawVolume.WarnBytes;
         await using var fixture = await Fixture.CreateAsync(raw: true, dialogs: dialogs,
-            inspect: _ => new(Interlocked.Read(ref free), DriveType.Removable, "FAT32"));
+            inspect: _ => new(0, DriveType.Removable, "FAT32"));
         var vm = fixture.Main.ConnectionVM;
-        int alerted = 0;
-        vm.RawFailureRaised += _ => alerted++;
+        var warnings = new List<string>();
+        vm.RawWarningRaised += warnings.Add;
         await vm.ConnectCommand.ExecuteAsync(null);
         Assert.Empty(await fixture.Storage.GetSessionsAsync());
         var warning = Assert.Single(dialogs.Confirmations).Message;
         Assert.Contains("移动盘", warning);
         Assert.Contains("4 GB", warning);
-        Assert.Equal(0, alerted);
+        Assert.Contains("空间即将用完，写满后会停止采集，最后一批读数可能存不下", warning);
         dialogs.ConfirmAnswer = true;
         await vm.ConnectCommand.ExecuteAsync(null);
         fixture.Connection.Feed("1,2,3\n");
         await WaitForAsync(() => vm.ParsedReadingCount == 1);
-        Interlocked.Exchange(ref free, RawVolume.StopBytes - 1);
-        await WaitForAsync(() => !vm.IsAcquiring && alerted > 0, 15);
-        Assert.Equal(1, alerted);
-        Assert.StartsWith("原始报文空间不足，已停止采集", vm.RawFailure);
+        Assert.True(vm.IsAcquiring);
+        Assert.Contains("空间即将用完", vm.RawWarning);
+        Assert.Empty(warnings);
+        await vm.StopAcquisitionAsync();
+        Assert.Null(vm.RawFailure);
         Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+    });
+
+    [Fact]
+    public Task BothWarningsAreShownOnceAndRecoverWithoutStopping() => WpfTestHost.RunAsync(async () =>
+    {
+        long free = 2 * RawVolume.WarnBytes;
+        await using var fixture = await Fixture.CreateAsync(raw: true,
+            inspect: _ => new(Interlocked.Read(ref free), DriveType.Fixed, "NTFS"));
+        var vm = fixture.Main.ConnectionVM;
+        var banner = Assert.IsType<TextBlock>(fixture.Window.FindName("RawWarning"));
+        var warnings = new List<string>();
+        vm.RawWarningRaised += warnings.Add;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        fixture.Connection.Feed("1,2,3\n");
+        Interlocked.Exchange(ref free, 512L * 1048576);
+        await WaitForAsync(() => banner.Text.Contains("512 MiB"), 15);
+        Assert.Single(warnings);
+        Interlocked.Exchange(ref free, 100L * 1048576);
+        await WaitForAsync(() => banner.Text.Contains("100 MiB"), 15);
+        Assert.Contains("空间即将用完，写满后会停止采集，最后一批读数可能存不下", banner.Text);
+        Interlocked.Exchange(ref free, 2 * RawVolume.WarnBytes);
+        await WaitForAsync(() => banner.Visibility == Visibility.Collapsed, 15);
+        Interlocked.Exchange(ref free, 50L * 1048576);
+        await WaitForAsync(() => banner.Text.Contains("50 MiB"), 15);
+        Assert.Equal(2, warnings.Count);
+        Assert.Null(vm.RawFailure);
+        fixture.Connection.Feed("4,5,6\n");
+        await vm.StopAcquisitionAsync();
+        Assert.Equal(2, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+    });
+
+    [Fact]
+    public Task UnknownSpaceBlocksTheStartWithoutCreatingASession() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(raw: true, inspect: _ => throw new IOException("空间查询失败"));
+        var vm = fixture.Main.ConnectionVM;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        Assert.Contains("空间查询失败", vm.RawFailure);
+        Assert.False(fixture.Connection.IsConnected);
+        Assert.Empty(await fixture.Storage.GetSessionsAsync());
+    });
+
+    [Fact]
+    public Task ActiveSessionDoesNotReadAnOccupiedManifest() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(raw: true);
+        var vm = fixture.Main.ConnectionVM;
+        var sessions = fixture.Main.SessionListVM;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        var id = Assert.Single(await fixture.Storage.GetSessionsAsync()).Id;
+        using var output = new StringWriter();
+        using var listener = new System.Diagnostics.TextWriterTraceListener(TextWriter.Synchronized(output));
+        using (var held = new FileStream(Path.Combine(vm.RawOpenLocation, "manifest.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            System.Diagnostics.Trace.Listeners.Add(listener);
+            try
+            {
+                await sessions.RefreshSessionsCommand.ExecuteAsync(null);
+                await WaitForAsync(() => sessions.RawAttachments.GetValueOrDefault(id)?.State == "保存中");
+                Assert.DoesNotContain("原始报文登记不可用 " + id, output.ToString());
+            }
+            finally { System.Diagnostics.Trace.Listeners.Remove(listener); }
+        }
+        await vm.StopAcquisitionAsync();
+    });
+
+    [Fact]
+    public Task ALockedManifestOnlyWarnsAndDoesNotBlockExit() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(raw: true);
+        var vm = fixture.Main.ConnectionVM;
+        var alerts = new List<string>();
+        vm.RawFailureRaised += alerts.Add;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        using var held = File.OpenRead(Path.Combine(vm.RawOpenLocation, "manifest.json"));
+        fixture.Connection.Feed("1,2,3\n");
+        fixture.Settings.ReleaseSave.TrySetResult();
+        await fixture.Window.PrepareForExitAsync();
+        await WpfTestHost.PumpAsync();
+        Assert.Empty(alerts);
+        Assert.Null(vm.RawFailure);
+        Assert.Contains("已确认刷盘", vm.RawWarning);
+        Assert.Contains("清单未更新", vm.RawWarning);
+        Assert.DoesNotContain("写入失败", vm.RawWarning);
+        Assert.Empty(Directory.GetFiles(vm.RawOpenLocation, "*.tmp"));
+        Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+        fixture.Window.CancelExitPreparation();
+    });
+
+    [Fact]
+    public Task FrameLockKeepsTheRawBytesAndRetryOnlyRepairsTheIndex() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(raw: true);
+        var vm = fixture.Main.ConnectionVM;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        string path = Path.Combine(vm.RawOpenLocation, "frames.idx");
+        using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            held.Lock(32, 40);
+            fixture.Connection.Feed("1,2,3\n4,5,6\n");
+            await WaitForAsync(() => !vm.IsAcquiring && vm.RawFailure != null, 15);
+            Assert.Contains("帧索引写入失败", vm.RawFailure);
+            Assert.Contains("原始报文完整", vm.RawFailure);
+            Assert.Contains("另有 6 字节未形成读数，已在原始报文里", vm.RawFailure);
+            Assert.True(vm.CanRetryFrameIndex);
+        }
+        await fixture.Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.False(vm.CanRetryFrameIndex);
+        Assert.Equal(72, new FileInfo(path).Length);
+        Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+        Assert.Equal("1,2,3\n4,5,6\n"u8.ToArray(), File.ReadAllBytes(Path.Combine(vm.RawOpenLocation, "rx-0001.bin")));
+    });
+
+    [Fact]
+    public Task RealFileLockAndSqliteFullKeepThePendingTailUntilRetry() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(raw: true, inspect: _ => new(0, DriveType.Fixed, "NTFS"));
+        var vm = fixture.Main.ConnectionVM;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        using var db = new SqliteConnection($"Data Source={fixture.DatabasePath}");
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            CREATE TABLE quota(id INTEGER PRIMARY KEY AUTOINCREMENT);
+            INSERT INTO quota VALUES(9223372036854775807);
+            CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN INSERT INTO quota VALUES(NULL); END;
+            """;
+        command.ExecuteNonQuery();
+        string path = Path.Combine(vm.RawOpenLocation, "rx-0001.bin");
+        var turn = fixture.Database.WriteTurns.Turn;
+        try
+        {
+            await turn.WaitAsync();
+            try
+            {
+                fixture.Connection.Feed("1,2,3\n");
+                await WaitForAsync(() => fixture.Storage.WriteStatus.PendingReadings == 1, 10);
+                using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                held.Lock(6, 6);
+                fixture.Connection.Feed("4,5,6\n");
+                await WaitForAsync(() => !fixture.Connection.IsConnected && vm.RawFailure != null, 10);
+            }
+            finally { turn.Release(); }
+            await WaitForAsync(() => fixture.Main.HasStorageError && vm.StatusMessage.Contains("停止时保存没有完成"), 10);
+            Assert.Contains("原始报文写入失败", vm.RawFailure);
+            Assert.Contains("腾出空间后点“重试写入”", vm.RawFailure);
+            Assert.Contains("不要关闭软件", vm.RawFailure);
+            Assert.Equal(13, Assert.IsType<SqliteException>(fixture.Storage.WriteStatus.WriteFailure).SqliteErrorCode);
+            Assert.Equal(1, fixture.Storage.WriteStatus.PendingReadings);
+            var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+            Assert.Null(session.EndedAtUtc);
+            Assert.Empty(await fixture.Storage.GetReadingsAsync(session.Id));
+        }
+        finally
+        {
+            command.CommandText = "DROP TRIGGER refuse;";
+            command.ExecuteNonQuery();
+        }
+        await fixture.Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.False(vm.IsAcquiring);
+        Assert.Equal(0, fixture.Storage.WriteStatus.PendingReadings);
+        Assert.DoesNotContain("重试写入", vm.RawFailure);
+        var ended = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        Assert.NotNull(ended.EndedAtUtc);
+        Assert.Equal([1d, 2, 3], Assert.Single(await fixture.Storage.GetReadingsAsync(ended.Id)).ChannelValues);
+        Assert.Equal("1,2,3\n"u8.ToArray(), File.ReadAllBytes(path));
     });
 
     [Fact]
@@ -199,6 +368,7 @@ public partial class ShutdownUpdateTests
     {
         var text = ConnectionViewModel.DescribeUnaccepted(12, 30, new RawProgress("raw", 28, 22));
         Assert.Contains("4 字节已保存在原始报文里", text);
-        Assert.Contains("8 字节尚未确认刷盘", text);
+        Assert.Contains("2 字节没有写入，已丢失", text);
+        Assert.Contains("6 字节已写入，未确认刷盘", text);
     }
 }

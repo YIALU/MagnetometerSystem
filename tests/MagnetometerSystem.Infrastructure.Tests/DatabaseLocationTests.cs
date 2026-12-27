@@ -1,6 +1,7 @@
 using Dapper;
 using MagnetometerSystem.Infrastructure.Database;
 using Microsoft.Data.Sqlite;
+using MagnetometerSystem.Infrastructure.Recording;
 
 namespace MagnetometerSystem.Infrastructure.Tests;
 
@@ -39,6 +40,24 @@ public sealed class DatabaseLocationTests : IDisposable
         using var conn = new SqliteConnection(db.ConnectionString);
         await conn.OpenAsync();
         return await conn.ExecuteScalarAsync<long>("SELECT COUNT(*) FROM sessions WHERE id = @Id", new { Id = id });
+    }
+
+    [Fact]
+    public async Task MigrationFindsRelativeAttachmentsUnderTheOldDatabaseRoot()
+    {
+        var id = await CreateLegacyDatabaseWithSessionAsync();
+        var file = new RawRecordingCatalog(new DatabaseInitializer(LegacyDb)).Create();
+        await file.PrepareAsync(new(id, "旧会话", DateTime.UtcNow, "{}", 100));
+        await file.AppendAsync(new(1, 1, DateTime.UtcNow, [0x42]));
+        file.EndWriting();
+        await file.CloseAsync(new(1, 0, 0, 0, "正常停止", null));
+        var migrated = new DatabaseInitializer(TargetDb, LegacyDb);
+        await migrated.InitializeAsync();
+        Assert.Equal(1, await CountSessionsAsync(migrated, id));
+        var attachment = new RawRecordingCatalog(migrated).Lookup(id);
+        Assert.Equal(file.Location, attachment.Directory);
+        Assert.Equal("完整", attachment.State);
+        Assert.Equal(new byte[] { 0x42 }, File.ReadAllBytes(Path.Combine(attachment.Directory!, "rx-0001.bin")));
     }
 
     [Fact]

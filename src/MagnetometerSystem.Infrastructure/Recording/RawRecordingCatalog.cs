@@ -10,17 +10,32 @@ namespace MagnetometerSystem.Infrastructure.Recording;
 
 public sealed record RawVolume(long Available, DriveType Type, string Format)
 {
-    public const long StopBytes = 256L * 1024 * 1024;
+    public const long CriticalBytes = 256L * 1024 * 1024;
     public const long WarnBytes = 1024L * 1024 * 1024;
     public bool Fat32 => Format.Equals("FAT32", StringComparison.OrdinalIgnoreCase);
 
-    public string? Warning(double bytesPerSecond, double rxPerSecond, long segmentBytes)
+    public RawSpaceLevel Level(double bytesPerSecond) =>
+        Available < CriticalBytes ? RawSpaceLevel.Critical :
+        Available < WarnBytes || bytesPerSecond * 1800 > Available ? RawSpaceLevel.Low : RawSpaceLevel.Normal;
+
+    public string? SpaceWarning(double bytesPerSecond)
+    {
+        var remaining = Available < 1048576 ? $"{Available:N0} 字节" : $"{Available / 1048576} MiB";
+        return Level(bytesPerSecond) switch
+        {
+            RawSpaceLevel.Critical => $"空间即将用完，写满后会停止采集，最后一批读数可能存不下。原始报文剩余空间 {remaining}",
+            RawSpaceLevel.Low => $"原始报文剩余空间 {remaining}，" +
+                (bytesPerSecond * 1800 > Available ? "按当前速率不足 30 分钟" : "低于 1 GiB") + "，请及时腾出空间",
+            _ => null
+        };
+    }
+
+    public string? MediaWarning(double rxPerSecond, long segmentBytes)
     {
         var warnings = new List<string>();
         if (Type is DriveType.Network or DriveType.Removable)
             warnings.Add(Type == DriveType.Network ? "网络盘中断会停止采集" : "移除移动盘会停止采集");
-        if (Available < WarnBytes || bytesPerSecond * 1800 > Available - StopBytes)
-            warnings.Add($"空间即将不足，剩余 {Available / 1048576} MiB，低于 {StopBytes / 1048576} MiB 将停止采集");
+        if (string.IsNullOrEmpty(Format)) warnings.Add("无法识别文件系统，请注意单个文件的大小限制");
         if (Fat32)
         {
             string duration = rxPerSecond > 0
@@ -43,11 +58,11 @@ public sealed record RawVolume(long Available, DriveType Type, string Format)
         // 用目标目录查询可用配额，不能用盘符代替挂载目录或 UNC 共享。
         var root = new StringBuilder(32768);
         var format = new StringBuilder(128);
-        if (!GetDiskFreeSpaceEx(Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar, out long available, IntPtr.Zero, IntPtr.Zero) ||
-            !GetVolumePathName(path, root, root.Capacity) ||
-            !GetVolumeInformation(root.ToString(), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
-                IntPtr.Zero, format, format.Capacity))
-            throw new IOException("无法检查原始报文磁盘：" + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        if (!GetDiskFreeSpaceEx(Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar, out long available, IntPtr.Zero, IntPtr.Zero))
+            throw new IOException("无法查询原始报文剩余空间：" + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        if (!GetVolumePathName(path, root, root.Capacity)) return new(available, DriveType.Unknown, "");
+        if (!GetVolumeInformation(root.ToString(), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+                IntPtr.Zero, format, format.Capacity)) return new(available, GetDriveType(root.ToString()), "");
         return new(available, GetDriveType(root.ToString()), format.ToString());
     }
 
@@ -84,10 +99,14 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
 
     internal RawVolume Check(string root)
     {
-        Directory.CreateDirectory(root);
+        if (!Directory.Exists(root))
+        {
+            if (!string.Equals(Path.GetFullPath(root), DefaultDirectory, StringComparison.OrdinalIgnoreCase))
+                throw new DirectoryNotFoundException("原始报文保存目录不存在，请重新选择已有目录。");
+            Directory.CreateDirectory(root);
+        }
         var volume = Inspect(root);
-        if (volume.Available < RawVolume.StopBytes)
-            throw new IOException($"原始报文空间不足 {RawVolume.StopBytes / 1048576} MiB，请更换目录或清理空间。");
+        if (volume.Available < 0) throw new IOException("无法查询原始报文剩余空间。");
         string path = Path.Combine(root, $".probe-{Guid.NewGuid():N}");
         using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
                    1, FileOptions.DeleteOnClose))
@@ -104,12 +123,37 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
     internal static void Save(string path, byte[] bytes, bool replace, Func<bool>? canPublish = null)
     {
         string tmp = path + $".{Guid.NewGuid():N}.tmp";
-        using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        bool created = false;
+        try
         {
-            file.Write(bytes);
-            file.Flush(true);
+            using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                file.Write(bytes);
+                file.Flush(true);
+            }
+            for (int attempt = 0; canPublish?.Invoke() != false; attempt++)
+            {
+                try
+                {
+                    File.Move(tmp, path, replace);
+                    created = false;
+                    return;
+                }
+                catch (Exception ex) when (replace && attempt < 4 && ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(25 << attempt);
+                }
+            }
         }
-        if (canPublish?.Invoke() != false) File.Move(tmp, path, replace);
+        finally
+        {
+            if (created)
+            {
+                try { File.Delete(tmp); }
+                catch (Exception) { Trace.TraceWarning("原始报文临时清单清理未完成。"); }
+            }
+        }
     }
 
     internal void Register(RawAttachment item, bool replace = false)
@@ -124,9 +168,15 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
         Save(Entry(item.Id), JsonSerializer.SerializeToUtf8Bytes(item), replace);
     }
 
+    private static T? ReadShared<T>(string path)
+    {
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return JsonSerializer.Deserialize<T>(input);
+    }
+
     private static RawAttachment FromManifest(string id, string directory)
     {
-        var manifest = JsonSerializer.Deserialize<RawManifest>(File.ReadAllBytes(Path.Combine(directory, "manifest.json")));
+        var manifest = ReadShared<RawManifest>(Path.Combine(directory, "manifest.json"));
         if (manifest == null || manifest.Version != RawIndex.Version || manifest.Id != id)
             throw new InvalidDataException("原始报文版本或会话编号不匹配");
         string state = manifest.State;
@@ -171,24 +221,26 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
         if (!Guid.TryParse(id, out _)) return new(id, null, "未登记");
         string entry = Entry(id), root = Base;
         // 若应用把回退位置的历史库复制到了程序目录，按原登记的基准目录查找，不搬动报文。
-        if (!File.Exists(entry) && File.Exists(Path.Combine(Base, DatabaseLocation.MigratedMarkerFileName)))
+        if (!File.Exists(entry) && database.LegacyDirectory is { } legacy &&
+            File.Exists(Path.Combine(Base, DatabaseLocation.MigratedMarkerFileName)))
         {
-            root = DatabaseLocation.LegacyDirectory;
+            root = legacy;
             entry = Path.Combine(root, "raw-catalog", Path.GetFileName(entry));
         }
         if (!File.Exists(entry)) return new(id, null, "未登记");
         string? path = null;
         try
         {
-            var item = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllBytes(entry));
+            var item = ReadShared<RawAttachment>(entry);
             if (item == null || item.Id != id) throw new InvalidDataException("登记不匹配");
             if (item.Directory == null) return item;
             path = Path.GetFullPath(item.Directory, root);
-            return FromManifest(id, path);
+            var result = FromManifest(id, path);
+            return item.State == "清单未更新" && result.State == "未完成" ? result with { State = item.State } : result;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            Trace.TraceWarning($"原始报文登记不可用 {id}: {ex.Message}");
+            Trace.TraceWarning($"原始报文登记不可用 {id}");
             return new(id, path, "路径或清单失效");
         }
     }

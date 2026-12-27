@@ -54,6 +54,8 @@ public partial class App : Application
             var mainWindow = new MainWindow { DataContext = mainVm };
             mainVm.ConnectionVM.RawFailureRaised += message =>
                 mainWindow.Dispatcher.BeginInvoke(() => RawRecordingAlert.Show(mainWindow, message));
+            mainVm.ConnectionVM.RawWarningRaised += message =>
+                mainWindow.Dispatcher.BeginInvoke(() => RawRecordingAlert.Show(mainWindow, message, warning: true));
             mainWindow.Show();
 
             _ = InitializeAsync(mainVm);

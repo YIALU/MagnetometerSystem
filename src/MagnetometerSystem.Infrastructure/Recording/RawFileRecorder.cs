@@ -26,6 +26,7 @@ public sealed partial class RawFileRecorder : IRawRecording
     private readonly List<(string Path, long Bytes)> _segments = [];
     private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes, _manifestBytes, _blockBytes;
     private volatile bool _failed, _flushing;
+    private Task<RawVolume?>? _spaceQuery;
     private readonly ConcurrentBag<Task> _abandoned = [];
     internal TimeSpan IoTimeout { get; set; } = TimeSpan.FromSeconds(10);
     internal Action<string>? BeforeIo { get; set; }
@@ -64,7 +65,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         if (!Enabled)
         {
             try { await RunAsync(() => _catalog.Register(new(session.Id, null, "未开启"))).ConfigureAwait(false); }
-            catch (Exception error) { Trace.TraceWarning($"未能登记原始报文关闭状态: {error.Message}"); }
+            catch (Exception) { Trace.TraceWarning($"未能登记原始报文关闭状态，会话 {session.Id}"); }
             return;
         }
         string root = Location;
@@ -75,9 +76,13 @@ public sealed partial class RawFileRecorder : IRawRecording
             {
                 var volume = _catalog.Check(root);
                 if (Directory.Exists(Location)) throw new IOException("同名原始报文目录已存在，禁止覆盖");
-                Directory.CreateDirectory(Location);
-                _progress = Progress with { FreeBytes = volume.Available, Warning = volume.Warning(0, 0, 0) };
                 _catalog.Register(new(session.Id, Location, "未完成"));
+                Directory.CreateDirectory(Location);
+                _progress = Progress with
+                {
+                    FreeBytes = volume.Available, Warning = volume.SpaceWarning(0), SpaceLevel = volume.Level(0),
+                    MediaWarning = volume.MediaWarning(0, 0)
+                };
                 Manifest("未完成", null, replace: false);
                 var protocol = Encoding.UTF8.GetBytes(session.ProtocolJson);
                 RawRecordingCatalog.Save(PathOf("protocol.json"), protocol, replace: false);
@@ -220,21 +225,45 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     private void CheckSpace()
     {
+        // 同时最多一个查询。移动盘查询慢或暂时失败时，不能阻止主路径继续写入。
         var elapsed = Stopwatch.GetElapsedTime(_lastCheck);
-        if (elapsed < SpaceInterval) return;
-        var volume = _catalog.Inspect(Location);
-        double seconds = Math.Max(0.001, elapsed.TotalSeconds);
-        _progress = Progress with
+        if (_spaceQuery == null)
         {
-            FreeBytes = volume.Available, LowSpace = volume.Available < RawVolume.StopBytes,
-            Warning = volume.Warning((Progress.FileBytes - _checkedSize) / seconds,
-                (Progress.Written - _checkedRx) / seconds, Progress.SegmentBytes)
+            if (elapsed < SpaceInterval) return;
+            string path = Location;
+            var inspect = _catalog.Inspect;
+            _spaceQuery = Task.Run<RawVolume?>(() =>
+            {
+                try { return inspect(path); }
+                catch (Exception) { return null; }
+            });
+            return;
+        }
+        if (!_spaceQuery.IsCompleted)
+        {
+            if (elapsed > SpaceInterval + IoTimeout && Progress.FreeBytes >= 0) SpaceUnknown();
+            return;
+        }
+        var volume = _spaceQuery.Result;
+        _spaceQuery = null;
+        double seconds = Math.Max(0.001, elapsed.TotalSeconds);
+        double rate = (Progress.FileBytes - _checkedSize) / seconds;
+        if (volume is not { Available: >= 0 }) SpaceUnknown();
+        else _progress = Progress with
+        {
+            FreeBytes = volume.Available, SpaceLevel = volume.Level(rate),
+            Warning = volume.SpaceWarning(rate),
+            MediaWarning = volume.MediaWarning((Progress.Written - _checkedRx) / seconds, Progress.SegmentBytes)
         };
-        if (Progress.LowSpace) throw new IOException($"原始报文空间不足 {RawVolume.StopBytes / 1048576} MiB");
         _checkedSize = Progress.FileBytes;
         _checkedRx = Progress.Written;
         _lastCheck = Stopwatch.GetTimestamp();
     }
+
+    private void SpaceUnknown() => _progress = Progress with
+    {
+        FreeBytes = -1, SpaceLevel = RawSpaceLevel.Normal, Warning = "暂时无法查询原始报文剩余空间，仍在采集。"
+    };
 
     private void EndSegment(ReceivedBlock last)
     {
@@ -268,47 +297,6 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     public void EndWriting() => _published.Writer.TryComplete();
 
-    public async Task CloseAsync(RawEnd end)
-    {
-        try
-        {
-            if (!_abandoned.IsEmpty) return;
-            await RunAsync(() =>
-            {
-                if (!_failed && _rx != null) EndSegment(default);
-                FlushFrames();
-                _frames.Flush(true);
-                WriteJumps();
-                if (!_failed)
-                {
-                    foreach (var (path, length) in _segments)
-                        if (new FileInfo(path).Length != length) throw new IOException("原始报文段长度发生变化");
-                    if (_segments.Sum(s => s.Bytes) != Progress.Written) throw new IOException("原始报文总长度不符");
-                    if (end.Fault == null && end.Received != Progress.Written) throw new IOException("原始报文未全部写入");
-                    WriteRow(new(BlockKind.Stop, end.Fault?.BlockSequence ?? Progress.LastSequence,
-                        Progress.Segment, end.Fault?.ByteOffset ?? Progress.Written, Status: end.Fault == null ? 0 : (int)end.Fault.Source + 1));
-                    _blocks.Flush(true);
-                }
-                _blockBytes = _blocks.Position;
-                RefreshSize();
-                Release();
-                if (!_abandoned.IsEmpty) return;
-                bool complete = !_failed && Progress.Flushed == end.Received &&
-                    end.Fault?.Source is not (AcquisitionFaultSource.Recording or AcquisitionFaultSource.ReceiveBacklog);
-                string state = complete ? "完整" : "不完整";
-                long before = _manifestBytes;
-                // 清单是状态真源，最后才发布。更新登记摘要失败时，最初登记的位置仍可用。
-                try { _catalog.Register(new(_session.Id, Location, state, Progress.FileBytes), replace: true); }
-                catch (Exception error) { Trace.TraceWarning($"原始报文登记摘要更新失败: {error.Message}"); }
-                if (!_abandoned.IsEmpty) return;
-                Manifest(state, end, replace: true);
-                if (_abandoned.IsEmpty)
-                    _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
-            }, writing: true).ConfigureAwait(false);
-        }
-        finally { await ReleaseHandlesAsync().ConfigureAwait(false); }
-    }
-
     private void Release()
     {
         _rx?.Dispose();
@@ -326,7 +314,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         {
             _ = completed.Exception;
             try { Release(); }
-            catch (Exception error) { Trace.TraceError($"原始报文关闭失败: {error.Message}"); }
+            catch (Exception) { Trace.TraceError($"原始报文关闭失败，会话 {_session.Id}"); }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         if (!_abandoned.IsEmpty) return;
         try { await Released.WaitAsync(IoTimeout).ConfigureAwait(false); }

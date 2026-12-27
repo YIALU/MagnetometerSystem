@@ -11,12 +11,14 @@ public sealed partial class AcquisitionEngine
         private Task _writer = Task.CompletedTask;
         private bool _prepared, _closed;
         private long _ordinal;
+        public string? RawSessionId { get; private set; }
         public IRawRecording? Recording { get; } = recorder is IRawRecording { Enabled: true } file ? file : null;
 
         public async Task PrepareAsync(RawSession session)
         {
             try
             {
+                RawSessionId = session.Id;
                 await recorder!.PrepareAsync(session).ConfigureAwait(false);
                 _prepared = true;
             }
@@ -69,6 +71,7 @@ public sealed partial class AcquisitionEngine
 
         private void FileFailed(Exception error)
         {
+            if (ReceiveFault?.Source == AcquisitionFaultSource.Recording) return;
             var progress = Recording!.Progress;
             // 追加失败从首个未写块算，刷盘失败从最后一个成功检查点算。
             bool flush = error is RawRecordingException { DuringFlush: true };

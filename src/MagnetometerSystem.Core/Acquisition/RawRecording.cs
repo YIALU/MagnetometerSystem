@@ -8,9 +8,13 @@ public sealed record RawSession(string Id, string Name, DateTime StartedUtc, str
 public enum RawFrameKind { Accepted = 1, Rejected, Skipped, Partial, NotAccepted }
 public readonly record struct RawFrame(RawFrameKind Kind, long Segment, long Offset, int Length, long Ordinal, string Detail);
 
+public enum RawSpaceLevel { Normal, Low, Critical }
+
 public sealed record RawProgress(string Directory, long Written = 0, long Flushed = 0, long SegmentBytes = 0,
-    long FreeBytes = 0, string? Warning = null, bool Complete = false, bool LowSpace = false,
-    long LastSequence = 0, long Segment = 0, long FileBytes = 0, long FlushedSequence = 0);
+    long FreeBytes = 0, string? Warning = null, bool Complete = false, RawSpaceLevel SpaceLevel = RawSpaceLevel.Normal,
+    long LastSequence = 0, long Segment = 0, long FileBytes = 0, long FlushedSequence = 0,
+    string? MediaWarning = null, string? ManifestWarning = null, bool FrameIndexPending = false,
+    bool FrameIndexFailed = false);
 
 public sealed record RawEnd(long Received, long Accepted, long Saved, long AcceptedEnd, string Reason, AcquisitionFault? Fault);
 
@@ -25,6 +29,7 @@ public interface IRawRecording : IBlockRecorder
     IAsyncEnumerable<ReceivedBlock> ReadPublishedAsync();
     void IndexFrame(RawFrame frame);
     Task CloseAsync(RawEnd end);
+    Task RetryCloseAsync(long saved);
 }
 
 public sealed class RawRecordingException(string message, Exception? inner = null, bool duringFlush = false)

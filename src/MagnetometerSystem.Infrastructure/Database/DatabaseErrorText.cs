@@ -27,5 +27,11 @@ public static class DatabaseErrorText
     }
 
     /// <summary>与 <see cref="Describe"/> 相同但不写日志，用于调用方已记录原始错误的地方。</summary>
-    internal static string Text(Exception error) => IsBusy(error) ? Busy : error.Message;
+    internal static string Text(Exception error)
+    {
+        if (IsBusy(error)) return Busy;
+        return error is SqliteException { SqliteErrorCode: 13 }
+            ? $"数据库空间不足，请不要关闭软件，腾出空间后点“重试写入”。{error.Message}"
+            : error.Message;
+    }
 }

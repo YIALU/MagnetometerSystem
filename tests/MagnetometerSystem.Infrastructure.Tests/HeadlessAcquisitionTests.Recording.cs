@@ -228,7 +228,8 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         await WaitUntilAsync(() => !Engine.IsActive);
         Assert.Equal(AcquisitionFaultSource.Recording, Engine.ReceiveFault?.Source);
         Assert.Contains("长度不足", Engine.ReceiveFault!.Reason);
-        Assert.Equal(0, file.Progress.Written);
+        Assert.Equal(5, file.Progress.Written);
+        Assert.Equal(5, file.Progress.Flushed);
         Assert.Empty(_accepted);
         Assert.Equal(0, Engine.SaveState.Saved);
         Assert.False(file.Progress.Complete);
@@ -295,7 +296,7 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         Assert.Equal(operation is "rx" or "index" ? 1 : 2, Engine.SaveState.Accepted);
         Assert.Equal(Engine.SaveState.Accepted, Engine.SaveState.Saved);
         Assert.False(file.Progress.Complete);
-        Assert.Equal(operation == "frames" ? 12 : 6, file.Progress.Flushed);
+        Assert.Equal(operation is "frames" or "index" ? 12 : 6, file.Progress.Flushed);
         Assert.NotEqual("完整", Catalog.Lookup(Assert.Single(await _storage.GetSessionsAsync()).Id).State);
     }
 
@@ -318,6 +319,17 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
             await WaitUntilAsync(() => !Engine.IsActive);
             Assert.Contains("未完成", Engine.ReceiveFault!.Reason);
             Assert.Equal(0, Engine.SaveState.Accepted);
+            var next = Catalog.Create();
+            using var second = await StartAsync("4,5,6\n"u8.ToArray(), recorder: next);
+            await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
+            release.Set();
+            await file.Released.WaitAsync(Limit);
+            await second.GetStream().WriteAsync("7,8,9\n"u8.ToArray());
+            await WaitForBytesAsync(12);
+            await Engine.StopAsync().WaitAsync(Limit);
+            Assert.Null(Engine.ReceiveFault);
+            Assert.Equal(2, Engine.SaveState.Saved);
+            Assert.Equal("4,5,6\n7,8,9\n"u8.ToArray(), File.ReadAllBytes(Path.Combine(next.Location, "rx-0001.bin")));
         }
         finally { release.Set(); }
         await returned.Task.WaitAsync(Limit);
@@ -327,33 +339,142 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task LowSpaceBeforeConnectingBlocksDeviceAndMidstreamStopsRecording()
+    public async Task LowSpaceAndUnavailableEstimatesCannotStopWrites()
     {
-        long available = RawVolume.StopBytes - 1;
+        long available = 0;
         var catalog = new RawRecordingCatalog(_database)
         {
-            Inspect = _ => new(Interlocked.Read(ref available), DriveType.Removable, "FAT32")
+            Inspect = _ => Interlocked.Read(ref available) is var free && free >= 0
+                ? new(free, DriveType.Removable, "FAT32") : throw new IOException("暂时无法查询")
         };
-        var config = new ConnectionConfig { Type = ConnectionType.Tcp, IpAddress = "127.0.0.1",
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port, AutoReconnect = false };
-        await Assert.ThrowsAsync<RawRecordingException>(() => Engine.StartAsync(new ConnectionFactory(),
-            config, ProtocolConfig.CreateDefaultAsciiTriaxial(), 100, catalog.Create()));
-        Assert.False(_listener.Pending());
-        Assert.False(Engine.IsActive);
-        Assert.Contains("空间不足", Engine.ReceiveFault!.Reason);
-        Interlocked.Exchange(ref available, RawVolume.WarnBytes - 1);
-        var volume = await catalog.CheckAsync(catalog.DefaultDirectory);
-        Assert.Contains("4 GB", volume.Warning(1000, 500, 1000));
-        Assert.Contains("分钟", volume.Warning(1000, 500, 1000));
         var file = catalog.Create();
         file.SpaceInterval = TimeSpan.Zero;
         using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
         await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
-        Assert.Contains("空间即将不足", file.Progress.Warning);
-        Interlocked.Exchange(ref available, RawVolume.StopBytes - 1);
+        Assert.Contains("最后一批读数可能存不下", file.Progress.Warning);
+        Interlocked.Exchange(ref available, -1);
+        await WaitUntilAsync(() => file.Progress.FreeBytes == -1);
+        Interlocked.Exchange(ref available, 2 * RawVolume.WarnBytes);
+        await WaitUntilAsync(() => file.Progress.FreeBytes == 2 * RawVolume.WarnBytes);
+        Assert.Null(file.Progress.Warning);
+        await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
+        await WaitForBytesAsync(12);
+        await Engine.StopAsync().WaitAsync(Limit);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
+        Assert.True(file.Progress.Complete);
+    }
+
+    [Fact]
+    public void WarningsUseTheWholeAvailableSpaceAndStrictThresholds()
+    {
+        var volume = new RawVolume(1800_000_000, DriveType.Fixed, "FAT32");
+        Assert.Null(volume.SpaceWarning(1_000_000));
+        Assert.Contains("30 分钟", volume.SpaceWarning(1_000_001));
+        Assert.Contains("4 GB", volume.MediaWarning(500, 1000));
+        Assert.Contains("分钟", volume.MediaWarning(500, 1000));
+        Assert.Null((volume with { Available = RawVolume.WarnBytes }).SpaceWarning(0));
+        Assert.Equal(RawSpaceLevel.Low, (volume with { Available = RawVolume.CriticalBytes }).Level(0));
+        Assert.Equal(RawSpaceLevel.Critical, (volume with { Available = RawVolume.CriticalBytes - 1 }).Level(0));
+    }
+
+    [Fact]
+    public async Task DamagedRxNeverReachesTheParser()
+    {
+        var file = Catalog.Create();
+        file.WriteRx = (stream, data) =>
+        {
+            var bytes = data.ToArray();
+            bytes[0] ^= 1;
+            stream.Write(bytes);
+        };
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
         await WaitUntilAsync(() => !Engine.IsActive);
-        Assert.True(file.Progress.LowSpace);
-        Assert.Equal(AcquisitionFaultSource.Recording, Engine.ReceiveFault?.Source);
+        Assert.Contains("CRC32", Engine.ReceiveFault!.Reason);
+        Assert.Empty(_accepted);
+        Assert.Equal("不完整", Catalog.Lookup(Assert.Single(await _storage.GetSessionsAsync()).Id).State);
+    }
+
+    [Fact]
+    public async Task ConnectionFailureWithoutBytesIsNotACompleteRecording()
+    {
+        int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _listener.Stop();
+        var file = Catalog.Create();
+        await Assert.ThrowsAsync<System.Net.Sockets.SocketException>(() => Engine.StartAsync(new ConnectionFactory(),
+            new ConnectionConfig { Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = port, AutoReconnect = false },
+            ProtocolConfig.CreateDefaultAsciiTriaxial(), 100, file));
+        Assert.False(file.Progress.Complete);
+        Assert.Equal("未收到数据", Catalog.Lookup(Assert.Single(await _storage.GetSessionsAsync()).Id).State);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiskQuotaOnRxFramesAndSqliteIsRetriedWithoutDuplicates(bool indexStillFull)
+    {
+        var file = Catalog.Create();
+        file.FrameInterval = TimeSpan.MaxValue;
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+        await WaitUntilAsync(() => Engine.SaveState.Saved == 1);
+        using var db = SqliteConnections.Open(_database.ConnectionString);
+        // 自增号达到上限时，SQLite 在实际事务中返回 SQLITE_FULL，不需要填满宿主磁盘。
+        await db.ExecuteAsync("""
+            CREATE TABLE quota(id INTEGER PRIMARY KEY AUTOINCREMENT);
+            INSERT INTO quota VALUES(9223372036854775807);
+            CREATE TRIGGER limit_tail BEFORE INSERT ON readings BEGIN INSERT INTO quota VALUES(NULL); END;
+            """);
+        var id = Engine.SaveState.SessionId!;
+        var turn = _database.WriteTurns.Turn;
+        await turn.WaitAsync();
+        try
+        {
+            // 下一行先接纳并排队。以后的原文没有配额，帧索引只够写半行。
+            await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
+            await WaitUntilAsync(() => _storage.WriteStatus.PendingReadings == 1);
+            file.WriteRx = (stream, data) => WriteWithinLimit(stream, data, 12);
+            file.WriteFrames = (stream, data) => WriteWithinLimit(stream, data, RawIndex.HeaderSize + 60);
+            await peer.GetStream().WriteAsync("7,8,9\n"u8.ToArray());
+            await WaitUntilAsync(() => Engine.ReceiveFault != null);
+        }
+        finally { turn.Release(); }
+
+        try
+        {
+            await WaitUntilAsync(() => Engine.StopError != null && file.Progress.FrameIndexPending);
+            Assert.Equal(1, Engine.SaveState.Pending);
+            Assert.Equal(13, Assert.IsType<Microsoft.Data.Sqlite.SqliteException>(_storage.WriteStatus.WriteFailure).SqliteErrorCode);
+            Assert.Equal(12, file.Progress.Flushed);
+            Assert.Equal(12, Engine.ReceiveFault!.ByteOffset);
+            Assert.Contains("rx-0001.bin", Engine.ReceiveFault.Reason);
+            Assert.Equal("不完整", Catalog.Lookup(id).State);
+            await Assert.ThrowsAnyAsync<Exception>(() => Engine.RetryAsync().WaitAsync(Limit));
+            Assert.Equal(1, Engine.SaveState.Pending);
+        }
+        finally { await db.ExecuteAsync("DROP TRIGGER limit_tail;"); }
+
+        if (!indexStillFull) file.WriteFrames = (stream, data) => stream.Write(data.Span);
+        await Engine.RetryAsync().WaitAsync(Limit);
+        Assert.False(Engine.IsActive);
+        Assert.Equal(0, Engine.SaveState.Pending);
+        Assert.Equal(2, Engine.SaveState.Saved);
+        Assert.NotNull(Assert.Single(await _storage.GetSessionsAsync()).EndedAtUtc);
+        Assert.Equal(new double[] { 1, 4 }, (await _storage.GetReadingsAsync(id)).Select(r => r.ChannelValues[0]));
+        Assert.Equal("1,2,3\n4,5,6\n"u8.ToArray(), File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin")));
+        var manifest = JsonSerializer.Deserialize<RawManifest>(File.ReadAllBytes(Path.Combine(file.Location, "manifest.json")))!;
+        Assert.Equal("不完整", manifest.State);
+        Assert.Equal(12, manifest.End!.Fault!.ByteOffset);
+        Assert.Contains("rx-0001.bin", manifest.End.Reason);
+        Assert.Equal(2, manifest.End.Saved);
+        Assert.Equal(indexStillFull, file.Progress.FrameIndexPending);
+        if (!indexStillFull)
+            Assert.Equal(new long[] { 1, 2 }, Frames(file.Location, id).Select(row => row.Ordinal));
+
+        static void WriteWithinLimit(FileStream stream, ReadOnlyMemory<byte> data, long limit)
+        {
+            int count = (int)Math.Clamp(limit - stream.Position, 0, data.Length);
+            stream.Write(data.Span[..count]);
+            if (count < data.Length) throw new IOException($"{Path.GetFileName(stream.Name)} 空间已满");
+        }
     }
 
     [Fact]

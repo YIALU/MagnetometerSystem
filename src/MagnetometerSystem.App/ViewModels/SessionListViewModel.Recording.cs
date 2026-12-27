@@ -32,7 +32,9 @@ public partial class SessionListViewModel
         try
         {
             if (revision != Interlocked.Read(ref _revision)) return;
-            var ids = Sessions.Select(s => s.Id).Distinct().ToArray();
+            // 数据库先结束时 SessionId 已清空，记录器仍可能在替换清单。
+            string? active = _engine.ActiveRawSessionId ?? _engine.SaveState.SessionId;
+            var ids = Sessions.Select(s => s.Id).Where(id => id != active).Distinct().ToArray();
             var catalog = _rawCatalog!;
             var attachments = await Task.Run(() =>
             {
@@ -45,12 +47,16 @@ public partial class SessionListViewModel
                 return found;
             });
             if (revision != Interlocked.Read(ref _revision)) return;
-            if (_engine.IsActive && _engine.SaveState.SessionId is { } active && _engine.RawProgress is { } progress)
-                attachments[active] = new(active, progress.Directory, progress.Complete ? "完整" :
-                    _engine.ReceiveFault != null ? "不完整" : "保存中", progress.FileBytes);
+            if (_engine.IsActive && active != null)
+            {
+                attachments[active] = _engine.RawProgress is { } progress
+                    ? new(active, progress.Directory, progress.ManifestWarning != null ? "清单未更新" :
+                        progress.Complete ? "完整" : _engine.ReceiveFault != null ? "不完整" : "保存中", progress.FileBytes)
+                    : new(active, null, "未开启");
+            }
             RawAttachments = attachments;
         }
-        catch (Exception ex) { Trace.TraceError($"原始报文登记读取失败: {ex.Message}"); }
+        catch (Exception) { Trace.TraceError("原始报文登记读取失败。"); }
         finally { _lookup.Release(); }
     }
 
