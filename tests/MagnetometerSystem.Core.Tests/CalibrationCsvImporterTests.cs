@@ -613,6 +613,9 @@ public class CalibrationCsvImporterTests
     [InlineData("Date;Time,X [nT],Y [nT],Z [nT],", "2026-12-27;\"12:00:00,123\",1,2,3,")]
     [InlineData("Date\tTime,X [nT],Y [nT],Z [nT],", "2026-12-27\t\"12:00:00,123\",1,2,3,")]
     [InlineData("Time;X [nT],Y [nT],Z [nT],", "t;1,2,3,")]
+    [InlineData("Time;X [nT],Y [nT],Z [nT],", "t;1,2,3")]
+    [InlineData("Time\tX [nT],Y [nT],Z [nT],,", "t\t1,2,3")]
+    [InlineData("Date;Time,X [nT],Y [nT],Z [nT],", "2026-12-27;\"12:00:00,123\",1,2,3")]
     public void EmptyLastColumnOfAMixedHeader_DoesNotMatter(string header, string row)
     {
         var result = CalibrationCsvImporter.Parse([header, row, row], dual: false);
