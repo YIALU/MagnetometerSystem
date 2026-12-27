@@ -373,6 +373,25 @@ public class LiveCalibrationCollectorTests : IDisposable
     private void PublishMany(int count, double value) { for (int i = 0; i < count; i++) Publish(value, value, value); }
 
     [Fact]
+    public async Task ANewConnectionClearsTheLastValuesUntilItsFirstReading_ButAnAutomaticReconnectDoesNot()
+    {
+        var first = new FakeConnection("COM3");
+        _bus.PublishConnectionChanged(first);
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        Publish(50, 50, 50);
+        first.Raise(false);
+        first.Raise(true); // 同一次采集内自动重连：连接对象不变
+        RunUi();
+        Assert.Contains("50.0", Assert.Single(_liveValues));
+
+        _bus.PublishConnectionChanged(null);
+        _bus.PublishConnectionChanged(new FakeConnection("COM8"));
+        RunUi();
+        Assert.Equal("—", _liveValues[^1]);
+        _collector.Stop();
+    }
+
+    [Fact]
     public async Task DisconnectDropsBufferedReadingsKeepsPointsAndTheNextDeviceStartsFresh()
     {
         _bus.PublishConnectionChanged(new FakeConnection("COM3"));

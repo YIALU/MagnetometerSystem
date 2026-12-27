@@ -130,6 +130,7 @@ public class LiveChainContinuityTests
         using var fixture = await Fixture.CreateAsync();
         var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
             new OrthogonalityCorrector(), fixture.Profiles);
+        using var chart = new RealtimeChartViewModel(fixture.Bus);
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
@@ -158,6 +159,8 @@ public class LiveChainContinuityTests
                 await peer.GetStream().WriteAsync(Frames(0, 3).Concat(tail).ToArray());
                 await WaitForAsync(() => vm.ParsedReadingCount == 3);
                 firstSession = Assert.IsType<string>(sessions.ActiveSessionId);
+                chart.RefreshPlot();
+                Assert.Equal("1002 nT", chart.ChannelConfigs[0].LatestValue);
                 accept = listener.AcceptTcpClientAsync();
             } // 对端关闭连接，程序进入自动重连。
 
@@ -165,6 +168,9 @@ public class LiveChainContinuityTests
             {
                 await WaitForAsync(() => vm.IsConnected, TimeSpan.FromSeconds(5));
                 Assert.Equal(firstSession, sessions.ActiveSessionId); // 自动重连不新建会话。
+                chart.RefreshPlot();
+                Assert.Equal("1002 nT", chart.ChannelConfigs[0].LatestValue); // 仍是同一次采集，不清空最新值和统计。
+                Assert.Equal(3, chart.StatisticsRows[0].Count);
                 await peer.GetStream().WriteAsync(Frames(3, 6));
                 await WaitForAsync(() => vm.ParsedReadingCount == 6);
             }
