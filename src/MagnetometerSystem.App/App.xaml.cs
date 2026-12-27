@@ -259,7 +259,7 @@ public partial class App : Application
     {
         await mainVm.ConnectionVM.StopAcquisitionAsync();
         // Stop 已等待真实存储任务；异步刷新的错误文字/计数不能作为提交凭据。
-        if (mainVm.SessionListVM.ActiveSessionId != null)
+        if (mainVm.SessionListVM.HasUnfinishedSession)
             throw new InvalidOperationException("当前会话尚未完成保存，请重试写入后再退出。");
         // 数据库还没完成初始化（迁移中，或新位置无法访问而初始化失败）时没有地方保存设置；
         // 硬要保存只会失败，让窗口永远关不掉。此时也从未开始采集，跳过不丢数据。

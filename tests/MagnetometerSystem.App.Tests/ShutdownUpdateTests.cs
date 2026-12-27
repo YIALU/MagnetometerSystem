@@ -142,6 +142,7 @@ public class ShutdownUpdateTests
         fixture.Window.Left = -10000;
         fixture.Window.Top = -10000;
         fixture.Window.Show();
+        await WpfTestHost.PumpAsync(); // 分开初次布局和随后关闭窗口的等待。
         await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
         fixture.Connection.Feed("1,2,3\n");
         fixture.Connection.DisconnectFrame = "7,8,9\n";
@@ -308,11 +309,23 @@ public class ShutdownUpdateTests
             Assert.True(main.IsLinkActive);
             Assert.True(main.ConnectionVM.IsAcquiring);
         }
-        await WaitForAsync(() => fixture.Storage.WriteStatus.LastError != null || main.LinkTitle == "未连接", seconds: 10);
+        // 等待方可能先报超时，解锁后正在执行的 SQLite 事务仍能提交。
+        // 无论写入方先失败，还是已提交但尚未结束会话，重试都必须完成收尾且不能重复提交。
+        await WaitForAsync(() => fixture.Storage.WriteStatus.LastError != null || fixture.Storage.WriteStatus.PendingReadings == 0, seconds: 10);
+        if (main.LinkTitle != "未连接")
+        {
+            Assert.Equal("已停止，保存未完成", main.LinkTitle);
+            Assert.NotNull(main.SessionListVM.StorageError);
+        }
         await main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
         await WpfTestHost.PumpAsync();
         Assert.Equal("未连接", main.LinkTitle);
-        Assert.NotNull(Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAt);
+        var ended = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        Assert.NotNull(ended.EndedAt);
+        Assert.Equal(1, ended.TotalReadings);
+        Assert.Equal([1d, 2, 3], Assert.Single(await fixture.Storage.GetReadingsAsync(ended.Id)).ChannelValues);
+        Assert.Null(fixture.Storage.WriteStatus.LastError);
+        Assert.Equal(0, fixture.Storage.WriteStatus.PendingReadings);
         await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
         Assert.Equal("采集中", main.LinkTitle);
     });

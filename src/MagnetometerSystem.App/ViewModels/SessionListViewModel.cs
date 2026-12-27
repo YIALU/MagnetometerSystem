@@ -210,6 +210,9 @@ public partial class SessionListViewModel : ObservableObject
         await RefreshSessionsAsync();
     }
 
+    // 关闭窗口时 Dispatcher 可能还没刷新列表。以实际收尾结果为准。
+    internal bool HasUnfinishedSession => _engine.SaveState.SessionId != null;
+
     private void ScheduleSaveState()
     {
         if (Interlocked.Exchange(ref _saveUiPending, 1) != 0) return;
