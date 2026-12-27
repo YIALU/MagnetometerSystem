@@ -48,6 +48,9 @@ public partial class ConnectionViewModel
     }
 
     [RelayCommand]
+    private Task OpenRawRootAsync() => RawFolders.OpenAsync(RawLocation, _rawDialogs);
+
+    [RelayCommand]
     private Task OpenRawDirectoryAsync() => RawFolders.OpenAsync(RawOpenLocation, _rawDialogs);
 
     private async Task<RawFileRecorder?> PrepareRawAsync(int version)

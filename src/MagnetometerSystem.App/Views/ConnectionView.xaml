@@ -170,6 +170,7 @@
                             <TextBlock Text="{Binding RawLocation}" ToolTip="{Binding RawLocation}" TextWrapping="Wrap" Margin="0,0,0,6"/>
                             <WrapPanel>
                                 <Button Content="更换目录…" Command="{Binding SelectRawDirectoryCommand}" Margin="0,0,6,6"/>
+                                <Button Content="打开" Command="{Binding OpenRawRootCommand}" Margin="0,0,6,6"/>
                                 <Button Content="恢复默认" Command="{Binding DefaultRawDirectoryCommand}" Margin="0,0,0,6"/>
                             </WrapPanel>
                             <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"

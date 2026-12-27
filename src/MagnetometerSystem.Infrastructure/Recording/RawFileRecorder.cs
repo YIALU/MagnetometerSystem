@@ -93,7 +93,7 @@ public sealed partial class RawFileRecorder : IRawRecording
                 _lastCheck = Stopwatch.GetTimestamp();
             }).ConfigureAwait(false);
         }
-        catch { ReleaseLater(); throw; }
+        catch { await ReleaseHandlesAsync().ConfigureAwait(false); throw; }
     }
 
     private FileStream CreateIndex(string name, string magic)
@@ -297,15 +297,16 @@ public sealed partial class RawFileRecorder : IRawRecording
                     end.Fault?.Source is not (AcquisitionFaultSource.Recording or AcquisitionFaultSource.ReceiveBacklog);
                 string state = complete ? "完整" : "不完整";
                 long before = _manifestBytes;
-                Manifest(state, end, replace: true);
-                if (!_abandoned.IsEmpty) return;
-                _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
-                // 清单是状态真源。更新登记摘要失败时，最初登记的位置仍可用。
+                // 清单是状态真源，最后才发布。更新登记摘要失败时，最初登记的位置仍可用。
                 try { _catalog.Register(new(_session.Id, Location, state, Progress.FileBytes), replace: true); }
                 catch (Exception error) { Trace.TraceWarning($"原始报文登记摘要更新失败: {error.Message}"); }
+                if (!_abandoned.IsEmpty) return;
+                Manifest(state, end, replace: true);
+                if (_abandoned.IsEmpty)
+                    _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
             }, writing: true).ConfigureAwait(false);
         }
-        finally { ReleaseLater(); }
+        finally { await ReleaseHandlesAsync().ConfigureAwait(false); }
     }
 
     private void Release()
@@ -319,7 +320,7 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     internal Task Released { get; private set; } = Task.CompletedTask;
 
-    private void ReleaseLater()
+    private async Task ReleaseHandlesAsync()
     {
         Released = Task.WhenAll(_abandoned).ContinueWith(completed =>
         {
@@ -327,5 +328,8 @@ public sealed partial class RawFileRecorder : IRawRecording
             try { Release(); }
             catch (Exception error) { Trace.TraceError($"原始报文关闭失败: {error.Message}"); }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        if (!_abandoned.IsEmpty) return;
+        try { await Released.WaitAsync(IoTimeout).ConfigureAwait(false); }
+        catch (TimeoutException) { Trace.TraceWarning("原始报文关闭超时，句柄已隔离。"); }
     }
 }

@@ -189,7 +189,6 @@ public partial class SessionListViewModel : ObservableObject
         _dataExporter = dataExporter;
         _engine = engine;
         _rawCatalog = rawCatalog;
-        if (rawCatalog != null) _engine.StateChanged += () => OnUi(RefreshRawAttachments);
         _orthogonalityCorrector = orthogonalityCorrector;
         _calibrationRepository = calibrationRepository;
         _dialogs = dialogs ?? new WpfDialogService();
@@ -201,6 +200,7 @@ public partial class SessionListViewModel : ObservableObject
             new SortDescription(nameof(SessionInfo.StartedAtUtc), ListSortDirection.Descending));
         Sessions.CollectionChanged += (_, _) => OnPropertyChanged(nameof(EmptyListHint));
 
+        if (rawCatalog != null) _engine.StateChanged += () => OnUi(RefreshRawAttachments);
         _engine.SaveChanged += ScheduleSaveState;
         if (_engine.IsActive) ShowSaveState();
 
