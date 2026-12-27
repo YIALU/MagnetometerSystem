@@ -69,7 +69,7 @@ public partial class SessionListViewModel : ObservableObject
 
     // ---- 选中项 ----
     [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(RefreshCorrectionVersionsCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshCorrectionVersionsCommand), nameof(OpenAttachmentCommand), nameof(RelinkRawCommand))]
     private SessionInfo? _selectedSession;
 
     partial void OnSelectedSessionChanged(SessionInfo? value)
@@ -87,9 +87,9 @@ public partial class SessionListViewModel : ObservableObject
         _ = RefreshCorrectionVersionsAsync();
     }
 
-    private bool CanRefreshCorrectionVersions() => CanUseSession(SelectedSession);
+    private bool CanUseSelectedSession() => CanUseSession(SelectedSession);
 
-    [RelayCommand(CanExecute = nameof(CanRefreshCorrectionVersions))]
+    [RelayCommand(CanExecute = nameof(CanUseSelectedSession))]
     public async Task RefreshCorrectionVersionsAsync()
     {
         var request = ++_correctionVersionsLoad;
@@ -149,7 +149,8 @@ public partial class SessionListViewModel : ObservableObject
     /// <summary>本窗口正在删除的会话；一次只删除一个。</summary>
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(RenameSessionCommand), nameof(EditNotesCommand), nameof(ExportSessionCommand),
-        nameof(PlaybackSessionCommand), nameof(ApplyBatchCorrectionCommand), nameof(RefreshCorrectionVersionsCommand))]
+        nameof(PlaybackSessionCommand), nameof(ApplyBatchCorrectionCommand), nameof(RefreshCorrectionVersionsCommand),
+        nameof(OpenAttachmentCommand), nameof(RelinkRawCommand))]
     private string? _deletingSessionId;
 
     /// <summary>删除进度说明；没有在删除时为 null。</summary>

@@ -30,6 +30,7 @@ public partial class ShutdownUpdateTests
         var alert = Assert.Single(alerts);
         Assert.StartsWith("原始报文写入失败，已停止采集", alert);
         Assert.Contains(vm.RawOpenLocation, alert);
+        Assert.Contains("第 1 段，第 1 块，字节位置 0", banner.Text);
         Assert.Contains("6 字节未确认", banner.Text);
         Assert.Equal(Visibility.Visible, banner.Visibility);
         Assert.Contains("重新连接", banner.Text);

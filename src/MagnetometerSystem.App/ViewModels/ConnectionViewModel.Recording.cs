@@ -92,7 +92,12 @@ public partial class ConnectionViewModel
             fault.Segment == 0 && _engine.ReceivedBytes == 0 ? "未开始采集" : "已停止采集";
         long confirmed = raw?.Flushed ?? 0;
         long unknown = Math.Max(0, _engine.ReceivedBytes - confirmed);
-        string detail = fault.Segment == 0 ? "" : $"第 {fault.Segment} 段，已确认刷盘至第 {raw?.FlushedSequence ?? 0} 块（{confirmed:N0} 字节）。";
+        string detail = fault.Segment == 0 ? "" : $"第 {fault.Segment} 段，";
+        if (fault.BlockSequence > 0 && fault.ByteOffset < _engine.ReceivedBytes)
+            detail += $"第 {fault.BlockSequence} 块，字节位置 {fault.ByteOffset:N0}。";
+        if (fault.Segment > 0)
+            detail += raw is { Flushed: > 0 }
+                ? $"已确认刷盘至第 {raw.FlushedSequence} 块（{confirmed:N0} 字节）。" : "已确认刷盘 0 字节。";
         if (unknown > 0) detail += $"另有 {unknown:N0} 字节未确认。";
         return $"{conclusion}，{stopped}。{fault.Reason}。位置：{fault.Location}。{detail}" +
             $"已接纳 {save.Accepted:N0} 条，已提交 {save.Saved:N0} 条。请检查磁盘空间、连接和权限，或更换保存位置后重新连接。";

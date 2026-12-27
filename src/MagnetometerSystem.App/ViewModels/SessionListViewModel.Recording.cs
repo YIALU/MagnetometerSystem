@@ -68,13 +68,13 @@ public partial class SessionListViewModel
         catch (TimeoutException) { return $"{message}\n目录暂时无法访问，大小未知。登记编号：{id}"; }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSelectedSession))]
     private Task OpenAttachmentAsync() => RawFolders.OpenAsync(SelectedRaw?.Directory, _dialogs);
 
     [RelayCommand]
     private Task OpenCatalogAsync() => RawFolders.OpenAsync(_rawCatalog?.CatalogDirectory, _dialogs);
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUseSelectedSession))]
     private async Task RelinkRawAsync()
     {
         if (_rawCatalog == null || SelectedSession is not { } selected || selected.Id == ActiveSessionId ||
