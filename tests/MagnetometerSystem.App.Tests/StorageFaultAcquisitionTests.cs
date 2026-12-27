@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -39,6 +40,8 @@ public class StorageFaultAcquisitionTests
                     await blocker.OpenAsync();
                     using var transaction = blocker.BeginTransaction();
                     fixture.Transport.Feed("1,2,3\n4,5,6\n");
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    while (Volatile.Read(ref accepted) < 2) await Task.Delay(5, timeout.Token);
                     Assert.Equal(2, Volatile.Read(ref accepted));
                     transaction.Rollback();
                 }
@@ -46,11 +49,11 @@ public class StorageFaultAcquisitionTests
                 await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(fixture.Transport.IsConnected); // Physical disconnect is intentionally still waiting.
                 long pending = fixture.Storage.WriteStatus.PendingReadings;
-                long bufferedAndAccepted = fixture.Sessions.ActiveSessionReadingCount;
+                Assert.Equal(2, fixture.Engine.SaveState.Accepted);
                 byte[] packet = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("100,200,300\n", 100)));
                 for (int i = 0; i < 1000; i++) fixture.Transport.Feed(packet);
                 Assert.Equal(2, Volatile.Read(ref accepted));
-                Assert.Equal(bufferedAndAccepted, fixture.Sessions.ActiveSessionReadingCount);
+                Assert.Equal(2, fixture.Engine.SaveState.Accepted);
                 Assert.Equal(pending, fixture.Storage.WriteStatus.PendingReadings);
                 Assert.Equal(1, Volatile.Read(ref faultCount));
             }).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
@@ -60,6 +63,8 @@ public class StorageFaultAcquisitionTests
             await Assert.ThrowsAsync<IOException>(() => fixture.ConnectionVm.StopAcquisitionAsync());
             Assert.False(fixture.Transport.IsConnected);
             Assert.Null(fixture.Bus.CurrentConnection);
+            Assert.Equal(2, fixture.Engine.SaveState.Accepted);
+            Assert.Equal(1_200_000, fixture.Engine.UnacceptedBytes);
             Assert.Equal(2, fixture.Storage.WriteStatus.PendingReadings);
             Assert.NotNull(fixture.Sessions.ActiveSessionId);
             Assert.Null(Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAt);
@@ -135,7 +140,7 @@ public class StorageFaultAcquisitionTests
             Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
             Assert.NotNull(Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAt);
 
-            await fixture.Bus.PublishAcquisitionRecoveryCompletedAsync(originalSession);
+            await fixture.Engine.RetryAsync();
             Assert.Equal(1, stopped); // Repeated completion is idempotent.
             await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null); // Exactly one click.
             string nextSession = fixture.Sessions.ActiveSessionId!;
@@ -143,7 +148,7 @@ public class StorageFaultAcquisitionTests
             Assert.NotEqual(originalSession, nextSession);
             Assert.True(fixture.ConnectionVm.IsConnected);
             Assert.True(fixture.ConnectionVm.IsAcquiring);
-            await fixture.Bus.PublishAcquisitionRecoveryCompletedAsync(originalSession);
+            await fixture.Engine.RetryAsync();
             Assert.Equal(1, stopped); // A stale session cannot stop the new acquisition.
             Assert.True(fixture.ConnectionVm.IsAcquiring);
             fixture.Transport.Feed("7,8,9\n");
@@ -173,6 +178,9 @@ public class StorageFaultAcquisitionTests
         };
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
         fixture.Transport.Feed(string.Concat(Enumerable.Repeat("1,2,3\n", 100)));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (Volatile.Read(ref displayed) < 3 || fixture.ConnectionVm.ParsedReadingCount < 3)
+            await Task.Delay(5, deadline.Token);
         Assert.Equal(3, accepted);
         Assert.Equal(3, fixture.Sessions.ActiveSessionReadingCount);
         Assert.Equal(3, displayed); // The fault happened after the third reading was accepted.
@@ -200,9 +208,9 @@ public class StorageFaultAcquisitionTests
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
         string firstSession = fixture.Sessions.ActiveSessionId!;
         await fixture.ExecuteAsync("CREATE TRIGGER fail_admission_save BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'admission disk failure'); END;");
-        var parserField = typeof(ConnectionViewModel).GetField("_parser", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        using var parser = new PauseSecondReadingParser((IDataParser)parserField.GetValue(fixture.ConnectionVm)!);
-        parserField.SetValue(fixture.ConnectionVm, parser);
+        var parserField = fixture.Receiver.GetType().GetField("_parser", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var parser = new PauseSecondReadingParser((IDataParser)parserField.GetValue(fixture.Receiver)!);
+        parserField.SetValue(fixture.Receiver, parser);
         Task receive = Task.CompletedTask;
         try
         {
@@ -217,6 +225,8 @@ public class StorageFaultAcquisitionTests
             await fault.Task.WaitAsync(TimeSpan.FromSeconds(3));
             parser.ReleaseSecond.Set();
             await receive.WaitAsync(TimeSpan.FromSeconds(3));
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (fixture.ConnectionVm.ParsedReadingCount < 1) await Task.Delay(5, deadline.Token);
             await WpfTestHost.PumpAsync();
 
             Assert.Equal(1, fixture.Sessions.ActiveSessionReadingCount);
@@ -225,11 +235,10 @@ public class StorageFaultAcquisitionTests
             Assert.Equal(new double[] { 1, 2, 3 }, Assert.Single(displayed).ChannelValues);
             Assert.Equal(1, fixture.Storage.WriteStatus.PendingReadings);
             fixture.Transport.Feed("100,200,300\n");
-            Assert.Single(raw);
-            Assert.Single(displayed);
-
             fixture.Transport.ReleaseDisconnect.TrySetResult();
             await Assert.ThrowsAsync<IOException>(() => fixture.ConnectionVm.StopAcquisitionAsync());
+            Assert.Single(raw);
+            Assert.Single(displayed);
             await fixture.ExecuteAsync("DROP TRIGGER fail_admission_save;");
             await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
@@ -260,14 +269,12 @@ public class StorageFaultAcquisitionTests
     {
         await using var fixture = await Fixture.CreateAsync();
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
-        long connectionGeneration = (long)typeof(ConnectionViewModel)
-            .GetField("_acquisitionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fixture.ConnectionVm)!;
-        long sessionGeneration = (long)typeof(SessionListViewModel)
-            .GetField("_sessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fixture.Sessions)!;
+        var oldReceiver = fixture.Receiver;
+        var session = typeof(AcquisitionEngine).GetField("_session", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fixture.Engine)!;
         var delayedWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var observer = (Task)typeof(SessionListViewModel)
+        var observer = (Task)session.GetType()
             .GetMethod("ObserveWriteAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(fixture.Sessions, new object[] { (Func<Task>)(() => delayedWrite.Task), sessionGeneration })!;
+            .Invoke(session, [delayedWrite.Task, fixture.Sessions.ActiveSessionId])!;
         fixture.Transport.ReleaseDisconnect.TrySetResult();
         await fixture.ConnectionVm.StopAcquisitionAsync();
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
@@ -277,9 +284,9 @@ public class StorageFaultAcquisitionTests
 
         // Replay captured fault work after recovery/reconnect. Reusing the transport
         // means connection identity alone is insufficient to protect the new session.
-        var oldCleanup = (Task)typeof(ConnectionViewModel)
-            .GetMethod("StopFaultedAcquisitionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(fixture.ConnectionVm, new object[] { fixture.Transport, connectionGeneration })!;
+        var oldCleanup = (Task)typeof(AcquisitionEngine)
+            .GetMethod("StopAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(fixture.Engine, [oldReceiver])!;
         await oldCleanup;
         delayedWrite.TrySetException(new IOException("late error from previous session"));
         await observer;
@@ -326,6 +333,8 @@ public class StorageFaultAcquisitionTests
         private int _parsed;
         public TaskCompletionSource SecondParsed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ManualResetEventSlim ReleaseSecond { get; } = new(false);
+        public long ConsumedBytes => inner.ConsumedBytes;
+        public void Feed(byte[] data, int offset, int count, DateTime at) => inner.Feed(data, offset, count, at);
         public void Feed(byte[] data, int offset, int count) => inner.Feed(data, offset, count);
         public bool TryParse(out MagnetometerReading? reading)
         {
@@ -583,6 +592,8 @@ public class StorageFaultAcquisitionTests
         public required DataBus Bus { get; init; }
         public required SessionListViewModel Sessions { get; init; }
         public required ConnectionViewModel ConnectionVm { get; init; }
+        public required AcquisitionEngine Engine { get; init; }
+        public object Receiver => typeof(AcquisitionEngine).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Engine)!;
         public required DelayedDisconnectConnection Transport { get; init; }
         private string DatabasePath { get; init; } = "";
 
@@ -595,11 +606,13 @@ public class StorageFaultAcquisitionTests
             var storage = new SqliteStorageService(database, bus);
             var profiles = new SqliteCalibrationRepository(database);
             var corrector = new OrthogonalityCorrector();
-            var sessions = new SessionListViewModel(decorateStorage?.Invoke(storage) ?? storage, new CsvExporter(storage), bus, corrector, profiles);
+            var decorated = decorateStorage?.Invoke(storage) ?? storage;
+            var engine = new AcquisitionEngine(bus, decorated);
+            var sessions = new SessionListViewModel(decorated, new CsvExporter(storage), engine, corrector, profiles);
             var transport = new DelayedDisconnectConnection();
-            var connectionVm = new ConnectionViewModel(new Factory(transport), bus, corrector, profiles);
+            var connectionVm = new ConnectionViewModel(new Factory(transport), engine, profiles);
             return new Fixture { Database = database, DatabasePath = path, Bus = bus, Storage = storage,
-                Sessions = sessions, ConnectionVm = connectionVm, Transport = transport };
+                Sessions = sessions, ConnectionVm = connectionVm, Engine = engine, Transport = transport };
         }
 
         public async Task ExecuteAsync(string sql)

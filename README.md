@@ -27,6 +27,7 @@
 - **连接与协议**：串口或 TCP 连接。ASCII 与二进制协议可配置字段映射、帧结构、字节序、缩放、校验和通道单位，协议可导入、导出为 JSON。按协议关联的命令组填写参数发送命令，也可自由发送 ASCII / HEX。
 - **可靠记录**：连接前准备会话，原始读数（协议解析后、校正前的值）自动保存到本地数据库。暂停显示、折叠面板或切换页面都不影响保存；断开和退出时等待最后一批写入完成，保存失败会停止接收并提示，修复后可重试。
 - **实时曲线**：单图叠加或多图分列，温度等不同单位的通道使用独立坐标轴。可调整通道显示、颜色、顺序和显示偏移，添加总场、梯度及公式计算通道，并使用滚动统计、区间统计和显示滤波。
+- **读数时间**取自收齐这一帧的时刻。同一块里的多条读数按顺序相隔 0.1 微秒。CTMBS 沿用设备时分秒。TCP 重连后沿用同一会话，断线前后的半帧分开处理。
 - **通信诊断**：窗口顶部的数据链路条始终显示 接收 → 解析 → 保存 三段计数与实测频率。原始报文逐帧给出解析结论和拒收原因，不连接设备也可用当前协议试解析一段数据；命令收发记录写明应答判定与耗时。
 - **数据管理**：浏览已保存的会话，按记录时间回放（连接期间不可用），按时间、通道和精度导出 CSV；对已保存会话分析噪声、漂移与数据质量。
 - **可选改正**：正交度拟合参数按需用于实时或历史数据，原始值始终保留。偏移 / 增益页目前只保存和管理参数，采集、曲线和导出都不会套用。
@@ -86,7 +87,7 @@ dotnet run --project src/MagnetometerSystem.App/MagnetometerSystem.App.csproj
 dotnet test MagnetometerSystem.sln -c Debug --no-build -m:1
 ```
 
-`src/MagnetometerSystem.App` 为桌面界面，`Core` 为协议、通信与计算，`Infrastructure` 为数据库、配置与导出；测试位于 `tests`。手动联调可用上面的串口模拟器；根目录的 `magnetometer_test.py` 是早期的命令行发送脚本，用法见[测试与验收](docs/testing-and-acceptance.md)。
+`src/MagnetometerSystem.App` 为桌面界面，[`Core/Acquisition`](src/MagnetometerSystem.Core/Acquisition) 负责从连接、分段接收到保存和停止的全过程，可独立于界面运行，协议、通信与计算也在 `Core`，`Infrastructure` 为数据库、配置与导出；测试位于 `tests`。手动联调可用上面的串口模拟器；根目录的 `magnetometer_test.py` 是早期的命令行发送脚本，用法见[测试与验收](docs/testing-and-acceptance.md)。
 
 ## 项目文档
 

@@ -16,6 +16,12 @@ public interface IDeviceConnection : IAsyncDisposable
     /// <summary>连接状态变化时触发</summary>
     event EventHandler<bool> ConnectionStateChanged;
 
+    /// <summary>
+    /// 按读取顺序界定连续字节流，首块之前为 true，最后一次 DataReceived 返回后为 false。
+    /// 自动重连开始新段。连接状态通知可早于尾块，不能拿来划分段。旧连接实现默认不提供段界。
+    /// </summary>
+    event EventHandler<bool>? ReceiveSegmentChanged { add { } remove { } }
+
     /// <summary>当前是否已连接</summary>
     bool IsConnected { get; }
 

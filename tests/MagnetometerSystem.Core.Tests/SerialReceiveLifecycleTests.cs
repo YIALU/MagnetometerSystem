@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.IO.Ports;
 using System.Reflection;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
@@ -12,10 +14,90 @@ public class SerialReceiveLifecycleTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
+    [Fact]
+    public async Task OpenAndReentrantNotificationsStayOrderedAcrossReadErrors()
+    {
+        await using var connection = new SerialDeviceConnection(new ConnectionConfig());
+        var events = new List<string>();
+        var lockStates = new List<bool>();
+        var io = GetIoGate(connection);
+        connection.ReceiveSegmentChanged += (_, start) =>
+        {
+            lockStates.Add(Monitor.IsEntered(io));
+            events.Add(start ? "start" : "end");
+        };
+        connection.ConnectionStateChanged += (_, connected) => events.Add(connected ? "up" : "down");
+        // 第一个订阅者同步触发下一次可读通知，第二个订阅者仍须按实际读取顺序拿到数据。
+        connection.DataReceived += (_, bytes) =>
+        {
+            if (bytes[0] == 1)
+                ReadAndPublish(connection, () => { events.Add("read 2"); return [2]; });
+        };
+        connection.DataReceived += (_, bytes) =>
+        {
+            lockStates.Add(Monitor.IsEntered(io));
+            events.Add($"deliver {bytes[0]}");
+        };
+        // 不打开系统端口，在 Open 返回前模拟立即到达的通知。
+        connection.OpenAndStartReceiving(new SerialPort(), () =>
+            ReadAndPublish(connection, () => { events.Add("read 1"); return [1]; }));
+        ReadAndPublish(connection, () => throw new IOException("read interrupted"));
+        ReadAndPublish(connection, () => { events.Add("read 3"); return [3]; });
+        await connection.DisconnectAsync().WaitAsync(Timeout);
+        Assert.Equal(new[] { "start", "up", "read 1", "deliver 1", "read 2", "deliver 2",
+            "down", "read 3", "deliver 3", "end", "down" }, events);
+        Assert.All(lockStates, held => Assert.False(held));
+    }
+
+    [Fact]
+    public async Task ConcurrentNotificationCannotReadAheadAndClosingWaitsForDelivery()
+    {
+        await using var connection = new SerialDeviceConnection(new ConnectionConfig());
+        var events = new ConcurrentQueue<string>();
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseFirst = new ManualResetEventSlim();
+        using var releaseSecond = new ManualResetEventSlim();
+        connection.ReceiveSegmentChanged += (_, start) => events.Enqueue(start ? "start" : "end");
+        connection.DataReceived += (_, bytes) =>
+        {
+            bool first = bytes[0] == 1;
+            (first ? firstEntered : secondEntered).TrySetResult();
+            if (!(first ? releaseFirst : releaseSecond).Wait(Timeout + Timeout)) events.Enqueue("timeout");
+            events.Enqueue($"deliver {bytes[0]}");
+        };
+        connection.OpenAndStartReceiving(new SerialPort(), () => { });
+        var one = Task.Run(() => ReadAndPublish(connection, () => { events.Enqueue("read 1"); return [1]; }));
+        try
+        {
+            await firstEntered.Task.WaitAsync(Timeout);
+            var two = Task.Run(() =>
+            {
+                secondAttempt.TrySetResult();
+                ReadAndPublish(connection, () => { events.Enqueue("read 2"); return [2]; });
+            });
+            await secondAttempt.Task.WaitAsync(Timeout);
+            await Assert.ThrowsAsync<TimeoutException>(() => secondEntered.Task.WaitAsync(TimeSpan.FromMilliseconds(100)));
+            releaseFirst.Set();
+            await secondEntered.Task.WaitAsync(Timeout);
+            var stop = connection.DisconnectAsync();
+            await Assert.ThrowsAsync<TimeoutException>(() => stop.WaitAsync(TimeSpan.FromMilliseconds(100)));
+            releaseSecond.Set();
+            await Task.WhenAll(one, two, stop).WaitAsync(Timeout);
+            Assert.Equal(new[] { "start", "read 1", "deliver 1", "read 2", "deliver 2", "end" }, events);
+        }
+        finally
+        {
+            releaseFirst.Set();
+            releaseSecond.Set();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BlockedReceiveSubscriberDoesNotPreventDisconnectOrDispose(bool dispose)
+    public async Task WithoutOpenPortBlockedSubscriberDoesNotHoldTheIoLockDuringDisconnectOrDispose(bool dispose)
     {
         var connection = new SerialDeviceConnection(new ConnectionConfig());
         object ioGate = GetIoGate(connection);

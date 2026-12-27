@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.Core.Calibration;
@@ -70,7 +71,7 @@ public class SessionClockChangeTests
         var storage = new ObservedStorage(inner);
         try
         {
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(), new SqliteCalibrationRepository(database)) { Time = clock };
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), new AcquisitionEngine(bus, storage, clock), new OrthogonalityCorrector(), new SqliteCalibrationRepository(database));
             await test(bus, sessions, storage, clock);
         }
         finally

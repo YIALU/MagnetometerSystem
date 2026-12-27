@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -217,7 +218,7 @@ public class HistoryReadTests(ITestOutputHelper output)
         var session = await db.SaveAsync(start, start.AddSeconds(2), Enumerable.Range(0, 3).Select(i => Reading(start.AddSeconds(i), 10 + i)));
         var storage = new ObservedStorage(db.Storage);
         var exporter = new ObservedExporter(new CsvExporter(db.Storage));
-        var vm = new SessionListViewModel(storage, exporter, new DataBus(), new OrthogonalityCorrector(), new SqliteCalibrationRepository(db.Initializer));
+        var vm = new SessionListViewModel(storage, exporter, new AcquisitionEngine(new DataBus(), storage), new OrthogonalityCorrector(), new SqliteCalibrationRepository(db.Initializer));
         await vm.EnsureLoadedAsync();
         var dir = Directory.CreateTempSubdirectory("batch-export-");
         try

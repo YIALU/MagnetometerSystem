@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -216,9 +217,10 @@ public class BusyDatabaseMessageTests
             app.Repository = new SqliteCalibrationRepository(database);
             var corrector = new OrthogonalityCorrector();
             var updates = new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }), app.Preferences);
-            app.Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), app.Bus, corrector, app.Repository),
+            var engine = new AcquisitionEngine(app.Bus, app.Storage);
+            app.Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), engine, app.Repository),
                 new RealtimeChartViewModel(app.Bus, app.Preferences),
-                new SessionListViewModel(app.Storage, new CsvExporter(app.Storage), app.Bus, corrector, app.Repository, app.Dialogs),
+                new SessionListViewModel(app.Storage, new CsvExporter(app.Storage), engine, corrector, app.Repository, app.Dialogs),
                 new HistoryPlaybackViewModel(app.Storage, app.Bus, corrector, app.Repository),
                 new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), app.Repository, app.Bus, app.Storage),
                 new SensorCalibrationViewModel(app.Repository), new SettingsViewModel(app.Config, updates, database),

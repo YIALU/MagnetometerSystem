@@ -1,0 +1,318 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using Dapper;
+using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Core.Communication;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Core.Storage;
+using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Tests;
+
+namespace MagnetometerSystem.Infrastructure.Tests;
+
+/// <summary>不用界面，直接从真实 TCP 对端送入字节，按接纳顺序和 SQLite 自增 ID 分别核对。</summary>
+public sealed class HeadlessAcquisitionTests : IAsyncLifetime
+{
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
+    private readonly string _directory = Path.Combine(Path.GetTempPath(), $"headless-{Guid.NewGuid():N}");
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly ManualClock _time = new();
+    private readonly ConcurrentQueue<MagnetometerReading> _accepted = new();
+    private DatabaseInitializer _database = null!;
+    private DataBus _bus = null!;
+    private SqliteStorageService _storage = null!;
+    private AcquisitionEngine _engine = null!;
+    private int _ended, _stopped;
+
+    public async Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_directory);
+        _database = new DatabaseInitializer(Path.Combine(_directory, "readings.db"));
+        await _database.InitializeAsync();
+        _bus = new DataBus { Clock = new AcquisitionClock(_time) };
+        _storage = new SqliteStorageService(_database, _bus);
+        _engine = new AcquisitionEngine(_bus, _storage, _time);
+        _bus.ReadingReceived += _accepted.Enqueue;
+        _bus.SessionEnded += _ => Interlocked.Increment(ref _ended);
+        _bus.AcquisitionStopped += () => Interlocked.Increment(ref _stopped);
+        _listener.Start();
+    }
+
+    public async Task DisposeAsync()
+    {
+        try { await _engine.StopAsync().WaitAsync(Limit); }
+        finally
+        {
+            _listener.Stop();
+            _storage.Dispose();
+            TestPools.Clear(_database.DatabasePath);
+            Directory.Delete(_directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImmediateFirstFrameAndMixedInputMatchTheOriginalAcquisition(bool binary)
+    {
+        // 与 App.Tests 的 AcquisitionBoundaryTests 使用同一组输入，含坏帧和残尾。
+        var protocol = binary ? ProtocolConfig.CreateDefaultBinaryTriaxialSegments() : ProtocolConfig.CreateDefaultAsciiTriaxial();
+        var first = binary ? Convert.FromHexString("AA550C0000C8420000004000004040390DAA55") : "00100.00,2,3\r\n4,"u8.ToArray();
+        var rest = binary ? Convert.FromHexString("0C000080400000A0400000C040AC0D" +
+            "AA550C0000F0C00000004100001041D30DAA550C000000000000304100004041830DAA55")
+            : ",6\r\n-7.5,8,9\n0,11,12\n13,14"u8.ToArray();
+        using var peer = await StartAsync(first, protocol);
+        await peer.GetStream().WriteAsync(rest);
+        await WaitForBytesAsync(first.Length + rest.Length);
+        await _engine.StopAsync().WaitAsync(Limit);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [[100, 2, 3], [-7.5, 8, 9], [0, 11, 12]]);
+        Assert.True(_engine.ParseErrors > 0);
+        Assert.Equal(protocol.DerivedChannelNames, session.ChannelNames);
+        Assert.Equal(protocol.DerivedChannelUnits, session.ChannelUnits);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SameClockSampleIncludesTheLastFrameInTheSession(bool smallSync)
+    {
+        var start = _time.UtcNow;
+        using var peer = await StartAsync("1,2,3\n4,5,6\n7,8,9\n"u8.ToArray());
+        if (smallSync)
+        {
+            _time.Jump(TimeSpan.FromSeconds(-1));
+            await peer.GetStream().WriteAsync("7,8,0\n"u8.ToArray());
+            await WaitForBytesAsync(24);
+        }
+        await _engine.StopAsync().WaitAsync(Limit);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, smallSync
+            ? [[1, 2, 3], [4, 5, 6], [7, 8, 9], [7, 8, 0]]
+            : [[1, 2, 3], [4, 5, 6], [7, 8, 9]]);
+        Assert.Equal(start.AddTicks(2), session.EndedAtUtc);
+    }
+
+    [Fact]
+    public async Task SlowRecorderKeepsReceiptTimesAndConcurrentStopsDrainOneTail()
+    {
+        var recorder = new PausedRecorder();
+        var protocol = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        var first = "1,2,3\n4,5,"u8.ToArray();
+        var rest = "6\n7,8,9\n"u8.ToArray();
+        var start = _time.UtcNow;
+        using var peer = await StartAsync(first, protocol, recorder);
+        try
+        {
+            await recorder.Entered.Task.WaitAsync(Limit);
+            protocol.FieldMappings[0].Scale = 100; // 采集开始后更改草稿，不能改变还在排队的字节的含义。
+            _time.Advance(TimeSpan.FromSeconds(2));
+            _time.Jump(TimeSpan.FromHours(-8));
+            await peer.GetStream().WriteAsync(rest);
+            await WaitForBytesAsync(first.Length + rest.Length);
+            Assert.Empty(_accepted);
+            Assert.Equal(0, _engine.SaveState.Accepted);
+            _time.Advance(TimeSpan.FromSeconds(1));
+            var stop = _engine.StopAsync();
+            await WaitUntilAsync(() => _engine.IsStoppedUnsaved);
+            var again = _engine.StopAsync();
+            Assert.False(stop.IsCompleted);
+            Assert.False(again.IsCompleted);
+            Assert.True(_bus.IsLiveAcquisitionActive);
+            _time.Advance(TimeSpan.FromMinutes(10));
+            recorder.Release.TrySetResult();
+            await Task.WhenAll(stop, again).WaitAsync(Limit);
+        }
+        finally { recorder.Release.TrySetResult(); }
+
+        Assert.Equal(1, _ended);
+        Assert.Equal(1, _stopped);
+        recorder.CheckSegments([[.. first, .. rest]]);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [[1, 2, 3], [4, 5, 6], [7, 8, 9]]);
+        Assert.Equal(start.AddSeconds(3), session.EndedAtUtc);
+        Assert.Equal(TimeSpan.FromHours(-8), Assert.Single(session.ClockJumps).Change);
+        var completed = start.AddSeconds(2);
+        Assert.Equal(new[] { start, completed, completed.AddTicks(1) }, _accepted.Select(r => r.TimestampUtc));
+    }
+
+    [Fact]
+    public async Task QueuedHalfFrameCannotCrossAReconnectOrAManualRestart()
+    {
+        var recorder = new PausedRecorder();
+        var first = "1,2,3\n4,5,"u8.ToArray();
+        var next = "6\n7,8,9\n10,11,"u8.ToArray();
+        string? id;
+        try
+        {
+            using (var peer = await StartAsync(first, recorder: recorder, reconnect: true))
+            {
+                id = _engine.SaveState.SessionId;
+                Assert.NotNull(id);
+                await recorder.Entered.Task.WaitAsync(Limit);
+            }
+            using var reconnected = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
+            await reconnected.GetStream().WriteAsync(next);
+            await WaitForBytesAsync(first.Length + next.Length);
+            Assert.Equal(id, _engine.SaveState.SessionId);
+            Assert.Empty(_accepted);
+            recorder.Release.TrySetResult();
+            await _engine.StopAsync().WaitAsync(Limit);
+        }
+        finally { recorder.Release.TrySetResult(); }
+        recorder.CheckSegments([first, next]);
+        var original = Assert.Single(await _storage.GetSessionsAsync());
+        Assert.Equal(id, original.Id);
+        await CheckRowsAsync(original, [[1, 2, 3], [7, 8, 9]]);
+
+        _accepted.Clear();
+        _time.Advance(TimeSpan.FromMinutes(1));
+        using var fresh = await StartAsync("12\n13,14,15\n"u8.ToArray());
+        await _engine.StopAsync().WaitAsync(Limit);
+        var sessions = await _storage.GetSessionsAsync();
+        Assert.Equal(2, sessions.Count);
+        Assert.Equal(2, sessions.Single(s => s.Id == id).TotalReadings);
+        await CheckRowsAsync(sessions.Single(s => s.Id != id), [[13, 14, 15]]);
+        Assert.Equal(2, _ended);
+        Assert.Equal(2, _stopped);
+    }
+
+    [Fact]
+    public async Task SqliteFailureDrainsReceivedBlocksButRetryOnlySavesTheUncommittedReading()
+    {
+        var first = "1,2,3\n"u8.ToArray();
+        var pending = "4,5,6\n"u8.ToArray();
+        var tail = "7,8,9\n"u8.ToArray();
+        var recorder = new PausedRecorder(first.Length + pending.Length);
+        using var peer = await StartAsync(first, recorder: recorder);
+        await WaitUntilAsync(() => _engine.SaveState.Saved == 1);
+        using var db = SqliteConnections.Open(_database.ConnectionString);
+        await db.ExecuteAsync("CREATE TRIGGER fail_live BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
+        try
+        {
+            var turn = _database.WriteTurns.Turn;
+            await turn.WaitAsync();
+            try
+            {
+                _time.Advance(TimeSpan.FromSeconds(1));
+                await peer.GetStream().WriteAsync(pending);
+                await WaitUntilAsync(() => _storage.WriteStatus.PendingReadings == 1);
+                Assert.Equal(2, _engine.SaveState.Accepted);
+                Assert.Equal(1, _engine.SaveState.Saved);
+                // 后一帧已经收齐，仍在记录环节等待；这时让前一批事务失败。
+                await peer.GetStream().WriteAsync(tail);
+                await WaitForBytesAsync(first.Length + pending.Length + tail.Length);
+                await recorder.Entered.Task.WaitAsync(Limit);
+            }
+            finally { turn.Release(); }
+            await WaitUntilAsync(() => _engine.IsStoppedUnsaved && !_engine.SaveState.Recording);
+            recorder.Release.TrySetResult();
+            await Assert.ThrowsAsync<IOException>(() => _engine.StopAsync().WaitAsync(Limit));
+            Assert.True(_bus.IsLiveAcquisitionActive);
+            Assert.Equal(0, _stopped);
+            Assert.Equal(1, _engine.SaveState.Pending);
+            Assert.Equal(tail.Length, _engine.UnacceptedBytes);
+            Assert.Null(Assert.Single(await _storage.GetSessionsAsync()).EndedAt);
+            Assert.Equal(1, await db.ExecuteScalarAsync<long>("SELECT count(*) FROM readings"));
+            recorder.CheckSegments([[.. first, .. pending, .. tail]]);
+            _time.Advance(TimeSpan.FromHours(1));
+        }
+        finally
+        {
+            recorder.Release.TrySetResult();
+            await db.ExecuteAsync("DROP TRIGGER fail_live;");
+            await _engine.RetryAsync().WaitAsync(Limit);
+        }
+        recorder.CheckSegments([[.. first, .. pending, .. tail]]);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [[1, 2, 3], [4, 5, 6]]);
+        Assert.Equal(TimeSpan.FromSeconds(1), session.Duration);
+        Assert.Equal(1, _ended);
+        Assert.Equal(1, _stopped);
+    }
+
+    private async Task<TcpClient> StartAsync(byte[] first, ProtocolConfig? protocol = null, IBlockRecorder? recorder = null, bool reconnect = false)
+    {
+        var accept = _listener.AcceptTcpClientAsync();
+        var start = _engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+        {
+            Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)_listener.LocalEndpoint).Port,
+            AutoReconnect = reconnect, ReconnectDelayMs = 50, MaxReconnectAttempts = 2
+        }, protocol ?? ProtocolConfig.CreateDefaultAsciiTriaxial(), 1000, recorder);
+        if (await Task.WhenAny(accept, start).WaitAsync(Limit) == start) await start;
+        var peer = await accept.WaitAsync(Limit);
+        try
+        {
+            await peer.GetStream().WriteAsync(first); // 对端接通即发，不等 StartAsync 返回
+            await start.WaitAsync(Limit);
+            await WaitForBytesAsync(first.Length);
+            return peer;
+        }
+        catch { peer.Dispose(); throw; }
+    }
+
+    private async Task WaitForBytesAsync(long count)
+    {
+        await WaitUntilAsync(() => _engine.ReceivedBytes >= count);
+        Assert.Equal(count, _engine.ReceivedBytes);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(Limit);
+        while (!condition()) await Task.Delay(5, timeout.Token);
+    }
+
+    private async Task CheckRowsAsync(SessionInfo session, double[][] expected)
+    {
+        var state = _engine.SaveState;
+        Assert.Null(state.SessionId);
+        Assert.False(state.Recording);
+        Assert.Null(state.Failure);
+        Assert.Null(state.WriteError);
+        Assert.Null(_engine.ReceiveError);
+        Assert.False(_bus.IsLiveAcquisitionActive);
+        Assert.Null(_bus.CurrentConnection);
+        Assert.NotNull(session.EndedAtUtc);
+        Assert.Equal(expected.Length, state.Accepted);
+        Assert.Equal(expected.Length, state.Saved);
+        Assert.Equal(0, state.Pending);
+        Assert.Equal(0, _storage.WriteStatus.PendingReadings);
+        Assert.Equal(expected.Length, session.TotalReadings);
+        Assert.Equal(expected, _accepted.Select(r => r.ChannelValues).ToArray());
+        var rows = (await _storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).ToArray();
+        Assert.Equal(expected, rows.Select(r => r.ChannelValues).ToArray());
+        Assert.Equal(_accepted.Select(r => r.TimestampUtc), rows.Select(r => r.TimestampUtc));
+    }
+
+    private sealed class PausedRecorder(int passBytes = 0) : IBlockRecorder
+    {
+        private readonly List<ReceivedBlock> _blocks = [];
+        private int _written;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask AppendAsync(ReceivedBlock block)
+        {
+            if (_written >= passBytes)
+            {
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(Limit + Limit);
+            }
+            _blocks.Add(block with { Data = block.Data.ToArray() });
+            _written += block.Data.Length;
+        }
+
+        public void CheckSegments(byte[][] expected)
+        {
+            Assert.NotEmpty(_blocks);
+            Assert.Equal(Enumerable.Range(1, _blocks.Count).Select(i => (long)i), _blocks.Select(b => b.Sequence));
+            Assert.All(_blocks, b => Assert.Equal(DateTimeKind.Utc, b.ReceivedAtUtc.Kind));
+            // TCP 可以任意切包；逐字节核对所属段和内容，不能假定一次 Write 就是一个块。
+            Assert.Equal(expected.SelectMany((data, i) => data.Select(value => ((long)i + 1, value))),
+                _blocks.SelectMany(b => b.Data.ToArray().Select(value => (b.Segment, value))));
+        }
+    }
+}

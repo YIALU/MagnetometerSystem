@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
@@ -27,12 +28,13 @@ public class CtmbsAcquisitionFlowTests
             var storage = new SqliteStorageService(database, bus);
             var corrector = new OrthogonalityCorrector();
             var profiles = new SqliteCalibrationRepository(database);
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, profiles);
+            var engine = new AcquisitionEngine(bus, storage);
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles);
             var display = new ConcurrentQueue<MagnetometerReading>();
             bus.ProcessedReadingReceived += display.Enqueue;
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            var vm = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, profiles)
+            var vm = new ConnectionViewModel(new ConnectionFactory(), engine, profiles)
             {
                 SelectedConnectionType = ConnectionType.Tcp,
                 IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -50,9 +52,9 @@ public class CtmbsAcquisitionFlowTests
                     await peer.GetStream().WriteAsync(bytes);
                     receivedBytes += bytes.Length;
                     var until = DateTime.UtcNow.AddSeconds(3);
-                    while (vm.ReceivedByteCount < receivedBytes && DateTime.UtcNow < until) await Task.Delay(10);
-                    // The UI counter is refreshed after parsing, so the next write cannot
-                    // hide a rejected partial response by coalescing TCP packets.
+                    while (string.Concat(vm.RawDataLines).Length < receivedBytes && DateTime.UtcNow < until) await Task.Delay(10);
+                    // 等这一块的解析和预览都完成，避免应答片段在接收端合并。
+                    Assert.Equal(receivedBytes, string.Concat(vm.RawDataLines).Length);
                     Assert.Equal(receivedBytes, vm.ReceivedByteCount);
                 }
 

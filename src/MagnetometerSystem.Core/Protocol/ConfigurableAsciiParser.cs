@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 
@@ -13,7 +12,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     /// <summary>调用方一直不取数时，未处理数据的上限；正常每次收包后都会取尽，只剩不足一行。</summary>
     private const int MaxPendingBytes = 32 * MaxLineLength;
     // 留出一次 TCP 读取（16 KiB）的余量：最长的行跨块时也不必扩容。
-    private readonly ByteRingBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
+    private readonly ParserBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
     private readonly byte _lineEnd;
     /// <summary>当前行已因超长（或缓冲溢出）丢弃开头：直到行尾的剩余字节都属于它，不能当成新的一行。</summary>
     private bool _discardingLine;
@@ -35,23 +34,22 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         Reset();
     }
 
-    public void Feed(byte[] data, int offset, int count)
+    public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+
+    public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
+
+    public void Feed(byte[] data, int offset, int count, DateTime receivedAtUtc)
     {
-        ArgumentNullException.ThrowIfNull(data);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (offset > data.Length - count) throw new ArgumentOutOfRangeException(nameof(count));
         // 只在调用方不取数时才会到达上限：丢弃旧数据，内存占用不超过上限加一次收包。
         if (_ringBuffer.Count > MaxPendingBytes)
         {
             _discardingLine = _ringBuffer.Peek(_ringBuffer.Count - 1) != _lineEnd;
             _remainingHeaderLines = 0;
             Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未处理的数据");
-            _ringBuffer.Clear();
+            _ringBuffer.Skip(_ringBuffer.Count);
             Reject("接收缓冲区溢出，已丢弃未处理的数据");
         }
-        _ringBuffer.EnsureFreeSpace(count);
-        _ringBuffer.Write(data, offset, count);
+        _ringBuffer.Append(data, offset, count, receivedAtUtc);
     }
 
     public bool TryParse(out MagnetometerReading? reading)
@@ -107,7 +105,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
                 continue;
             }
             Records.Accepted(bytes.Length, values.Length, bytes, hex: false);
-            reading = new MagnetometerReading { Timestamp = _clock.Now, ChannelValues = values };
+            reading = new MagnetometerReading { Timestamp = _ringBuffer.NextReadingTime(), ChannelValues = values };
             return true;
         }
     }
@@ -161,7 +159,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     private static string Clip(string text) => text.Length <= 16 ? text : text[..16] + "…";
     public void Reset()
     {
-        _ringBuffer.Clear();
+        _ringBuffer.Reset();
         _discardingLine = false;
         _remainingHeaderLines = Math.Max(_config.AsciiSkipLines, _config.AsciiHasHeader ? 1 : 0);
     }

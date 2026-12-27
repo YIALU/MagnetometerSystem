@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.Core.Calibration;
@@ -24,7 +25,7 @@ public class SessionNamingTests
         try
         {
             var repo = new SqliteCalibrationRepository(db);
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(), repo);
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), new AcquisitionEngine(bus, storage), new OrthogonalityCorrector(), repo);
             var before = DateTime.Now.AddSeconds(-1);
             // 与连接页相同：ProtocolType 取自当前协议名。
             await bus.PublishAcquisitionStartingAsync(new SensorConfig
@@ -64,7 +65,7 @@ public class SessionNamingTests
                 Type = SensorType.Generic, ChannelCountOverride = 1, ChannelNamesOverride = ["A"], ChannelUnitsOverride = ["nT"]
             }, new ConnectionConfig());
             var slow = new SlowFirstUpdate(storage); var dialogs = new FakeDialogService { TextAnswer = "新名称" };
-            var sessions = new SessionListViewModel(slow, new CsvExporter(slow), new DataBus(), new OrthogonalityCorrector(),
+            var sessions = new SessionListViewModel(slow, new CsvExporter(slow), new AcquisitionEngine(new DataBus(), slow), new OrthogonalityCorrector(),
                 new SqliteCalibrationRepository(db), dialogs);
             await sessions.EnsureLoadedAsync();
 
@@ -110,7 +111,7 @@ public class SessionNamingTests
     [InlineData("  ", "采集 2026-10-08 09:30:15")]
     [InlineData(" 三轴 ASCII (逗号分隔) ", "三轴 ASCII (逗号分隔) 2026-10-08 09:30:15")]
     public void DefaultSessionName_UsesProtocolOrFallback(string? protocol, string expected) =>
-        Assert.Equal(expected, SessionListViewModel.DefaultSessionName(protocol, new DateTime(2026, 10, 8, 9, 30, 15)));
+        Assert.Equal(expected, AcquisitionEngine.DefaultSessionName(protocol, new DateTime(2026, 10, 8, 9, 30, 15)));
 
     [Theory]
     [InlineData("三轴 ASCII (逗号分隔) 2026-10-08 09:30:15", null, "三轴_ASCII_(逗号分隔)_2026-10-08_09-30-15.csv")]

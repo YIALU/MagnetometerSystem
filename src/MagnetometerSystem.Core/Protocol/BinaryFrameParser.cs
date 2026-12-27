@@ -1,4 +1,3 @@
-using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 
@@ -15,7 +14,7 @@ public class BinaryFrameParser : IDataParser
 {
     /// <summary>调用方一直不取数时未处理数据的上限；单帧不超过 260 字节，正常取尽后只剩不足一帧。</summary>
     private const int MaxPendingBytes = 131072;
-    private readonly ByteRingBuffer _ringBuffer = new(MaxPendingBytes + 16 * 1024);
+    private readonly ParserBuffer _ringBuffer = new(MaxPendingBytes + 16 * 1024);
     private readonly byte _header1;
     private readonly byte _header2;
     private readonly byte _tail;
@@ -31,11 +30,14 @@ public class BinaryFrameParser : IDataParser
         _clock = clock ?? new AcquisitionClock();
     }
 
-    public void Feed(byte[] data, int offset, int count)
+    public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+
+    public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
+
+    public void Feed(byte[] data, int offset, int count, DateTime receivedAtUtc)
     {
-        if (_ringBuffer.Count > MaxPendingBytes) _ringBuffer.Clear();
-        _ringBuffer.EnsureFreeSpace(count);
-        _ringBuffer.Write(data, offset, count);
+        if (_ringBuffer.Count > MaxPendingBytes) _ringBuffer.Skip(_ringBuffer.Count);
+        _ringBuffer.Append(data, offset, count, receivedAtUtc);
     }
 
     public bool TryParse(out MagnetometerReading? reading)
@@ -115,7 +117,7 @@ public class BinaryFrameParser : IDataParser
 
         reading = new MagnetometerReading
         {
-            Timestamp = _clock.Now,
+            Timestamp = _ringBuffer.NextReadingTime(),
             ChannelValues = values,
         };
 
@@ -124,6 +126,6 @@ public class BinaryFrameParser : IDataParser
 
     public void Reset()
     {
-        _ringBuffer.Clear();
+        _ringBuffer.Reset();
     }
 }

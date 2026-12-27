@@ -8,7 +8,7 @@ using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
-using MagnetometerSystem.Core.Services;
+using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Storage;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
@@ -16,35 +16,19 @@ using MagnetometerSystem.Infrastructure.Export;
 namespace MagnetometerSystem.App.ViewModels;
 
 /// <summary>
-/// 会话列表 ViewModel - 管理采集会话的生命周期、列表展示、搜索与操作
+/// 会话列表 ViewModel - 展示采集引擎状态，管理列表、搜索与用户操作
 /// </summary>
 public partial class SessionListViewModel : ObservableObject
 {
     private readonly IDataStorageService _storageService;
     private readonly IDataExporter _dataExporter;
-    private readonly DataBus _dataBus;
+    private readonly AcquisitionEngine _engine;
     private readonly OrthogonalityCorrector _orthogonalityCorrector;
     private readonly ICalibrationRepository _calibrationRepository;
     private readonly IDialogService _dialogs;
 
-    // ---- 读数缓冲 ----
-    private readonly List<MagnetometerReading> _readingBuffer = new(500);
-    private readonly object _bufferLock = new();
-    private long? _lastFlush;
-    private const int FlushBatchSize = 500;
-    private const int FlushIntervalMs = 200;
-    private System.Threading.Timer? _flushTimer;
-    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _editGate = new(1, 1);
-    private bool _acceptingReadings;
-    private DateTime? _stoppedAtUtc;
-    /// <summary>由读数触发保存的节流所用的计时；测试可替换。</summary>
-    internal TimeProvider Time { get; set; } = TimeProvider.System;
-    private int _storageFaulted;
-    private long _sessionGeneration;
-    private long _savedBaseline;
-    private long _acceptedReadingCount;
-    private int _readingCountUiPending;
+    private int _saveUiPending;
 
     [ObservableProperty] private string _storageStatus = "就绪";
     [ObservableProperty] private string? _storageError;
@@ -71,9 +55,6 @@ public partial class SessionListViewModel : ObservableObject
         public string DisplayName => OrthogonalityCorrectionSnapshot.DisplayName(Id);
     }
     public ExportDataSource[] ExportSources { get; } = Enum.GetValues<ExportDataSource>();
-
-    // ---- 当前采集的传感器/连接配置（用于创建会话） ----
-    private SensorConfig? _currentSensorConfig;
 
     // ---- 数据集合 ----
     public ObservableCollection<SessionInfo> Sessions { get; }
@@ -197,13 +178,13 @@ public partial class SessionListViewModel : ObservableObject
     public event Action<string>? PlaybackRequested;
 
     public SessionListViewModel(
-        IDataStorageService storageService, IDataExporter dataExporter, DataBus dataBus,
+        IDataStorageService storageService, IDataExporter dataExporter, AcquisitionEngine engine,
         OrthogonalityCorrector orthogonalityCorrector, ICalibrationRepository calibrationRepository,
         IDialogService? dialogs = null)
     {
         _storageService = storageService;
         _dataExporter = dataExporter;
-        _dataBus = dataBus;
+        _engine = engine;
         _orthogonalityCorrector = orthogonalityCorrector;
         _calibrationRepository = calibrationRepository;
         _dialogs = dialogs ?? new WpfDialogService();
@@ -215,15 +196,8 @@ public partial class SessionListViewModel : ObservableObject
             new SortDescription(nameof(SessionInfo.StartedAt), ListSortDirection.Descending));
         Sessions.CollectionChanged += (_, _) => OnPropertyChanged(nameof(EmptyListHint));
 
-        // 订阅采集事件。
-        // 会话创建走 AcquisitionStarting（连接打开前 await 完成），保证第一条数据到达时
-        // ActiveSessionId 已就绪，消除启动丢数据窗口。
-        _dataBus.AcquisitionStarting += OnAcquisitionStartingAsync;
-        _dataBus.AcquisitionStopping += OnAcquisitionStoppingAsync;
-        _dataBus.AcquisitionFaulted += OnAcquisitionFaulted;
-        _dataBus.RegisterAcquisitionReadingAcceptor(TryAcceptReading);
-        _dataBus.ReadingReceived += OnReadingReceived;
-        _storageService.WriteStatusChanged += OnStorageWriteStatusChanged;
+        _engine.SaveChanged += ScheduleSaveState;
+        if (_engine.IsActive) ShowSaveState();
 
         // 会话列表延迟加载：等用户首次导航到此页面时再加载
     }
@@ -236,169 +210,39 @@ public partial class SessionListViewModel : ObservableObject
         await RefreshSessionsAsync();
     }
 
-    // ---- 采集生命周期管理 ----
-
-    /// <summary>
-    /// 采集即将开始：在连接打开之前创建会话并就绪 ActiveSessionId。
-    /// 返回 Task（非 async void），供 DataBus.PublishAcquisitionStartingAsync 等待完成，
-    /// 确保连接打开后第一条数据到达时会话已存在，不丢数据。
-    /// </summary>
-    private async Task OnAcquisitionStartingAsync(SensorConfig config)
+    private void ScheduleSaveState()
     {
-        await _lifecycleGate.WaitAsync();
-        try
-        {
-            if (ActiveSessionId != null)
-                throw new InvalidOperationException("上一个会话尚未完成保存，请先重试存储。");
-            _currentSensorConfig = config;
-            var name = DefaultSessionName(config.ProtocolType, _dataBus.Clock.Now);
-            var connectionConfig = _dataBus.AcquisitionConnectionConfig ?? new ConnectionConfig();
-            _savedBaseline = _storageService.WriteStatus.SavedReadings;
-            var sessionId = await _storageService.StartSessionAsync(name, config, connectionConfig);
-            Serilog.Log.Information("采集会话已创建 {SessionId}（{SessionName}）", sessionId, name);
-
-            OnUi(() =>
-            {
-                ActiveSessionId = sessionId;
-                IsRecording = true;
-                ActiveSessionReadingCount = 0;
-                SavedReadingCount = 0;
-                StorageError = null;
-                StorageStatus = "自动保存中";
-            });
-            long generation = Interlocked.Increment(ref _sessionGeneration);
-            Interlocked.Exchange(ref _storageFaulted, 0);
-            lock (_bufferLock)
-            {
-                Interlocked.Exchange(ref _acceptedReadingCount, 0);
-                _stoppedAtUtc = null;
-                _acceptingReadings = true;
-            }
-            _flushTimer = new System.Threading.Timer(_ =>
-            {
-                _dataBus.Clock.Check(); // 读数很久才来一条时，也能及时发现并记下时钟跳变
-                _ = ObserveWriteAsync(FlushBufferAsync, generation);
-            }, null, FlushIntervalMs, FlushIntervalMs);
-            await RefreshSessionsAsync();
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Error(ex, "创建会话失败，本次不打开连接");
-            // 重新抛出：让连接流程在打开端口之前中止。否则数据库不可用时仍会打开连接，
-            // 而 ActiveSessionId 为 null 导致读数被静默丢弃。
-            throw;
-        }
-        finally { _lifecycleGate.Release(); }
+        if (Interlocked.Exchange(ref _saveUiPending, 1) != 0) return;
+        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(ShowSaveState);
+        else ShowSaveState();
     }
 
-    private Task OnAcquisitionStoppingAsync() => StopSessionAsync();
-
-    private async Task StopSessionAsync(string? expectedSessionId = null)
+    private void ShowSaveState()
     {
-        await _lifecycleGate.WaitAsync();
-        try
-        {
-            if (expectedSessionId != null && ActiveSessionId != expectedSessionId) return;
-            StopAccepting();
-            var flushTimer = Interlocked.Exchange(ref _flushTimer, null);
-            if (flushTimer != null) await flushTimer.DisposeAsync();
-            OnUi(() => IsRecording = false);
-            if (ActiveSessionId is not { } sessionId) return;
-            await FlushAndWaitAsync();
-            await _storageService.EndSessionAsync(sessionId, _stoppedAtUtc);
-            // 接纳 = 进入本会话缓冲的条数；已提交 = 本会话期间存储服务确认写入数据库的条数。
-            Serilog.Log.Information("采集会话已结束 {SessionId}: 接纳 {Accepted} 条，已提交 {Saved} 条",
-                sessionId, Interlocked.Read(ref _acceptedReadingCount),
-                Math.Max(0, _storageService.WriteStatus.SavedReadings - _savedBaseline));
-            OnUi(() =>
-            {
-                ActiveSessionId = null;
-                StorageStatus = "全部保存完成";
-            });
-            _currentSensorConfig = null;
-            await RefreshSessionsAsync();
-        }
-        catch (Exception ex)
-        {
-            ReportStorageError(ex);
-            throw;
-        }
-        finally { _lifecycleGate.Release(); }
+        Interlocked.Exchange(ref _saveUiPending, 0);
+        var state = _engine.SaveState;
+        bool refresh = ActiveSessionId != state.SessionId;
+        ActiveSessionId = state.SessionId;
+        IsRecording = state.Recording;
+        ActiveSessionReadingCount = state.Accepted;
+        SavedReadingCount = state.Saved;
+        PendingReadingCount = state.Pending;
+        IsDatabaseBusy = state.DatabaseBusy;
+        StorageError = state.WriteError ?? (state.Failure == null ? null : DatabaseErrorText.Describe(state.Failure));
+        StorageStatus = state.Failure != null ? "保存失败 · 采集已停止，数据待重试"
+            : state.WriteError != null ? "保存失败 · 数据待重试"
+            : IsDatabaseBusy ? $"数据库正忙，正在等待保存，{PendingReadingCount:N0} 条待写"
+            : PendingReadingCount > 0 ? "正在保存" : IsRecording ? "自动保存中" : "全部保存完成";
+        if (refresh) _ = RefreshSessionsAsync();
     }
 
-    /// <summary>停止接收读数，并记下首次停收的时间：之后才重试保存成功时，会话仍在这一刻结束。采集期间调过时钟也不影响时长。</summary>
-    private void StopAccepting()
+    [RelayCommand]
+    private async Task RetryStorageAsync()
     {
-        lock (_bufferLock)
-        {
-            _acceptingReadings = false;
-            _stoppedAtUtc ??= _dataBus.Clock.UtcNow;
-        }
-    }
-
-    private bool TryAcceptReading(MagnetometerReading reading)
-    {
-        // DataBus holds its short acceptance gate here. Only transfer ownership to the session buffer.
-        lock (_bufferLock)
-        {
-            if (!_acceptingReadings || ActiveSessionId == null) return false;
-            var snapshot = reading.DeepClone();
-            snapshot.SessionId = ActiveSessionId;
-            _readingBuffer.Add(snapshot);
-            Interlocked.Increment(ref _acceptedReadingCount);
-            return true;
-        }
-    }
-
-    private void OnReadingReceived(MagnetometerReading reading)
-    {
-        // Ordinary observers run outside the DataBus acceptance gate. Do not accept the reading again.
-        if (Interlocked.Exchange(ref _readingCountUiPending, 1) == 0)
-        {
-            void UpdateCount()
-            {
-                Interlocked.Exchange(ref _readingCountUiPending, 0);
-                ActiveSessionReadingCount = Interlocked.Read(ref _acceptedReadingCount);
-            }
-            if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
-                dispatcher.BeginInvoke(UpdateCount);
-            else UpdateCount();
-        }
-        bool flush;
-        long generation;
-        lock (_bufferLock)
-        {
-            generation = _sessionGeneration;
-            flush = _readingBuffer.Count >= FlushBatchSize ||
-                (_readingBuffer.Count > 0 && (_lastFlush is not { } last || Time.GetElapsedTime(last).TotalMilliseconds >= FlushIntervalMs));
-        }
-        if (flush) _ = ObserveWriteAsync(FlushBufferAsync, generation);
-    }
-
-    private Task FlushBufferAsync()
-    {
-        List<MagnetometerReading> batch;
-        lock (_bufferLock)
-        {
-            if (_readingBuffer.Count == 0) return Task.CompletedTask;
-            batch = _readingBuffer.ToList();
-            _readingBuffer.Clear();
-            _lastFlush = Time.GetTimestamp();
-        }
-        return _storageService.SaveReadingsAsync(batch);
-    }
-
-    /// <summary>
-    /// 提交缓冲中的尾批并等全部待写读数落库。必须等 <see cref="IDataStorageService.WaitForPendingWritesAsync"/>：
-    /// 只等尾批自己的任务时，存储不知道有人在等，数据库被占用时会按采集中的上限等下去。
-    /// </summary>
-    private async Task FlushAndWaitAsync()
-    {
-        var tail = FlushBufferAsync();
-        // 下面先抛出时尾批的失败没有人再等；数据仍保留在存储中。
-        _ = tail.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-        await _storageService.WaitForPendingWritesAsync();
-        await tail;
+        try { await _engine.RetryAsync(); }
+        catch (Exception ex) { Serilog.Log.Error(ex, "重试保存没有完成"); }
+        finally { ShowSaveState(); }
     }
 
     private static void OnUi(Action action)
@@ -406,88 +250,6 @@ public partial class SessionListViewModel : ObservableObject
         if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
             dispatcher.Invoke(action);
         else action();
-    }
-
-    private async Task ObserveWriteAsync(Func<Task> write, long generation)
-    {
-        try { await write().ConfigureAwait(false); }
-        catch (Exception ex)
-        {
-            if (generation == Volatile.Read(ref _sessionGeneration) && Volatile.Read(ref _storageFaulted) == 0)
-                ReportStorageError(ex, generation);
-        }
-    }
-
-    private void OnAcquisitionFaulted(Exception error)
-    {
-        if (ActiveSessionId == null || Interlocked.Exchange(ref _storageFaulted, 1) != 0) return;
-        // This must run on the faulting thread, even while the UI is busy.
-        StopAccepting();
-        // Keep the timer reference: the stop path awaits DisposeAsync so any
-        // callback already taking a tail batch must finish enqueueing it first.
-        try { _flushTimer?.Change(Timeout.Infinite, Timeout.Infinite); }
-        catch (ObjectDisposedException) { }
-        ReportStorageError(error);
-    }
-
-    private void ReportStorageError(Exception ex, long? writeGeneration = null)
-    {
-        long generation = writeGeneration ?? Volatile.Read(ref _sessionGeneration);
-        if (generation != Volatile.Read(ref _sessionGeneration)) return;
-        if (Volatile.Read(ref _acceptingReadings)) _dataBus.PublishAcquisitionFault(ex);
-        Serilog.Log.Error(ex, "会话 {SessionId} 保存失败，采集停止，数据待重试", ActiveSessionId);
-        // 不同步阻塞后台写入线程：UI 可能正在等待停止/退出。
-        void Update()
-        {
-            if (generation != Volatile.Read(ref _sessionGeneration) || ActiveSessionId == null) return;
-            IsRecording = false;
-            StorageError = DatabaseErrorText.Describe(ex);
-            StorageStatus = "保存失败 · 采集已停止，数据待重试";
-        }
-        if (Application.Current?.Dispatcher is { } dispatcher) dispatcher.BeginInvoke(Update);
-        else Update();
-    }
-
-    private void OnStorageWriteStatusChanged(StorageWriteStatus ignored)
-    {
-        void Update()
-        {
-            var status = _storageService.WriteStatus;
-            SavedReadingCount = Math.Max(0, status.SavedReadings - _savedBaseline);
-            lock (_bufferLock) PendingReadingCount = status.PendingReadings + _readingBuffer.Count;
-            StorageError = status.LastError;
-            IsDatabaseBusy = status.IsDatabaseBusy;
-            StorageStatus = status.LastError != null ? "保存失败 · 数据待重试"
-                : status.IsDatabaseBusy ? $"数据库正忙，正在等待保存，{PendingReadingCount:N0} 条待写"
-                : PendingReadingCount > 0 ? "正在保存" : IsRecording ? "自动保存中" : "全部保存完成";
-        }
-        if (Application.Current?.Dispatcher is { } dispatcher) dispatcher.BeginInvoke(Update);
-        else Update();
-    }
-
-    [RelayCommand]
-    private async Task RetryStorageAsync()
-    {
-        long generation = Volatile.Read(ref _sessionGeneration);
-        string? recoveredSessionId = ActiveSessionId;
-        try
-        {
-            Serilog.Log.Information("重试保存会话 {SessionId}，待保存 {Pending} 条", recoveredSessionId, _storageService.WriteStatus.PendingReadings);
-            await _storageService.RetryPendingWritesAsync();
-            if (generation != Volatile.Read(ref _sessionGeneration)) return;
-            await FlushAndWaitAsync();
-            if (generation != Volatile.Read(ref _sessionGeneration)) return;
-            if (!Volatile.Read(ref _acceptingReadings) && recoveredSessionId != null)
-            {
-                await StopSessionAsync(recoveredSessionId);
-                // StopSessionAsync has released _lifecycleGate. The connection
-                // owner can now take its gate and complete the same session's stop.
-                await _dataBus.PublishAcquisitionRecoveryCompletedAsync(recoveredSessionId);
-            }
-            OnStorageWriteStatusChanged(_storageService.WriteStatus);
-            Serilog.Log.Information("重试保存完成，剩余待保存 {Pending} 条", _storageService.WriteStatus.PendingReadings);
-        }
-        catch (Exception ex) { ReportStorageError(ex, generation); }
     }
 
     // ---- 命令 ----
@@ -914,13 +676,6 @@ public partial class SessionListViewModel : ObservableObject
     partial void OnFilterSensorTypeChanged(SensorType? value) => SessionsView.Refresh();
 
     // ---- 辅助方法 ----
-
-    /// <summary>新会话的默认名称：协议名 + 开始时间，例如“三轴 ASCII (逗号分隔) 2026-10-08 09:30:15”。</summary>
-    internal static string DefaultSessionName(string? protocolName, DateTime localTime)
-    {
-        var protocol = string.IsNullOrWhiteSpace(protocolName) ? "采集" : protocolName.Trim();
-        return $"{protocol} {localTime:yyyy-MM-dd HH:mm:ss}";
-    }
 
     /// <summary>导出文件的默认名：会话名（默认即协议名 + 时间）；改过名、不含开始日期时补上开始时间，再接备注。</summary>
     internal static string DefaultExportFileName(SessionInfo session)

@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -25,7 +26,7 @@ public class HistoryPlaybackViewModelTests
             using var fixture = await PlaybackFixture.CreateAsync();
             using var vm = fixture.CreateViewModel();
             using var chart = new RealtimeChartViewModel(fixture.Bus);
-            var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
+            var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), new AcquisitionEngine(fixture.Bus, fixture.Storage),
                 new OrthogonalityCorrector(), new SqliteCalibrationRepository(fixture.Database));
             var page = new DataPageViewModel(sessions, vm, fixture.Bus);
             // 回放在“数据”页内打开，与正式界面相同。
@@ -308,13 +309,16 @@ public class HistoryPlaybackViewModelTests
             using var fixture = await PlaybackFixture.CreateAsync();
             var profiles = new SqliteCalibrationRepository(fixture.Database);
             var corrector = new OrthogonalityCorrector();
+            var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
             var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage),
-                fixture.Bus, corrector, profiles);
+                engine, corrector, profiles);
             using var history = fixture.CreateViewModel();
             await history.LoadSessionByIdAsync(fixture.SessionId);
             var rawReadings = new List<MagnetometerReading>();
             var displayed = new List<MagnetometerReading>();
             fixture.Bus.ReadingReceived += rawReadings.Add;
+            var liveReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Bus.ReadingReceived += _ => liveReady.TrySetResult();
             fixture.Bus.ProcessedReadingReceived += displayed.Add;
             history.SeekTo(0);
             history.PlaybackSpeed = 0.001; // Keep the recorded next point pending during connection preparation.
@@ -334,8 +338,7 @@ public class HistoryPlaybackViewModelTests
                     && sessions.ActiveSessionId != null && sessions.ActiveSessionId != fixture.SessionId
                     && stopped == 0;
             });
-            var connection = new ConnectionViewModel(new ImmediateConnectionFactory(transport),
-                fixture.Bus, corrector, profiles)
+            var connection = new ConnectionViewModel(new ImmediateConnectionFactory(transport), engine, profiles)
             {
                 SelectedConnectionType = ConnectionType.Tcp,
                 ProtocolConfig = new ProtocolConfig
@@ -355,6 +358,7 @@ public class HistoryPlaybackViewModelTests
                 Assert.False(history.IsPaused);
                 Assert.Equal(PlaybackState.Ready, history.State);
                 Assert.Equal(0, stopped);
+                await liveReady.Task.WaitAsync(TimeSpan.FromSeconds(3));
                 Assert.Equal(new double[] { 101, 102, 103, 104 }, Assert.Single(rawReadings).ChannelValues);
                 string liveSessionId = Assert.IsType<string>(sessions.ActiveSessionId);
 
@@ -388,8 +392,9 @@ public class HistoryPlaybackViewModelTests
             using var fixture = await PlaybackFixture.CreateAsync();
             var profiles = new SqliteCalibrationRepository(fixture.Database);
             var corrector = new OrthogonalityCorrector();
+            var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
             var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage),
-                fixture.Bus, corrector, profiles);
+                engine, corrector, profiles);
             var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releasePreparation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             // Match production subscription order: session preparation precedes History's automatic stop.
@@ -406,7 +411,7 @@ public class HistoryPlaybackViewModelTests
             string[] units = ["nT", "nT", "nT", "°C"];
             string[]? unitsAtConnect = null;
             var transport = new ImmediateFirstFrameConnection(() => unitsAtConnect = fixture.Bus.AcquisitionChannelUnits.ToArray());
-            var connection = new ConnectionViewModel(new ImmediateConnectionFactory(transport), fixture.Bus, corrector, profiles)
+            var connection = new ConnectionViewModel(new ImmediateConnectionFactory(transport), engine, profiles)
             {
                 SelectedConnectionType = ConnectionType.Tcp,
                 ProtocolConfig = new ProtocolConfig
@@ -417,6 +422,8 @@ public class HistoryPlaybackViewModelTests
             };
             var raw = new List<MagnetometerReading>();
             fixture.Bus.ReadingReceived += raw.Add;
+            var liveReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Bus.ReadingReceived += _ => liveReady.TrySetResult();
             var connecting = connection.ConnectCommand.ExecuteAsync(null);
             try
             {
@@ -451,6 +458,7 @@ public class HistoryPlaybackViewModelTests
                 Assert.Equal(1, transport.ConnectCount);
                 Assert.Equal(units, unitsAtConnect);
                 Assert.Equal(liveSession, sessions.ActiveSessionId);
+                await liveReady.Task.WaitAsync(TimeSpan.FromSeconds(3));
                 Assert.Equal(new double[] { 101, 102, 103, 104 }, Assert.Single(raw).ChannelValues);
                 await connection.StopAcquisitionAsync();
                 Assert.Equal(new double[] { 101, 102, 103, 104 },

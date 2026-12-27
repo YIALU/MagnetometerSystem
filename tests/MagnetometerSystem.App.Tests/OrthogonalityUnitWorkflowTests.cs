@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -27,11 +28,12 @@ public class OrthogonalityUnitWorkflowTests
         WpfTestHost.RunAsync(async () =>
         {
             using var fixture = await Fixture.CreateAsync();
-            var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
+            var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
+            var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), engine,
                 new OrthogonalityCorrector(), fixture.Profiles);
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
+            var vm = new ConnectionViewModel(new ConnectionFactory(), engine, fixture.Profiles)
             {
                 SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
                 Port = ((IPEndPoint)listener.LocalEndpoint).Port,

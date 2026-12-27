@@ -2,9 +2,9 @@ using MagnetometerSystem.Core.Models;
 
 namespace MagnetometerSystem.Infrastructure.Database;
 
-/// <summary>采集中数据库被其他程序占用时，实时保存最多等多久、最多在内存里留多少。任一到顶就停止采集并保留数据待重试。</summary>
+/// <summary>采集中实时保存最多等多久、最多在内存里留多少。任一到顶就停止采集并保留数据待重试。</summary>
 /// <param name="Wait">一个批次从第一次遇到占用起的等待时间。</param>
-/// <param name="PendingBytes">全部待写读数的估算内存；只在等待数据库时检查。</param>
+/// <param name="PendingBytes">全部待写读数的估算内存；即使 SQLite 没有报告占用也检查。</param>
 internal sealed record StorageBusyLimits(TimeSpan Wait, long PendingBytes)
 {
     /// <summary>

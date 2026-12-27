@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
@@ -54,8 +55,9 @@ public class HighRateUiTests(ITestOutputHelper output)
             var repo = new SqliteCalibrationRepository(db); var corrector = new OrthogonalityCorrector();
             var config = new AppConfigService(db);
             var chart = new RealtimeChartViewModel(bus);
-            var connection = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, repo);
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, repo);
+            var engine = new AcquisitionEngine(bus, storage);
+            var connection = new ConnectionViewModel(new ConnectionFactory(), engine, repo);
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, repo);
             var history = new HistoryPlaybackViewModel(storage, bus, corrector, repo);
             var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, bus, storage);
             var settings = new SettingsViewModel(config, new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }), new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(db)));
@@ -398,7 +400,9 @@ public class HighRateUiTests(ITestOutputHelper output)
                 }
             });
             var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (connection.ParsedReadingCount < frames && DateTime.UtcNow < deadline) await Task.Delay(20);
+            var lastLine = $"{28000 + frames - 1}.5,-2500.25,{42000 + frames - 1}\r\n";
+            while ((connection.ParsedReadingCount < frames || !string.Concat(connection.RawDataLines).EndsWith(lastLine))
+                   && DateTime.UtcNow < deadline) await Task.Delay(20);
             double seconds = clock.Elapsed.TotalSeconds;
             flushes = connection.ReceiveStatusFlushCount - flushes;
             output.WriteLine($"{seconds:F2} 秒收到 {frames} 帧：接收状态刷新 {flushes} 次");

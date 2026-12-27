@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 
@@ -22,9 +21,8 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
     /// <summary>单帧上限；长度字段声明的帧体再留出封装的余量，见 <see cref="TryReadLength"/>。</summary>
     private const int MaxFrameLength = 131072;
     // 留出一次 TCP 读取（16 KiB）的余量：最长的帧跨块时也不必扩容。
-    private readonly ByteRingBuffer _ring = new(MaxFrameLength + 16 * 1024);
+    private readonly ParserBuffer _ring = new(MaxFrameLength + 16 * 1024);
     private readonly AcquisitionClock _clock;
-    private DateTime _receivedAtUtc;
 
     private static readonly byte[] AckTail = Encoding.ASCII.GetBytes("\nack\n");
 
@@ -35,23 +33,25 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
         _clock = clock ?? new AcquisitionClock();
     }
 
-    public void Feed(byte[] data, int offset, int count)
+    public long ConsumedBytes => _ring.ConsumedBytes;
+
+    public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
+
+    public void Feed(byte[] data, int offset, int count, DateTime receivedAtUtc)
     {
-        if (count <= 0) return;
-        _receivedAtUtc = _clock.UtcNow;
+        if (count == 0) return;
         // 取尽后最多剩一个不完整的帧，再加本次数据即为所需空间，因此不论怎样拆块都不会丢合法帧。
         // 剩余超过一帧说明它不可能成帧，或调用方没有取数：丢弃旧数据，内存占用不超过一帧加一次收包。
         if (_ring.Count > MaxFrameLength)
         {
             Records.Skipped(_ring.Count, "接收缓冲区溢出，丢弃未成帧的数据");
-            _ring.Clear();
+            _ring.Skip(_ring.Count);
             Reject("CTMBS 接收缓冲区溢出");
         }
-        _ring.EnsureFreeSpace(count);
-        _ring.Write(data, offset, count);
+        _ring.Append(data, offset, count, receivedAtUtc);
     }
 
-    public void Reset() => _ring.Clear();
+    public void Reset() => _ring.Reset();
 
     public bool TryParse(out MagnetometerReading? reading)
     {
@@ -280,7 +280,7 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
         // 没有请求标识，不能把未知响应的业务字段当成坏测量帧；只严格诊断带测量结构锚点的载荷。
         if (!LooksLikeMeasurement(tokens)) return PayloadKind.OtherResponse;
         if (tokens.Length < 13 || (tokens.Length - 9) % 4 != 0
-            || TryParseHhmmss(tokens[0], _receivedAtUtc) is not { } timestamp
+            || TryParseHhmmss(tokens[0], _ring.LastByteUtc) is not { } timestamp
             || tokens[1].Any(c => char.IsControl(c) || c == '$')
             || tokens[2].Any(c => char.IsControl(c) || c == '$')
             || !IsAsciiDigits(tokens[3])

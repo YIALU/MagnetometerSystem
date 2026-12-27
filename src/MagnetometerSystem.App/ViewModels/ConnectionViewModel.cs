@@ -10,7 +10,7 @@ using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Protocol;
-using MagnetometerSystem.Core.Sensors;
+using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Database;
 
@@ -22,26 +22,10 @@ namespace MagnetometerSystem.App.ViewModels;
 public partial class ConnectionViewModel : ObservableObject
 {
     private readonly IConnectionFactory _connectionFactory;
-    private readonly DataBus _dataBus;
-    private readonly OrthogonalityCorrector _orthogonalityCorrector;
+    private readonly AcquisitionEngine _engine;
     private readonly ICalibrationRepository _calibrationRepository;
-    private IDeviceConnection? _connection;
-    private IDataParser? _parser;
-    private ISensorAdapter? _sensorAdapter;
-    private readonly SemaphoreSlim _connectionGate = new(1, 1);
-    private readonly object _receiveGate = new();
-    private readonly Queue<string> _rawDisplayQueue = new();
     private int _receiveUiPending;
-    private long _receivedBytes, _parsedCount, _parseErrors;
-    private long _lastParserRejectedCount;
-    private string _activeEndpoint = "";
-    private bool _sessionPrepared;
-    private string? _preparedSessionId;
-    private int _rejectIncomingData;
-    private int _faultStopRequested;
-    private long _acquisitionGeneration;
-    private string[] _activeChannelUnits = [];
-    private string? _lastReportedError;
+    private string? _lastDiagnostic;
 
     // ---- 传感器配置 ----
 
@@ -148,8 +132,7 @@ public partial class ConnectionViewModel : ObservableObject
     /// <summary>解析记录因界面来不及刷新而被丢弃的条数（解析器内部有界）。</summary>
     [ObservableProperty] private long _droppedParseRecords;
 
-    /// <summary>断开时从解析器取出、尚未显示的记录；只在 _receiveGate 内访问。</summary>
-    private readonly List<ParseRecord> _pendingParseRecords = new();
+
 
     [ObservableProperty]
     private bool _showHex;
@@ -182,19 +165,18 @@ public partial class ConnectionViewModel : ObservableObject
     private static readonly string ProtocolConfigDir = Path.Combine(
         AppDomain.CurrentDomain.BaseDirectory, "Protocols");
 
-    public ConnectionViewModel(IConnectionFactory connectionFactory, DataBus dataBus,
-        OrthogonalityCorrector orthogonalityCorrector, ICalibrationRepository calibrationRepository)
+    public ConnectionViewModel(IConnectionFactory connectionFactory, AcquisitionEngine engine,
+        ICalibrationRepository calibrationRepository)
     {
         _connectionFactory = connectionFactory;
-        _dataBus = dataBus;
-        _orthogonalityCorrector = orthogonalityCorrector;
+        _engine = engine;
         _calibrationRepository = calibrationRepository;
-        _dataBus.AcquisitionFaulted += OnAcquisitionFaulted;
-        _dataBus.SessionStarted += sessionId =>
+        _engine.StateChanged += () => OnUi(ShowState);
+        _engine.DiagnosticsChanged += () =>
         {
-            if (_sessionPrepared && _connection != null) _preparedSessionId = sessionId;
+            if (Interlocked.Exchange(ref _receiveUiPending, 1) == 0) ScheduleReceiveStatus();
         };
-        _dataBus.AcquisitionRecoveryCompleted += OnAcquisitionRecoveryCompletedAsync;
+        if (_engine.IsActive) ShowState();
 
         // 监听段列表变化，订阅每个段的 PropertyChanged
         ProtocolSegments.CollectionChanged += (s, e) =>
@@ -234,273 +216,91 @@ public partial class ConnectionViewModel : ObservableObject
         }
     }
 
+    [ObservableProperty] private bool _isStoppedUnsaved;
+
+    partial void OnShowHexChanged(bool value) => UpdateDisplay();
+    partial void OnIsOrthogonalityCorrectionEnabledChanged(bool value) => UpdateDisplay();
+    partial void OnActiveOrthogonalityProfileChanged(OrthogonalityParams? value) => UpdateDisplay();
+    partial void OnSecondOrthogonalityProfileChanged(OrthogonalityParams? value) => UpdateDisplay();
+    partial void OnFirstOrthogonalityChannelsTextChanged(string value) => UpdateDisplay();
+    partial void OnSecondOrthogonalityChannelsTextChanged(string value) => UpdateDisplay();
+
+    private void UpdateDisplay() => _engine.SetDisplay(new(ShowHex, IsOrthogonalityCorrectionEnabled,
+        ActiveOrthogonalityProfile, SecondOrthogonalityProfile, FirstOrthogonalityChannelsText, SecondOrthogonalityChannelsText));
+
     [RelayCommand]
     private async Task ConnectAsync()
     {
-        await _connectionGate.WaitAsync();
         IsConnecting = true;
-        bool stopping = _connection != null || _sessionPrepared;
+        bool stopping = _engine.IsActive;
         try
         {
-            // 包含 TCP 自动重连期间，避免把“当前断线”误判成可以创建第二个采集会话。
             if (stopping)
             {
-                await DisconnectCoreAsync();
+                await _engine.StopAsync();
                 return;
             }
-            var protocol = ProtocolConfig.FromJson(ProtocolConfig.ToJson())
-                ?? throw new InvalidOperationException("协议配置无效");
-            protocol.Validate();
-            var sensorConfig = new SensorConfig
-            {
-                Type = SensorType.Generic,
-                SampleRate = SampleRate,
-                ChannelCountOverride = protocol.DerivedChannelCount,
-                ChannelNamesOverride = protocol.DerivedChannelNames.ToArray(),
-                ChannelUnitsOverride = protocol.DerivedChannelUnits.ToArray(),
-                ProtocolType = protocol.Name,
-            };
-            if (!sensorConfig.ValidateSampleRate())
-                throw new ArgumentException("标称采样率必须是有限正数；实际节奏由设备决定");
-            var connConfig = new ConnectionConfig
+            var config = new ConnectionConfig
             {
                 Type = SelectedConnectionType, PortName = SelectedPort, BaudRate = BaudRate,
-                DataBits = DataBits, Parity = Parity, StopBits = StopBits,
-                IpAddress = IpAddress, Port = Port,
+                DataBits = DataBits, Parity = Parity, StopBits = StopBits, IpAddress = IpAddress, Port = Port
             };
-            var connection = _connectionFactory.Create(connConfig);
-            _activeEndpoint = DescribeEndpoint(connConfig);
-            lock (_receiveGate)
-            {
-                _parser = ParserFactory.Create(protocol, _dataBus.Clock);
-                _sensorAdapter = SensorAdapterFactory.Create(sensorConfig);
-                _activeChannelUnits = sensorConfig.ChannelUnits.ToArray();
-                Interlocked.Increment(ref _acquisitionGeneration);
-                _connection = connection;
-                Volatile.Write(ref _rejectIncomingData, 0);
-                Interlocked.Exchange(ref _faultStopRequested, 0);
-                _receivedBytes = _parsedCount = _parseErrors = _lastParserRejectedCount = 0;
-            }
-            ReceivedByteCount = ParsedReadingCount = ParseErrorCount = 0;
+            ReceivedByteCount = ParsedReadingCount = ParseErrorCount = DroppedParseRecords = 0;
             LastError = "";
-            _lastReportedError = null;
-            ShowHex = protocol.Category == ProtocolCategory.Binary;
-            connection.DataReceived += OnDataReceived;
-            connection.ErrorOccurred += OnErrorOccurred;
-            connection.ConnectionStateChanged += OnConnectionStateChanged;
+            _lastDiagnostic = null;
+            ShowHex = ProtocolConfig.Category == ProtocolCategory.Binary;
+            UpdateDisplay();
             StatusMessage = "正在准备采集会话...";
-            Serilog.Log.Information("开始采集: {Endpoint}，协议 {Protocol}（{ChannelCount} 通道: {Channels}），标称采样率 {SampleRate} Hz",
-                _activeEndpoint, protocol.Name, sensorConfig.ChannelCount, string.Join(", ", sensorConfig.ChannelNames.Zip(sensorConfig.ChannelUnits, (n, u) => $"{n}[{u}]")), SampleRate);
-            _sessionPrepared = true;
-            await _dataBus.PublishAcquisitionStartingAsync(sensorConfig, connConfig);
-            IsAcquiring = true;
-            // 图表和保存消费者均在首帧前初始化。
-            _dataBus.PublishAcquisitionStarted(sensorConfig);
-            _dataBus.PublishConnectionChanged(connection);
-            await connection.ConnectAsync();
-            IsConnected = connection.IsConnected;
-            StatusMessage = "已连接 · 原始数据自动保存";
+            Serilog.Log.Information("开始采集: {Endpoint}，协议 {Protocol}，标称采样率 {SampleRate} Hz",
+                DescribeEndpoint(config), ProtocolConfig.Name, SampleRate);
+            await _engine.StartAsync(_connectionFactory, config, ProtocolConfig, SampleRate);
+            ShowState();
         }
         catch (Exception ex) when (stopping)
         {
-            System.Diagnostics.Trace.TraceWarning($"停止采集没有完成: {ex.Message}");
-            try
-            {
-                // 结束会话时已等过占用，不再重来一遍，用户不用多等一倍时间。
-                if (DatabaseErrorText.IsBusy(ex)) throw;
-                await DisconnectCoreAsync();
-            }
-            catch (Exception again)
-            {
-                // 连接已断开时只剩会话没有保存完；它仍在等待重试，不是连接问题。
-                ReportError((_connection == null ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
-                    + DatabaseErrorText.Describe(again));
-                _stopFailed = true;
-            }
+            ReportError((_engine.IsStoppedUnsaved ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
+                + DatabaseErrorText.Describe(ex));
         }
-        catch (Exception ex)
-        {
-            var message = DatabaseErrorText.Describe(ex);
-            try { await DisconnectCoreAsync(); }
-            catch (Exception cleanup) { message += $"；结束会话失败: {DatabaseErrorText.Describe(cleanup)}"; }
-            ReportError("连接失败: " + message);
-        }
-        finally { IsConnecting = false; _connectionGate.Release(); }
+        catch (Exception ex) { ReportError("连接失败: " + DatabaseErrorText.Describe(ex)); }
+        finally { IsConnecting = false; }
     }
 
     public async Task StopAcquisitionAsync()
     {
-        await _connectionGate.WaitAsync();
         IsConnecting = true;
-        try { await DisconnectCoreAsync(); }
-        finally { IsConnecting = false; _connectionGate.Release(); }
+        try { await _engine.StopAsync(); }
+        finally { IsConnecting = false; }
     }
 
-    private void OnAcquisitionFaulted(Exception error)
+    private void ShowState()
     {
-        var failedConnection = _connection;
-        long generation = Volatile.Read(ref _acquisitionGeneration);
-        if (failedConnection == null && !_sessionPrepared) return;
-        // Do not acquire _receiveGate here: a receive callback may currently be
-        // publishing to storage. Every next frame checks this gate without UI work.
-        Volatile.Write(ref _rejectIncomingData, 1);
-        if (Interlocked.Exchange(ref _faultStopRequested, 1) != 0) return;
-        ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + DatabaseErrorText.Describe(error), generation);
-        _ = Task.Run(() => StopFaultedAcquisitionAsync(failedConnection, generation));
-    }
-
-    private async Task StopFaultedAcquisitionAsync(IDeviceConnection? failedConnection, long generation)
-    {
-        await _connectionGate.WaitAsync().ConfigureAwait(false);
-        try
+        bool wasAcquiring = IsAcquiring;
+        IsConnected = _engine.IsConnected;
+        IsStoppedUnsaved = _engine.IsStoppedUnsaved;
+        IsAcquiring = _engine.IsActive;
+        if (!IsAcquiring || IsStoppedUnsaved) FlushReceiveStatus();
+        if (!IsAcquiring)
         {
-            // A delayed fault task must never stop a newer connection/session.
-            if (generation != Volatile.Read(ref _acquisitionGeneration)
-                || !ReferenceEquals(failedConnection, _connection)) return;
-            await DisconnectCoreAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            if (generation == Volatile.Read(ref _acquisitionGeneration))
-                ReportError("采集已停止，未保存数据仍待重试: " + DatabaseErrorText.Describe(ex), generation);
-        }
-        finally { _connectionGate.Release(); }
-    }
-
-    private async Task OnAcquisitionRecoveryCompletedAsync(string sessionId)
-    {
-        long generation = Volatile.Read(ref _acquisitionGeneration);
-        await _connectionGate.WaitAsync();
-        try
-        {
-            if (generation != Volatile.Read(ref _acquisitionGeneration)
-                || !_sessionPrepared || sessionId != _preparedSessionId) return;
-            // Recovery releases the session lifecycle gate before awaiting this gate.
-            // A fault cleanup may still be waiting to disconnect the transport.
-            if (_connection == null) CompleteAcquisitionStop();
-            else if (Volatile.Read(ref _rejectIncomingData) != 0) await DisconnectCoreAsync();
-        }
-        finally { _connectionGate.Release(); }
-    }
-
-    /// <summary>本软件已停止采集并断开设备，会话还没有保存完。意外断线时连接仍保留，不属于这种状态。</summary>
-    [ObservableProperty]
-    private bool _isStoppedUnsaved;
-
-    /// <summary>停止时报告过失败；之后保存完成时撤下那条提示。</summary>
-    private bool _stopFailed;
-
-    private void CompleteAcquisitionStop()
-    {
-        bool notifyStopped = _sessionPrepared;
-        _sessionPrepared = false;
-        _preparedSessionId = null;
-        IsAcquiring = false;
-        IsStoppedUnsaved = false;
-        if (notifyStopped && (_stopFailed || Volatile.Read(ref _faultStopRequested) != 0))
-        {
-            _stopFailed = false;
-            LastError = "";
-            _lastReportedError = null;
-        }
-        StatusMessage = "已断开 · 会话已保存";
-        if (notifyStopped) _dataBus.PublishAcquisitionStopped();
-    }
-
-    private async Task DisconnectCoreAsync()
-    {
-        var connection = _connection;
-        if (connection != null)
-        {
-            // 先停止物理接收并等待其当前回调，最后才结束存储会话。
-            await connection.DisconnectAsync();
-            long receivedBytes, parsedCount, parseErrors;
-            lock (_receiveGate)
+            if (wasAcquiring)
             {
-                (receivedBytes, parsedCount, parseErrors) = (_receivedBytes, _parsedCount, _parseErrors);
-                connection.DataReceived -= OnDataReceived;
-                connection.ErrorOccurred -= OnErrorOccurred;
-                connection.ConnectionStateChanged -= OnConnectionStateChanged;
-                _connection = null;
-                // 断开前最后一批解析记录留给下一次界面刷新，不随解析器一起丢掉。
-                if (_parser is IParserDiagnostics { Records: { } log }) _pendingParseRecords.AddRange(log.Drain());
-                _parser?.Reset();
-                _parser = null;
-                _sensorAdapter = null;
+                var saved = _engine.SaveState;
+                Serilog.Log.Information("已断开: 收到 {ReceivedBytes} 字节，接纳 {Accepted} 条，已提交 {Saved} 条，解析错误 {Errors} 处",
+                    ReceivedByteCount, saved.Accepted, saved.Saved, ParseErrorCount);
             }
-            OnUi(FlushReceiveStatus);
-            _dataBus.PublishConnectionChanged(null);
-            await connection.DisposeAsync();
-            // 帧数是保存消费者已接纳的条数，不等于已提交到数据库的条数（后者见会话结束日志）。
-            Serilog.Log.Information("已断开 {Endpoint}: 收到 {ReceivedBytes} 字节，接纳 {ParsedCount} 帧，解析错误 {ParseErrors} 处",
-                _activeEndpoint, receivedBytes, parsedCount, parseErrors);
+            LastError = _engine.ReceiveError ?? _engine.LastDiagnostic ?? "";
+            StatusMessage = _engine.ReceiveError ?? "已断开 · 会话已保存";
         }
-        IsStoppedUnsaved = _sessionPrepared;
-        IsConnected = false;
-        if (_sessionPrepared)
-        {
-            StatusMessage = "正在保存尾批数据...";
-            await _dataBus.PublishAcquisitionStoppingAsync();
-        }
-        CompleteAcquisitionStop();
-    }
-
-    private void OnDataReceived(object? sender, byte[] data)
-    {
-        lock (_receiveGate)
-        {
-            if (Volatile.Read(ref _rejectIncomingData) != 0 || !ReferenceEquals(sender, _connection) || _parser == null) return;
-            _receivedBytes += data.Length;
-            _rawDisplayQueue.Enqueue(ShowHex ? BitConverter.ToString(data).Replace("-", " ") : System.Text.Encoding.ASCII.GetString(data));
-            while (_rawDisplayQueue.Count > MaxRawDataLines) _rawDisplayQueue.Dequeue();
-            try
-            {
-                _parser.Feed(data, 0, data.Length);
-                while (Volatile.Read(ref _rejectIncomingData) == 0 && _parser.TryParse(out var reading))
-                {
-                    if (reading is null) continue;
-                    var raw = _sensorAdapter?.Process(reading) ?? reading;
-                    // Count and display only after the storage consumer has accepted ownership.
-                    // The fault can close acceptance after TryParse succeeds but before this call.
-                    if (!_dataBus.TryPublishAcquisitionReading(raw)) break;
-                    _parsedCount++;
-                    // 原始值已被独立保存消费者接纳；任何可选改正失败均不能中断保存。
-                    var display = raw.DeepClone();
-                    if (IsOrthogonalityCorrectionEnabled)
-                    {
-                        try
-                        {
-                            if (ActiveOrthogonalityProfile is null)
-                                throw new ArgumentException("请选择第一组改正参数");
-                            var first = ParseChannelSelection(FirstOrthogonalityChannelsText, raw.ChannelValues.Length);
-                            var second = SecondOrthogonalityProfile is null ? null
-                                : ParseChannelSelection(SecondOrthogonalityChannelsText, raw.ChannelValues.Length);
-                            ValidateCorrectionUnits(first, ActiveOrthogonalityProfile);
-                            if (second != null) ValidateCorrectionUnits(second, SecondOrthogonalityProfile!);
-                            display = _orthogonalityCorrector.ApplyToReading(
-                                ActiveOrthogonalityProfile, SecondOrthogonalityProfile, raw.DeepClone(), first, second);
-                        }
-                        catch (Exception ex) { ReportError("改正未应用，原始数据已保留: " + ex.Message); }
-                    }
-                    // 默认采集和改正失败也必须绘图；显示只收到与原始流独立的快照。
-                    _dataBus.PublishProcessedReading(display);
-                }
-                if (_parser is IParserDiagnostics diagnostics)
-                {
-                    var rejected = diagnostics.RejectedFrameCount - _lastParserRejectedCount;
-                    _parseErrors += rejected;
-                    _lastParserRejectedCount = diagnostics.RejectedFrameCount;
-                    if (rejected > 0 && diagnostics.LastError is { } error) ReportError(error);
-                }
-            }
-            catch (Exception ex)
-            {
-                _parseErrors++;
-                _parser.Reset();
-                ReportError("接收解析失败，已重置解析器: " + ex.Message);
-            }
-            if (Interlocked.Exchange(ref _receiveUiPending, 1) == 0) ScheduleReceiveStatus();
-        }
+        else if (_engine.StopError is { } stop)
+            ReportError((IsStoppedUnsaved ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
+                + DatabaseErrorText.Describe(stop));
+        else if (_engine.SaveState.Failure is { } fault)
+            ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + DatabaseErrorText.Describe(fault));
+        else if (_engine.ReceiveError != null) ReportError(_engine.ReceiveError);
+        else StatusMessage = IsStoppedUnsaved ? "正在保存尾批数据..." :
+            IsConnected ? "已连接 · 原始数据自动保存" : "连接中断 · 停止后可结束当前会话";
+        if (_engine.UnacceptedBytes > 0 && IsStoppedUnsaved)
+            Serilog.Log.Error("收到 {ReceivedBytes} 字节，最后接纳帧之后有 {UnacceptedBytes} 字节未接纳",
+                _engine.ReceivedBytes, _engine.UnacceptedBytes);
     }
 
     /// <summary>接收状态（计数、原始报文、解析记录）刷新到界面的最小间隔，与收发日志的节拍相同。</summary>
@@ -526,55 +326,26 @@ public partial class ConnectionViewModel : ObservableObject
     {
         ReceiveStatusFlushCount++;
         Volatile.Write(ref _lastReceiveStatusFlush, Stopwatch.GetTimestamp());
-        lock (_receiveGate)
+        Interlocked.Exchange(ref _receiveUiPending, 0);
+        var snapshot = _engine.DrainDiagnostics();
+        foreach (var block in snapshot.Blocks) RawDataLines.Add(block);
+        while (RawDataLines.Count > MaxRawDataLines) RawDataLines.RemoveAt(0);
+        foreach (var record in snapshot.Records)
         {
-            while (_rawDisplayQueue.Count > 0) RawDataLines.Add(_rawDisplayQueue.Dequeue());
-            while (RawDataLines.Count > MaxRawDataLines) RawDataLines.RemoveAt(0);
-            IEnumerable<ParseRecord> records = _pendingParseRecords.ToArray();
-            _pendingParseRecords.Clear();
-            if (_parser is IParserDiagnostics { Records: { } log })
-            {
-                records = records.Concat(log.Drain());
-                DroppedParseRecords = log.DroppedCount;
-            }
-            foreach (var record in records)
-            {
-                if (ParseRecords.Count > 0 && ParseRecords[^1].CanMerge(record))
-                    ParseRecords[^1] = ParseRecords[^1].Merge(record);
-                else
-                    ParseRecords.Add(new ParseRecordRow(record));
-            }
-            while (ParseRecords.Count > MaxRawDataLines) ParseRecords.RemoveAt(0);
-            ReceivedByteCount = _receivedBytes;
-            ParsedReadingCount = _parsedCount;
-            ParseErrorCount = _parseErrors;
-            Interlocked.Exchange(ref _receiveUiPending, 0);
+            if (ParseRecords.Count > 0 && ParseRecords[^1].CanMerge(record))
+                ParseRecords[^1] = ParseRecords[^1].Merge(record);
+            else ParseRecords.Add(new ParseRecordRow(record));
         }
-    }
-
-    private static int[] ParseChannelSelection(string text, int count)
-    {
-        var parts = text.Split([',', '，', ';', ' '], StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length != 3 || parts.Any(p => !int.TryParse(p, out _)))
-            throw new ArgumentException("请明确填写三个通道索引，例如 0,1,2");
-        var indices = parts.Select(int.Parse).ToArray();
-        if (indices.Distinct().Count() != 3 || indices.Any(i => i < 0 || i >= count))
-            throw new ArgumentException("改正通道索引必须唯一且在当前通道范围内");
-        return indices;
-    }
-
-    private void ValidateCorrectionUnits(int[] channels, OrthogonalityParams profile)
-    {
-        var units = channels.Select(i => OrthogonalityParams.CanonicalUnit(
-            i < _activeChannelUnits.Length ? _activeChannelUnits[i] : "")).ToArray();
-        if (units.Distinct().Count() != 1 || string.IsNullOrEmpty(units[0]))
-            throw new ArgumentException("改正的三个通道必须具有相同磁场单位，不能包含温度或其他辅助通道");
-        profile.ValidateUnit(units[0]);
-    }
-
-    private void OnErrorOccurred(object? sender, string message)
-    {
-        if (ReferenceEquals(sender, _connection)) ReportError(message);
+        while (ParseRecords.Count > MaxRawDataLines) ParseRecords.RemoveAt(0);
+        DroppedParseRecords = snapshot.Dropped;
+        ReceivedByteCount = _engine.ReceivedBytes;
+        ParsedReadingCount = _engine.SaveState.Accepted;
+        ParseErrorCount = _engine.ParseErrors;
+        if (_engine.LastDiagnostic is { } message && _lastDiagnostic != message)
+        {
+            _lastDiagnostic = message;
+            if (_engine.IsActive && _engine.StopError == null && _engine.SaveState.Failure == null) ReportError(message);
+        }
     }
 
     /// <summary>日志用的连接描述：串口写端口与参数，TCP 写地址与端口。</summary>
@@ -582,37 +353,10 @@ public partial class ConnectionViewModel : ObservableObject
         ? $"TCP {c.IpAddress}:{c.Port}"
         : $"串口 {c.PortName} {c.BaudRate} {c.DataBits}-{c.Parity}-{c.StopBits}";
 
-    private void OnConnectionStateChanged(object? sender, bool connected)
+    private void ReportError(string message)
     {
-        if (ReferenceEquals(sender, _connection))
-        {
-            // 首次连上、TCP 重连成功、意外中断和主动断开都会走这里，措辞保持中性。
-            Serilog.Log.Information("连接状态: {State} {Endpoint}", connected ? "已连接" : "已断开", _activeEndpoint);
-        }
-        if (!connected && ReferenceEquals(sender, _connection))
-            lock (_receiveGate) _parser?.Reset();
-        OnUi(() =>
-        {
-            if (!ReferenceEquals(sender, _connection)) return;
-            IsConnected = connected;
-            StatusMessage = connected ? "已连接 · 原始数据自动保存" : "连接中断 · 停止后可结束当前会话";
-        });
-    }
-
-    private void ReportError(string message, long? faultGeneration = null)
-    {
-        long generation = faultGeneration ?? Volatile.Read(ref _acquisitionGeneration);
-        if (generation != Volatile.Read(ref _acquisitionGeneration)
-            || (faultGeneration.HasValue && !_sessionPrepared)) return;
-        if (Interlocked.Exchange(ref _lastReportedError, message) == message) return;
-        System.Diagnostics.Trace.TraceError(message);
-        OnUi(() =>
-        {
-            if (generation != Volatile.Read(ref _acquisitionGeneration)
-                || (faultGeneration.HasValue && !_sessionPrepared)) return;
-            LastError = message;
-            StatusMessage = message;
-        });
+        LastError = message;
+        StatusMessage = message;
     }
 
     private static void OnUi(Action action)

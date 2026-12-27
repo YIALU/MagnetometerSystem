@@ -1,4 +1,3 @@
-using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 
@@ -17,7 +16,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     /// <summary>单帧上限，与 <see cref="ProtocolConfig.Validate"/> 允许的最大帧长一致。</summary>
     private const int MaxFrameLength = 131072;
     // 留出一次 TCP 读取（16 KiB）的余量：最大帧跨块时也不必扩容。
-    private readonly ByteRingBuffer _ringBuffer = new(MaxFrameLength + 16 * 1024);
+    private readonly ParserBuffer _ringBuffer = new(MaxFrameLength + 16 * 1024);
 
     // 一次 TryParse 尝试内的诊断：帧头前丢弃的字节、拒绝原因与候选帧字节、通过的整帧。
     private int _noiseSkipped;
@@ -124,20 +123,23 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
         _maxCandidateLength = Math.Min(MaxFrameLength, layoutLength + lengthBytes switch { 0 => 0, 1 => 0xFF, _ => 0xFFFF });
     }
 
-    public void Feed(byte[] data, int offset, int count)
+    public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+
+    public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
+
+    public void Feed(byte[] data, int offset, int count, DateTime receivedAtUtc)
     {
         // 取尽后最多剩一个不完整的帧，再加本次数据即为所需空间，因此不论怎样拆块都不会丢合法帧。
         // 剩余超过一帧说明调用方没有取数：丢弃旧数据，内存占用不超过一帧加一次收包。
         if (_ringBuffer.Count > MaxFrameLength)
         {
             Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未成帧的数据");
-            _ringBuffer.Clear();
+            _ringBuffer.Skip(_ringBuffer.Count);
             RejectedFrameCount++;
             LastError = "二进制接收缓冲区溢出，已丢弃不完整帧";
             ExpectRemainder();
         }
-        _ringBuffer.EnsureFreeSpace(count);
-        _ringBuffer.Write(data, offset, count);
+        _ringBuffer.Append(data, offset, count, receivedAtUtc);
     }
 
     public bool TryParse(out MagnetometerReading? reading)
@@ -168,7 +170,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
     public void Reset()
     {
-        _ringBuffer.Clear();
+        _ringBuffer.Reset();
         _expectHeader = false;
         _noiseRun = _rejectedRemainder = 0;
     }
@@ -410,7 +412,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
         reading = new MagnetometerReading
         {
-            Timestamp = _clock.Now,
+            Timestamp = _ringBuffer.NextReadingTime(),
             ChannelValues = values,
         };
 
@@ -610,7 +612,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
 
         reading = new MagnetometerReading
         {
-            Timestamp = _clock.Now,
+            Timestamp = _ringBuffer.NextReadingTime(),
             ChannelValues = values,
         };
 

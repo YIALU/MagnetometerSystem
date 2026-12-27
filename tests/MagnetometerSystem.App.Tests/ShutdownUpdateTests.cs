@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Text;
 using System.Windows;
@@ -296,7 +297,11 @@ public class ShutdownUpdateTests
                 Assert.Equal("正在停止", main.LinkTitle);
                 await stopping;
             }
-            else fixture.Bus.PublishAcquisitionFault(new IOException("保存消费者停止"));
+            else
+            {
+                await WaitForAsync(() => fixture.Storage.WriteStatus.PendingReadings == 1);
+                fixture.Bus.PublishAcquisitionFault(new IOException("保存消费者停止"));
+            }
             await WaitForAsync(() => main.LinkTitle == "已停止，保存未完成", seconds: 15);
             await WpfTestHost.PumpAsync();
             Assert.Equal("已停止，保存未完成", main.LinkTitle);
@@ -409,8 +414,9 @@ public class ShutdownUpdateTests
             var settings = new DelayedSettings();
             var updates = new RecordingUpdateService();
             var connection = new TestConnection();
-            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), bus, corrector, profiles);
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, profiles);
+            var engine = new AcquisitionEngine(bus, storage);
+            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles);
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles);
             var chart = new RealtimeChartViewModel(bus, new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(database));
             var history = new HistoryPlaybackViewModel(storage, bus, corrector, profiles);
             var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), profiles, bus, storage);

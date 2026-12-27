@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Net.Http;
 using Microsoft.Extensions.DependencyInjection;
+using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Services;
@@ -67,8 +68,9 @@ public partial class App : Application
     {
         services.AddSingleton<IConnectionFactory, ConnectionFactory>();
         services.AddSingleton<DataBus>();
+        services.AddSingleton<AcquisitionEngine>();
 
-        services.AddTransient<ConnectionViewModel>();
+        services.AddSingleton<ConnectionViewModel>();
         services.AddTransient<RealtimeChartViewModel>();
         services.AddTransient<MainViewModel>();
 
@@ -78,7 +80,7 @@ public partial class App : Application
         });
         services.AddSingleton<IDataStorageService, SqliteStorageService>();
         services.AddTransient<IDataExporter, CsvExporter>();
-        services.AddTransient<SessionListViewModel>();
+        services.AddSingleton<SessionListViewModel>();
 
         services.AddTransient<HistoryPlaybackViewModel>();
         services.AddTransient<AnalysisViewModel>();

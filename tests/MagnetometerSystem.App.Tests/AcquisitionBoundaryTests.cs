@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
@@ -197,9 +198,10 @@ public class AcquisitionBoundaryTests
             run.Storage = new SqliteStorageService(run.Database, run.Bus);
             var profiles = new SqliteCalibrationRepository(run.Database);
             var corrector = new OrthogonalityCorrector();
-            run.Sessions = new SessionListViewModel(run.Storage, new CsvExporter(run.Storage), run.Bus, corrector, profiles);
+            var engine = new AcquisitionEngine(run.Bus, run.Storage);
+            run.Sessions = new SessionListViewModel(run.Storage, new CsvExporter(run.Storage), engine, corrector, profiles);
             run._listener.Start();
-            run.Vm = new ConnectionViewModel(new Factory(beforeReceive), run.Bus, corrector, profiles)
+            run.Vm = new ConnectionViewModel(new Factory(beforeReceive), engine, profiles)
             {
                 SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
                 Port = ((IPEndPoint)run._listener.LocalEndpoint).Port,

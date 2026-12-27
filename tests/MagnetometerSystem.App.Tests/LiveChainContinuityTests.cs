@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -55,12 +56,13 @@ public class LiveChainContinuityTests
         var profile = await new SqliteCalibrationRepository(fixture.Database).GetOrthogonalityProfileAsync(fit.Parameters.Id);
         Assert.NotNull(profile);
 
-        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
+        var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
+        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), engine,
             new OrthogonalityCorrector(), fixture.Profiles);
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         // 通道：温度 0、X 1、Y 2、辅助 3、Z 4；改正只作用于 1,2,4。
-        var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, fixture.Profiles)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -128,11 +130,12 @@ public class LiveChainContinuityTests
         WpfTestHost.RunAsync(async () =>
     {
         using var fixture = await Fixture.CreateAsync();
-        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
+        var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
+        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), engine,
             new OrthogonalityCorrector(), fixture.Profiles);
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, fixture.Profiles)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port,

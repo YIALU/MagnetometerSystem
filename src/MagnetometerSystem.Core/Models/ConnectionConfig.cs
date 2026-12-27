@@ -14,6 +14,8 @@ public enum ConnectionType
 /// </summary>
 public class ConnectionConfig
 {
+    internal ConnectionConfig Snapshot() => (ConnectionConfig)MemberwiseClone();
+
     /// <summary>连接类型</summary>
     public ConnectionType Type { get; set; } = ConnectionType.Serial;
 
