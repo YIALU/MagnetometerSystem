@@ -143,6 +143,31 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         Assert.Equal(new[] { start, completed, completed.AddTicks(1) }, _accepted.Select(r => r.TimestampUtc));
     }
 
+    [Theory]
+    [InlineData("", 0)]
+    [InlineData("7,8", 3)]
+    [InlineData("\n", 1)]
+    public async Task CrProtocolOnlyIgnoresThePairedLfAtSegmentEnd(string tail, int expectedPartial)
+    {
+        var protocol = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        protocol.AsciiLineEnding = "\r";
+        Engine.DiagnosticsChanged += () => { }; // 保留分段诊断，检查实际字节数。
+        using (var peer = await StartAsync("1,2,3\r"u8.ToArray(), protocol, reconnect: true))
+        {
+            await peer.GetStream().WriteAsync("\n"u8.ToArray());
+            await WaitForBytesAsync(7);
+        }
+        using var again = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
+        await again.GetStream().WriteAsync(System.Text.Encoding.ASCII.GetBytes("4,5,6\r\n" + tail));
+        await WaitForBytesAsync(14 + tail.Length);
+        await Engine.StopAsync().WaitAsync(Limit);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
+        var partials = Engine.DrainDiagnostics().Records.Where(r => r.Detail.Contains("残帧")).ToArray();
+        Assert.Equal(expectedPartial == 0 ? 0 : 1, Engine.ParseErrors);
+        if (expectedPartial == 0) Assert.Empty(partials);
+        else Assert.Equal(expectedPartial, Assert.Single(partials).ByteCount);
+    }
+
     [Fact]
     public async Task DisconnectAndStopReportEachPartialFrameBeforeAnotherBlockArrives()
     {
