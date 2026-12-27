@@ -181,6 +181,6 @@ public class Ctmbs3X2000FrameTests
     /// <summary>协议允许参数内部用空格再分字段，其他字符也照旧发送。</summary>
     [Fact]
     public void OtherCharactersInAField_AreSentUnchanged() =>
-        Assert.Equal("GET /33+X122PWZK0000+lin+a b+-1.5e-3_/ /http/1.1\n",
-            Encoding.UTF8.GetString(Bytes("登录", new() { ["username"] = "a b", ["password"] = "-1.5e-3_/" })));
+        Assert.Equal("GET /40+X122PWZK0000+lin+a -1.5e-3_/+01234567 /http/1.1\n",
+            Encoding.UTF8.GetString(Bytes("登录", new() { ["username"] = "a -1.5e-3_/" })));
 }
