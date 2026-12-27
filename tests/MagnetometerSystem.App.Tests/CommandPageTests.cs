@@ -479,6 +479,7 @@ public sealed class CommandPageTests
     [InlineData(1, "0", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5\"}", "GET /11+X1+dat+0 /http/1.1\n")]
     [InlineData(1, "历史", "{\"Label\":\"历史\",\"Value\":5},{\"Label\":\"历史\",\"Value\":5}", "GET /11+X1+dat+5 /http/1.1\n")]
     [InlineData(1, "5", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5\",\"Value\":0}", null)]
+    [InlineData(0, "5.00000000000000000000000000001", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5.00000000000000000000000000001\",\"Value\":5}", null)]
     [InlineData(1, "历史", "{\"Label\":\"历史\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}", null)]
     public Task SavedCtmbsCommand_IsCheckedOnlyForTheSelectedChoice(int type, string selected, string choices, string? expected) => WpfTestHost.RunAsync(async () =>
     {
@@ -1060,6 +1061,34 @@ public sealed class CommandPageTests
         }
     });
 
+    /// <summary>按数值找选项时必须精确相等：很小的数不能当成 0，接近 5 的长小数不能当成 5。</summary>
+    [Theory]
+    [InlineData("1e-35", null)]
+    [InlineData("1e-29", null)]
+    [InlineData("1e-28", null)]
+    [InlineData("1e-99", null)]
+    [InlineData("0.00000000000000000000000000000000001", null)]
+    [InlineData("5.00000000000000000000000000001", null)]
+    [InlineData("4.99999999999999999999999999999999999", null)]
+    [InlineData("5e0", null)]
+    [InlineData("5", Dat5)]
+    [InlineData("05", Dat5)]
+    [InlineData("5.0", Dat5)]
+    [InlineData("-3", "GET /22+X122PWZK0000+dat+-3 /http/1.1\n")]
+    public Task DropdownDefault_MatchesOnlyExactlyEqualNumbers(string defaultValue, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        const string choices = "{\"Label\":\"负三\",\"Value\":-3},{\"Label\":\"0\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}";
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, DatCommand("\"Type\":1,\"DefaultValue\":\"" + defaultValue + "\",\"EnumOptions\":[],\"EnumMap\":[" + choices + "]"));
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", "重新选择");
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
+
     /// <summary>ASCII 模板和二进制帧用同一条规则。</summary>
     [Theory]
     [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"DefaultValue\":\"2\",\"EnumMap\":[{\"Label\":\"A\",\"Value\":1},{\"Label\":\"B\",\"Value\":2}]}]", "SET 2")]
@@ -1129,6 +1158,7 @@ public sealed class CommandPageTests
     [InlineData(0, " 5", 5, null, "第 1 个字符空格")]
     [InlineData(0, "5\t", 5, null, "第 2 个字符制表符")]
     [InlineData(0, "5.", 5, null, "第 2 个字符“.”")]
+    [InlineData(2, "1e-35", 0, null, "第 2 个字符“e”")]
     public Task NumericLabel_IsSentAsWrittenOnlyInPlainNotation(int type, string label, long value, string? expected, string? reason) => WpfTestHost.RunAsync(async () =>
     {
         var choices = "{\"Label\":\"实时\",\"Value\":0},{\"Label\":" + System.Text.Json.JsonSerializer.Serialize(label) + ",\"Value\":" + value + "}";
