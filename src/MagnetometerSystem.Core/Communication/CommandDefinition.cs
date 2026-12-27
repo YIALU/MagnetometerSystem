@@ -70,7 +70,7 @@ public static class CommandDefinition
         var choice = p.EnumMap[index];
         if (choice?.Label is null) return " 为空（null）";
         if (string.IsNullOrWhiteSpace(choice.Label)) return " 的 Label 为空白";
-        if (p.EnumMap.Take(index).Any(c => c.Label == choice.Label)) return $" 的标签“{choice.Label}”重复";
+        if (p.EnumMap.Count(c => c?.Label == choice.Label) > 1) return $" 的标签“{choice.Label}”重复";
         if (encoding == CommandEncoding.CtmbsRequest && p.Key == Ctmbs3X2000FrameBuilder.DeviceIdKey) return null; // 设备 ID 按标签原文发送
         if (choice.DeclaredValue is not { } value) return $"（{choice.Label}）没有写 Value";
         // v0.6.42 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0：标签是另一个数字时，分不清要发哪一个。
