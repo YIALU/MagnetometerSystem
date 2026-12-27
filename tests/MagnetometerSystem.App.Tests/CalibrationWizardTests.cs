@@ -600,7 +600,7 @@ public class CalibrationWizardTests
     [Fact]
     public Task CsvImport_MapsHeaderAliasesTimestampsAndDelimiters_AndReportsSkippedLines() => WpfTestHost.RunAsync(async () =>
     {
-        using var f = await Fixture.CreateAsync();
+        using var f = await Fixture.CreateAsync(new FakeDialogService { ConfirmAnswer = true });
         var vm = f.Ortho;
         vm.CurrentStep = 2;
         vm.DataSource = CalibrationDataSource.File;
@@ -731,7 +731,7 @@ public class CalibrationWizardTests
     [Fact]
     public Task CsvImport_NamesTheSkippedRowAndColumn() => WpfTestHost.RunAsync(async () =>
     {
-        using var f = await Fixture.CreateAsync();
+        using var f = await Fixture.CreateAsync(new FakeDialogService { ConfirmAnswer = true });
         var vm = f.Ortho;
         vm.CurrentStep = 2;
         vm.DataSource = CalibrationDataSource.File;
@@ -739,6 +739,36 @@ public class CalibrationWizardTests
         vm.ImportCsvFile(WriteCsv(f, "missing.csv", "X,Y,Z,Temp", "1,,3,25", "1,2,3,25"));
         AssertSamples(vm.CollectedData, [1, 2, 3]);
         Assert.Contains("第 2 行缺少 Y（第 2 列）", vm.CollectionStatus);
+    });
+
+    /// <summary>跳过的行超过一成时，替换样本之前先确认；取消则原样本不变。</summary>
+    [Fact]
+    public Task CsvImport_AsksBeforeReplacingSamplesWhenManyRowsAreSkipped() => WpfTestHost.RunAsync(async () =>
+    {
+        var dialogs = new FakeDialogService();
+        using var f = await Fixture.CreateAsync(dialogs);
+        var vm = f.Ortho;
+        vm.CurrentStep = 2;
+        vm.DataSource = CalibrationDataSource.File;
+        vm.FittingUnit = "nT";
+        string[] Rows(int full, int shorter) => ["X;Y;Z;Note", .. Enumerable.Repeat("1;2;3;ok", full), .. Enumerable.Repeat("1;2;3", shorter)];
+
+        // 正好一成：不打扰，照常在状态里说明。
+        vm.ImportCsvFile(WriteCsv(f, "few.csv", Rows(90, 10)));
+        Assert.Empty(dialogs.Confirmations);
+        Assert.Equal(90, vm.CollectedSampleCount);
+
+        var many = WriteCsv(f, "many.csv", Rows(300, 2700));
+        vm.ImportCsvFile(many);
+        var message = Assert.Single(dialogs.Confirmations).Message;
+        foreach (var part in new[] { "2700", "3000", "90%", "第 302 行", "只有 3 列" }) Assert.Contains(part, message);
+        Assert.Equal(90, vm.CollectedSampleCount);
+        Assert.Contains("取消", vm.CollectionStatus);
+
+        dialogs.ConfirmAnswer = true;
+        vm.ImportCsvFile(many);
+        Assert.Equal(300, vm.CollectedSampleCount);
+        Assert.Contains("跳过 2700 行", vm.CollectionStatus);
     });
 
     [Fact]
@@ -854,5 +884,25 @@ public class CalibrationWizardTests
         Assert.InRange(f.Ortho.SphericityCoverage, 1, 100);
         Assert.Contains("1 个样本含 NaN 或无穷大", f.Ortho.ValidationStatusText);
         f.Ortho.StopCollectingCommand.Execute(null);
+    });
+
+    /// <summary>混合表头末尾有空列，时间的毫秒逗号没有加引号：整份拒绝，原样本不变。</summary>
+    [Theory]
+    [InlineData(';')]
+    [InlineData('\t')]
+    public Task CsvImport_KeepsTheSamplesWhenAMixedHeaderIsShiftedByOneColumn(char separator) => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync(new FakeDialogService { ConfirmAnswer = true });
+        var vm = f.Ortho;
+        vm.CurrentStep = 2;
+        vm.DataSource = CalibrationDataSource.File;
+        vm.FittingUnit = "nT";
+        var header = $"Date{separator}Time,X [nT],Y [nT],Z [nT],";
+        vm.ImportCsvFile(WriteCsv(f, "good.csv", header, $"2026-12-27{separator}12:00:00.123,4,5,6,", $"2026-12-27{separator}12:00:00.124,7,8,9,"));
+        AssertSamples(vm.CollectedData, [4, 5, 6], [7, 8, 9]);
+
+        vm.ImportCsvFile(WriteCsv(f, "shifted.csv", [header, .. Enumerable.Range(123, 100).Select(ms => $"2026-12-27{separator}12:00:00,{ms},1,2,3")]));
+        Assert.StartsWith("导入失败", vm.CollectionStatus);
+        AssertSamples(vm.CollectedData, [4, 5, 6], [7, 8, 9]);
     });
 }

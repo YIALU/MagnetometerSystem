@@ -30,8 +30,9 @@ public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> S
 /// <summary>
 /// 解析外部 CSV / 文本文件中的三轴校正样本；只处理文本行，不读文件、不弹窗。
 /// 分隔符为逗号、制表符或分号，数值按不变区域性解析（支持指数）；分号或制表符分隔的文件可用逗号作小数点，没有表头又无法确定时不导入。空字段保留位置：缺少任一必需轴的行跳过，不用后面的列补位。
-/// 第一行列数足够且全部不是数值时视为表头，按列名定位各轴（列名后的“[单位]”不影响匹配）；
+/// 第一行认得出轴名，或列数足够且全部不是数值时视为表头，按列名定位各轴（列名后的“[单位]”不影响匹配）；
 /// 否则按位置取值，首列不是数值时视为时间戳并跳过。
+/// 表头和数据行用同一种规则拆分，列名里的其他分隔符只是名称的一部分；两者的分隔符完全一致时才能混用几种；没有一行数据与表头的列数相符时不导入，个别列数不符的行跳过。
 /// </summary>
 public static class CalibrationCsvImporter
 {
@@ -53,43 +54,38 @@ public static class CalibrationCsvImporter
 
         int startIdx = 0;
         var separators = AllSeparators;
-        int[]? columnMap = null; // 长度 = requiredCols，映射到具体列索引
+        HeaderLayout? header = null;
         string? error = null;
         var unit = "";
         bool corrected = false;
         if (lines.Count > 0)
         {
-            var header = Split(lines[0], AllSeparators, out var unclosedQuote);
-            if (unclosedQuote) return Failed("表头的引号没有闭合（列名中可能有换行），不能确定各列的位置。");
-            var columns = header.Select(HeaderColumn.Parse).ToArray();
-            var map = BuildColumnMap(columns, dual);
-            // 列名里有纯数字的通道名时，只要三个轴都能按名称找到，仍然是表头。
-            if (header.Count(f => f.Length > 0) >= requiredCols
-                && (!header.Any(p => TryParseDouble(p, out _) || DecimalCommaNumber.IsMatch(p)) || map.Take(3).All(c => c >= 0)))
+            header = FindHeader(lines, dual, out var headerError);
+            if (headerError != null) return Failed(headerError);
+            if (header != null)
             {
-                columnMap = map;
                 startIdx = 1;
-                // 表头只用一种分隔符时，数据行也只按它拆分：小数逗号或时间里的逗号不会多拆出一列。引号里的不算。
-                var unquoted = QuotedField.Replace(lines[0], "$1");
-                var used = AllSeparators.Where(c => Split(unquoted, c.ToString(), out _).Length > 1).ToArray();
-                if (used.Length == 1) separators = new string(used);
-                corrected = columns.Any(c => c.Name.Equals("CorrectionVersion", StringComparison.OrdinalIgnoreCase));
-                error = CheckHeader(columns, map, dual, out unit);
+                separators = header.Separators;
+                corrected = header.Columns.Any(c => c.Name.Equals("CorrectionVersion", StringComparison.OrdinalIgnoreCase));
+                error = CheckHeader(header.Columns, header.Map, dual, out unit);
+                if (error == null && DescribeMismatch(lines, header) is { } mismatch) return Failed(mismatch);
             }
         }
 
         bool decimalComma = false;
         if (separators.Length == 1)
         {
-            // 表头已确定各列的位置：只看所用各轴的列。不能确定时含逗号的行照旧跳过，并说明原因。
-            decimalComma = FindCommaUse(lines.Skip(startIdx), separators, requiredCols, columnMap) == CommaUse.Decimal;
+            // 表头已确定各列的位置：只看会导入的行里所用各轴的列。不能确定时含逗号的行照旧跳过，并说明原因。
+            decimalComma = FindCommaUse(lines.Skip(startIdx).Where(SampleTest(separators)), separators, requiredCols, header!.Map, _ => true) == CommaUse.Decimal;
         }
-        else foreach (var separator in new[] { ";", "\t" })
+        else if (error == null) foreach (var separator in new[] { ";", "\t" })
         {
-            var use = FindCommaUse(lines.Skip(startIdx), separator, requiredCols, null);
+            var use = header != null
+                ? FindCommaUse(lines.Skip(startIdx).Where(l => header.Fits(l, out _)), separator, requiredCols, null, _ => true)
+                : FindCommaUse(lines, separator, requiredCols, null, SampleTest(separator));
             if (use == CommaUse.Separator) continue;
             var name = separator == ";" ? "分号" : "制表符";
-            if (columnMap != null)
+            if (header != null)
                 return Failed($"表头用了不止一种分隔符，数据行又同时用了{name}和逗号，不能确定逗号是小数点还是列分隔符。"
                     + "请把小数点改为“.”，表头只用一种分隔符（如 X;Y;Z）后再导入。");
             if (use == CommaUse.Undetermined)
@@ -100,32 +96,14 @@ public static class CalibrationCsvImporter
             break;
         }
 
-        var layouts = columnMap == null ? FindFirstColumnLayouts(lines, SplitRow) : [];
+        var layouts = header == null ? FindFirstColumnLayouts(lines, SplitRow) : [];
         for (int i = startIdx; i < lines.Count; i++)
         {
             var line = lines[i];
             if (string.IsNullOrWhiteSpace(line)) continue;
 
             var parts = SplitRow(line);
-            var map = columnMap;
-            if (map == null)
-            {
-                if (parts.Length < requiredCols)
-                {
-                    Skip(i, $"只有 {parts.Length} 列，至少需要 {requiredCols} 列");
-                    continue;
-                }
-                // 列数刚好够时没有多余的首列；全部行的首列都为空时没有记录，按没有时间戳处理。
-                var layout = parts.Length > requiredCols ? layouts.GetValueOrDefault(parts.Length) : FirstColumn.X;
-                if (layout == FirstColumn.Ambiguous)
-                {
-                    Skip(i, "首列在有的行是数值、有的行不是，不能确定它是时间戳还是 X，请加上表头");
-                    continue;
-                }
-                map = Enumerable.Range(layout == FirstColumn.Timestamp ? 1 : 0, requiredCols).ToArray();
-            }
-
-            if (!TryExtract(parts, map, 0, dual, out var triple, out var problem))
+            if (!TryLocate(line, parts, header, layouts, requiredCols, out var map, out var problem) || !TryExtract(parts, map, 0, dual, out var triple, out problem))
             {
                 Skip(i, problem);
                 continue;
@@ -146,6 +124,19 @@ public static class CalibrationCsvImporter
         {
             var parts = Split(line, separators, out _);
             return decimalComma ? parts.Select(p => p.Replace(',', '.')).ToArray() : parts;
+        }
+
+        // 逗号按小数点理解时，这一行能不能导入：导入不了的行不能证明逗号是小数点。
+        Func<string, bool> SampleTest(string separator)
+        {
+            var rowLayouts = header == null ? FindFirstColumnLayouts(lines, Cells) : [];
+            return line =>
+            {
+                var cells = Cells(line);
+                return TryLocate(line, cells, header, rowLayouts, requiredCols, out var map, out _) && TryExtract(cells, map, 0, dual, out _, out _);
+            };
+
+            string[] Cells(string line) => Split(line, separator, out _).Select(p => p.Replace(',', '.')).ToArray();
         }
 
         void Skip(int index, string reason)
@@ -176,11 +167,153 @@ public static class CalibrationCsvImporter
         return false;
     }
 
+    /// <summary>
+    /// 首行按某种规则拆成的表头；行尾多余的分隔符产生的空列不算。Map 为各轴所在的列，长度 3 或 6，没有的为 -1。
+    /// Marks 是引号外的分隔符，按出现的顺序排列。
+    /// </summary>
+    private sealed record HeaderLayout(string Separators, string Marks, string[] Fields, HeaderColumn[] Columns, int[] Map)
+    {
+        public int NamedAxes => Map.Count(c => c >= 0);
+        public bool HasFirstGroup => Map.Take(3).All(c => c >= 0);
+        public bool IsMixed => Marks.Distinct().Count() > 1;
+
+        /// <summary>引号没有闭合时返回 null。</summary>
+        public static HeaderLayout? Read(string line, string separators, bool dual)
+        {
+            var marks = new StringBuilder();
+            var fields = Split(line, separators, out var unclosedQuote, marks: marks);
+            if (unclosedQuote) return null;
+            fields = fields[..(Array.FindLastIndex(fields, f => f.Length > 0) + 1)];
+            var columns = fields.Select(HeaderColumn.Parse).ToArray();
+            return new(separators, marks.ToString(), fields, columns, BuildColumnMap(columns, dual));
+        }
+
+        /// <summary>
+        /// 数据行能否按表头的位置取值；不能时说明原因。比表头多出来的列只能是行尾的空列，比表头少时不能确定缺的是哪几列；
+        /// 混用分隔符时，每个分隔符还要与表头的位置和符号相同，只可以省去表头末尾多余的那些。
+        /// </summary>
+        public bool Fits(string line, out string problem)
+        {
+            var marks = new StringBuilder();
+            var parts = Split(line, Separators, out _, marks: marks);
+            problem = "";
+            if (IsMixed && !Marks.StartsWith(marks.ToString(), StringComparison.Ordinal))
+            {
+                problem = "分隔符的位置或符号与表头不同，不能确定各列的位置";
+                return false;
+            }
+            if (parts.Length >= Columns.Length && parts.Skip(Columns.Length).All(p => p.Length == 0)) return true;
+            problem = parts.Length < Columns.Length
+                ? $"只有 {parts.Length} 列，表头有 {Columns.Length} 列，不能确定缺的是哪几列；没有数值的列也要保留分隔符"
+                : $"有 {parts.Length} 列，表头有 {Columns.Length} 列，不能确定各列的位置";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 首行是不是表头，以及怎样拆分。平时只用一种分隔符；只有数据行在引号外的分隔符与表头完全一致（位置和符号都相同）时，
+    /// 才按混用分隔符处理（如 Time;X,Y,Z）。两种拆法都说得通而结果不同时拒绝。
+    /// 只要认出了轴名就是表头，缺少的轴由 <see cref="CheckHeader"/> 说明，不退回按位置取值。
+    /// 不能确定时给出原因；不是表头时返回 null。
+    /// </summary>
+    private static HeaderLayout? FindHeader(IReadOnlyList<string> lines, bool dual, out string? error)
+    {
+        error = null;
+        var rows = lines.Skip(1).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+        var single = AllSeparators.Select(c => HeaderLayout.Read(lines[0], c.ToString(), dual)).OfType<HeaderLayout>().ToArray();
+        var mixed = HeaderLayout.Read(lines[0], AllSeparators, dual);
+
+        var located = single.Where(h => h.HasFirstGroup).ToArray();
+        if (located.Length > 1 && rows.Length > 0) located = located.Where(h => rows.Any(r => h.Fits(r, out _))).ToArray();
+        if (located.Length > 1) return Ambiguous(out error);
+        var one = located.FirstOrDefault();
+
+        if (mixed is { IsMixed: true, HasFirstGroup: true })
+        {
+            var agrees = rows.Any(r => mixed.Fits(r, out _));
+            if (one == null || !rows.Any(r => one.Fits(r, out _)))
+            {
+                if (agrees) return mixed;
+                if (one == null)
+                {
+                    error = "表头用了不止一种分隔符，数据行的分隔符与它的位置或符号不同，或没有名称的列里有数值，不能确定各列的位置。请只用一种分隔符，给有数值的列补上名称后再导入。";
+                    return null;
+                }
+            }
+            else if (agrees)
+            {
+                // 两种拆法都说得通：同一个轴必须在同一处。
+                for (int axis = 0; axis < mixed.Map.Length; axis++)
+                    if (mixed.Map[axis] >= 0 && one.Map[axis] >= 0
+                        && mixed.Marks.Take(mixed.Map[axis]).Count(m => m == one.Separators[0]) != one.Map[axis])
+                        return Ambiguous(out error);
+                if (mixed.NamedAxes > one.NamedAxes)
+                    return rows.Any(r => one.Fits(r, out _) && !mixed.Fits(r, out _)) ? Ambiguous(out error) : mixed;
+            }
+        }
+        if (one != null) return one;
+
+        if (mixed == null)
+        {
+            error = "表头的引号没有闭合（列名中可能有换行），不能确定各列的位置。";
+            return null;
+        }
+        // 没有一种拆法能找到第一组的三个轴：认出过轴名的仍是表头，由调用方说明缺了哪些。
+        if (single.Append(mixed).MaxBy(h => h.NamedAxes) is { NamedAxes: > 0 } partial) return partial;
+        // 没有认出所选类型的轴名：写的是另一种类型的轴名（如双三轴文件选了单三轴），或整行都是文字时，仍是表头。
+        var isHeader = BuildColumnMap(mixed.Columns, !dual).Any(c => c >= 0)
+            || mixed.Fields.Count(f => f.Length > 0) >= mixed.Map.Length && !mixed.Fields.Any(f => TryParseDouble(f, out _) || DecimalCommaNumber.IsMatch(f));
+        return isHeader ? mixed : null;
+
+        static HeaderLayout? Ambiguous(out string? error)
+        {
+            error = "表头按不同的分隔符拆分都能找到三轴，数据行也不能说明用的是哪一种，不能确定各列的位置。请只用一种分隔符后再导入。";
+            return null;
+        }
+    }
+
+    /// <summary>没有一行数据与表头的列数相符时说明原因：此时列名和数值的对应关系没有依据，不能按表头的位置取值。</summary>
+    private static string? DescribeMismatch(IReadOnlyList<string> lines, HeaderLayout header)
+    {
+        int headerColumns = header.Columns.Length;
+        int? firstCount = null;
+        foreach (var line in lines.Skip(1))
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (header.Fits(line, out _)) return null;
+            firstCount ??= Split(line, header.Separators, out _).Length;
+        }
+        return firstCount is not { } count ? null
+            : $"表头有 {headerColumns} 列，数据行的列数与它不同（第一行数据有 {count} 列），不能确定各列的位置。"
+                + "可能是列名或数值里带有没加引号的分隔符，或表头与数据用了不同的分隔符；没有数值的列也要保留分隔符，有数值而没有名称的列请补上名称。请改正后再导入，本软件采集的数据也可以从“已保存会话”加载。";
+    }
+
+    /// <summary>确定一行里各轴所在的列；不能确定时返回 false 并说明原因。</summary>
+    private static bool TryLocate(string line, string[] parts, HeaderLayout? header, Dictionary<int, FirstColumn> layouts, int requiredCols, out int[] map, out string problem)
+    {
+        map = header?.Map ?? [];
+        problem = "";
+        if (header != null) return header.Fits(line, out problem);
+        if (parts.Length < requiredCols)
+        {
+            problem = $"只有 {parts.Length} 列，至少需要 {requiredCols} 列";
+            return false;
+        }
+        // 列数刚好够时没有多余的首列；全部行的首列都为空时没有记录，按没有时间戳处理。
+        var layout = parts.Length > requiredCols ? layouts.GetValueOrDefault(parts.Length) : FirstColumn.X;
+        if (layout == FirstColumn.Ambiguous)
+        {
+            problem = "首列在有的行是数值、有的行不是，不能确定它是时间戳还是 X，请加上表头";
+            return false;
+        }
+        map = Enumerable.Range(layout == FirstColumn.Timestamp ? 1 : 0, requiredCols).ToArray();
+        return true;
+    }
+
     private enum CommaUse { Separator, Decimal, Undetermined }
 
     private static readonly Regex DecimalCommaNumber = new(@"^[+-]?\d+,\d+([eE][+-]?\d+)?$", RegexOptions.CultureInvariant);
     private static readonly Regex ThousandsNumber = new(@"^[+-]?[1-9]\d{0,2},\d{3}$", RegexOptions.CultureInvariant);
-    private static readonly Regex QuotedField = new("(^|[,;\t]) *\"(?:[^\"]|\"\")*\"", RegexOptions.CultureInvariant);
     private static readonly Regex TimeWithDecimalComma = new(@":\d{1,2},\d+$", RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -188,8 +321,9 @@ public static class CalibrationCsvImporter
     /// 至少一个不可能是千位分隔，至少一行列数足够，并且没有用“.”作小数点的数值，也没有只用逗号分隔的数据行。
     /// 没有这种写法的列时，逗号按原来的规则当分隔符；依据互相矛盾或不足时不猜。
     /// 有表头时只看 <paramref name="columnMap"/> 所用的列：备注、温度等其他列怎样写都不影响三轴。
+    /// 不满足 <paramref name="isSample"/> 的行会被跳过，只能作为矛盾的依据，不能证明逗号是小数点。
     /// </summary>
-    private static CommaUse FindCommaUse(IEnumerable<string> lines, string separator, int requiredCols, int[]? columnMap)
+    private static CommaUse FindCommaUse(IEnumerable<string> lines, string separator, int requiredCols, int[]? columnMap, Func<string, bool> isSample)
     {
         bool decimals = false, certain = false, enoughColumns = false, conflict = false, otherComma = false;
         bool timeComma = false, enoughAfterTime = false;
@@ -203,7 +337,8 @@ public static class CalibrationCsvImporter
                 conflict |= Split(line, ",", out _).Count(c => TryParseDouble(c, out _)) >= requiredCols;
                 continue;
             }
-            enoughColumns |= cells.Length >= requiredCols;
+            var sample = isSample(line);
+            enoughColumns |= sample && cells.Length >= requiredCols;
             for (int i = 0; i < cells.Length; i++)
             {
                 if (columnMap != null && !columnMap.Contains(i)) continue;
@@ -211,13 +346,13 @@ public static class CalibrationCsvImporter
                 if (i == 0 && cell.Contains(':')) // 时间里的逗号是毫秒，不作小数点的依据
                 {
                     timeComma |= TimeWithDecimalComma.IsMatch(cell);
-                    enoughAfterTime |= cells.Length > requiredCols;
+                    enoughAfterTime |= sample && cells.Length > requiredCols;
                     continue;
                 }
                 if (DecimalCommaNumber.IsMatch(cell))
                 {
                     decimals = true;
-                    certain |= !ThousandsNumber.IsMatch(cell);
+                    certain |= sample && !ThousandsNumber.IsMatch(cell);
                 }
                 else
                 {
@@ -261,9 +396,9 @@ public static class CalibrationCsvImporter
 
     /// <summary>
     /// 按分隔符拆分并保留空字段；支持双引号字段（与本软件导出的转义一致）。
-    /// 与逗号或分号相邻的制表符只当空白，不另算一列。
+    /// 与逗号或分号相邻的制表符只当空白，不另算一列。<paramref name="marks"/> 依次记下起作用的分隔符。
     /// </summary>
-    private static string[] Split(string line, string separators, out bool unclosedQuote, string? paddingMarks = null)
+    private static string[] Split(string line, string separators, out bool unclosedQuote, string? paddingMarks = null, StringBuilder? marks = null)
     {
         var fields = new List<string>();
         var field = new StringBuilder();
@@ -282,6 +417,7 @@ public static class CalibrationCsvImporter
             {
                 fields.Add(field.ToString().Trim());
                 field.Clear();
+                marks?.Append(c);
             }
             else field.Append(c);
         }

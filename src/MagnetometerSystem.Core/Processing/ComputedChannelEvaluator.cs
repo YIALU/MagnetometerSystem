@@ -3,12 +3,12 @@ using MagnetometerSystem.Core.Helpers;
 namespace MagnetometerSystem.Core.Processing;
 
 /// <summary>
-/// 计算通道求值：按公式文本缓存解析结果（解析失败不缓存），并在一段通道缓冲上逐点求值。
+/// 计算通道求值：按公式文本缓存解析结果（包括解析失败，免得每次刷新都重新解析），并在一段通道缓冲上逐点求值。
 /// 只在界面线程使用，不加锁。
 /// </summary>
 public sealed class ComputedChannelEvaluator
 {
-    private readonly Dictionary<string, FormulaEvaluator> _cache = new();
+    private readonly Dictionary<string, FormulaEvaluator?> _cache = new();
 
     /// <summary>取缓存的求值器，没有时解析并缓存；解析失败返回 null。</summary>
     public FormulaEvaluator? GetOrCreate(string formula)
@@ -24,6 +24,7 @@ public sealed class ComputedChannelEvaluator
         }
         catch
         {
+            _cache[formula] = null;
             return null;
         }
     }

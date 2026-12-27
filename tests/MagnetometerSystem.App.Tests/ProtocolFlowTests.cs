@@ -300,6 +300,7 @@ public class ProtocolFlowTests
 
     [Theory]
     [InlineData("dat", "0", true)]
+    [InlineData("dat", "实时", true)] // 自定义命令的可选项：显示名对应数值 0
     [InlineData("dat", "5", false)]
     [InlineData("stp", "", false)]
     public Task DeviceCommandVm_OnlyDatZeroObservesCompleteRealtimeFrames(string mnemonic, string mode, bool observesRealtime) => WpfTestHost.RunAsync(async () =>
@@ -326,10 +327,11 @@ public class ProtocolFlowTests
             using var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3));
             var commands = ProtocolConfig.CreateCtmbs3X2000().Commands;
             var command = commands.SelectMany(g => g.Commands).Single(c => c.Template == mnemonic);
+            if (mode == "实时") command.Parameters.Single(p => p.Key == "mode").EnumMap = [new EnumChoice("实时", 0)];
             vm.SetProtocolCommands(commands);
             vm.SelectedCommand = command;
             if (mnemonic == "dat") vm.CurrentParameters.Single(p => p.Definition.Key == "mode").Value = mode;
-            var values = vm.CurrentParameters.ToDictionary(p => p.Definition.Key, p => p.Value);
+            var values = vm.CurrentParameters.ToDictionary(p => p.Definition.Key, p => p.Value ?? "");
             var expected = Ctmbs3X2000FrameBuilder.BuildRequestBytes(command, values);
             var send = vm.SendSelectedCommandCommand.ExecuteAsync(null);
             byte[] transmitted = new byte[expected.Length];

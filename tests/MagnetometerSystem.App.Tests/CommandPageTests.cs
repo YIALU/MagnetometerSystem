@@ -140,7 +140,7 @@ public sealed class CommandPageTests
     [InlineData("{broken")]
     [InlineData("{\"Groups\":null}")]
     [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":null}]}")]
-    [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    [InlineData("{\"Groups\":[null]}")]
     public Task UnreadableCatalogTextIsKeptAsIs(string raw) => WpfTestHost.RunAsync(async () =>
     {
         using var files = new TempDatabase();
@@ -160,6 +160,25 @@ public sealed class CommandPageTests
     [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[null]}]}")]
     [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":null}]}]}")]
     [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    [InlineData("{}")]
+    [InlineData("[]")]
+    [InlineData("{\"groups\":[]}")]
+    [InlineData("{\"Name\":\"三轴\",\"Category\":1,\"Commands\":[]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\"}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":null,\"Commands\":[]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Template\":null}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Encoding\":99}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{}]}]}")] // 没有名称和内容的空壳
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\" \",\"Encoding\":1}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Encoding\":1,\"Parameters\":[{\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"1\"},{\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"2\"}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Checksum\":99}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":null}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"DefaultValue\":null}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"Type\":99}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"Endian\":99}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[null]}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[{\"Label\":null}]}]}]}]}")]
+    [InlineData("{\"Groups\":[{\"Name\":\"坏\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[{\"Key\":\"a\",\"Type\":3,\"EnumOptions\":[null]}]}]}]}")]
     public Task IncompleteImportLeavesMemoryAndDatabaseUntouched(string json) => WpfTestHost.RunAsync(async () =>
     {
         using var files = new TempDatabase();
@@ -169,6 +188,7 @@ public sealed class CommandPageTests
         var import = files.WriteFile("import.json", json);
 
         Assert.NotNull(await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(import)));
+        Assert.Empty(app.Dialogs.Confirmations);
         Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
         Assert.Equal(saved, await files.ReadRawCatalogAsync());
 
@@ -188,6 +208,405 @@ public sealed class CommandPageTests
             "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}"));
         await using var restarted = await files.StartAsync();
         Assert.Equal(["Imported"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>说明类文字写成 null 不影响发送：旧备份仍能导入。</summary>
+    [Fact]
+    public Task DescriptiveTextWrittenAsNull_DoesNotBlockAnImport() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json",
+            "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Description\":null,\"ExpectedResponse\":null,\"Template\":\"A{v}\",\"AppendNewline\":false,"
+            + "\"Parameters\":[{\"Key\":\"v\",\"Name\":null,\"Unit\":null,\"DefaultValue\":\"1\"}]}]}]}"));
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Imported"], restarted.Commands.Groups.Select(g => g.Name));
+        Assert.Equal("A1", restarted.Commands.PreviewText);
+    });
+
+    // ---- CTMBS 可选项：从导入文件到实际写出的字节（期望值手写，不经过构帧代码）----
+
+    [Theory]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"实时\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}]}]}]}]}", "GET /11+X1+dat+0 /http/1.1\n")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"5\",\"Value\":5}]}]}]}]}", "GET /11+X1+dat+5 /http/1.1\n")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"stp\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X122PWZK0000\",\"EnumMap\":[{\"Label\":\"X122PWZK0000\",\"Value\":1}]}]}]}]}", "GET /19+X122PWZK0000+stp /http/1.1\n")] // 设备 ID 是文本，按原文发送
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"stp\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X122PWZK0000\",\"EnumMap\":[{\"Label\":\"X122PWZK0000\"}]}]}]}]}", "GET /19+X122PWZK0000+stp /http/1.1\n")]
+    public Task ImportedCtmbsCommand_WritesTheseExactBytes(string json, string expected) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json", json));
+        await using var device = new RecordingConnection();
+        app.Bus.PublishConnectionChanged(device);
+        app.Commands.ResponseTimeoutMs = 1;
+        app.Commands.SelectedCommand = app.Commands.Groups.Single().Commands.Single();
+        await app.Commands.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Equal(System.Text.Encoding.ASCII.GetBytes(expected), Assert.Single(device.Sent));
+        app.Bus.PublishConnectionChanged(null);
+    });
+
+    [Theory]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"5\"}]}]}]}]}", "Value")]      // 没有写数值，不能当成 0
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"5\",\"Value\":null}]}]}]}]}", "Value")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"历史\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}]}]}]}]}", "重复")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\" \",\"Value\":0}]}]}]}]}", "Label")]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Name\":\"模式\",\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"5\",\"Value\":0}]}]}]}]}", "“5”")]        // 选 5 却发 0
+    public Task AmbiguousCtmbsChoices_AreRejectedWithTheirLocation(string json, string reason) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var error = await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json", json)));
+        Assert.NotNull(error);
+        foreach (var part in new[] { "命令组“Imported”", "命令“Set”", "模式", "EnumMap", reason }) Assert.Contains(part, error.Message);
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+    });
+
+    // ---- 导入与尚未完成的保存、另一个窗口的修改交错 ----
+
+    /// <summary>本窗口的保存还没完成就导入，另一个窗口此时提交了新组：导入只替换用户当时看到的组，新组必须保留。</summary>
+    [Theory]
+    [InlineData("{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}", new[] { "B", "Imported" })]
+    [InlineData("{\"Groups\":[]}", new[] { "B" })]
+    [InlineData("{\"Groups\":[{\"Id\":\"b\",\"Name\":\"B\",\"Commands\":[{\"Name\":\"X\",\"Template\":\"X\"}]}]}", new[] { "B", "B（本窗口）" })]
+    public Task ImportQueuedBehindASave_KeepsGroupsAnotherWindowAdded(string json, string[] expected) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        app.Dialogs.ConfirmAnswer = true;
+        var import = files.WriteFile("import.json", json);
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Config.BeforeCatalogSave = busy.Task;
+        var saving = app.Commands.AddUserGroupAsync("A");
+        var importing = app.Commands.ImportCatalogFileAsync(import);
+
+        var other = System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>((await files.ReadRawCatalogAsync())!)!;
+        other.Groups.Add(new() { Id = "b", Name = "B", Commands = [new() { Name = "FromOther", Template = "O" }] });
+        await new AppConfigService(app.Database).SetAsync(CatalogKey, other);
+        busy.SetResult();
+        await Task.WhenAll(saving, importing);
+
+        Assert.Equal(expected, app.Commands.Groups.Select(g => g.Name));
+        Assert.Contains("另一个窗口", app.Commands.CatalogNotice);
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(expected, restarted.Commands.Groups.Select(g => g.Name));
+        Assert.Equal("FromOther", restarted.Commands.Groups[0].Commands.Single().Name);
+    });
+
+    /// <summary>退出要等导入结束，从读文件时算起；界面已释放时不再写库。</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ExitDuringAnImport_NeverWritesAfterTheWindowIsGone(bool disposeWithoutWaiting) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var saved = await files.ReadRawCatalogAsync();
+        // 前面的大段空白让读取和解析持续一段时间。
+        var import = files.WriteFile("import.json", new string(' ', 8_000_000)
+            + "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}");
+        var importing = app.Commands.ImportCatalogFileAsync(import);
+        if (disposeWithoutWaiting)
+        {
+            app.Commands.Dispose();
+            await Record.ExceptionAsync(() => importing);
+            Assert.Equal(saved, await files.ReadRawCatalogAsync());
+            return;
+        }
+        await app.Commands.WaitForCatalogSavesAsync();
+        Assert.True(importing.IsCompleted);
+        Assert.Contains("Imported", await files.ReadRawCatalogAsync());
+    });
+
+    /// <summary>编辑 CTMBS 命令后直接确定：编码和写出的字节都不变。</summary>
+    [Fact]
+    public Task EditingACtmbsCommand_KeepsItsEncoding() => WpfTestHost.RunAsync(() =>
+    {
+        var command = new DeviceCommand
+        {
+            Name = "停止", Encoding = CommandEncoding.CtmbsRequest, Template = "stp",
+            Parameters = [new() { Name = "设备ID", Key = "deviceId", DefaultValue = "X122PWZK0000" }],
+        };
+        var dialog = new MagnetometerSystem.App.Views.Dialogs.CommandEditDialog(command, "编辑命令")
+        { WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };
+        dialog.ContentRendered += (_, _) => Descendants((DependencyObject)dialog).OfType<Button>().Single(b => Equals(b.Content, "确定"))
+            .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        Assert.True(dialog.ShowDialog());
+        Assert.Equal(CommandEncoding.CtmbsRequest, command.Encoding);
+        Assert.Equal("GET /19+X122PWZK0000+stp /http/1.1\n"u8.ToArray(),
+            MagnetometerSystem.Core.Communication.Ctmbs3X2000FrameBuilder.BuildRequestBytes(command, new Dictionary<string, string>()));
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task ImportThatCannotBeSaved_LeavesMemoryAndDatabaseUntouched() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var saved = await files.ReadRawCatalogAsync();
+        var import = files.WriteFile("import.json", "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}");
+        app.Config.BeforeCatalogSave = Task.FromException(new SqliteException("SQLite Error 13: 'database or disk is full'.", 13));
+
+        Assert.NotNull(await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(import)));
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+        Assert.Equal(saved, await files.ReadRawCatalogAsync());
+
+        app.Config.BeforeCatalogSave = Task.CompletedTask;
+        await app.Commands.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>导入正在保存时不能编辑：完成后整份替换，期间的修改会丢失。</summary>
+    [Fact]
+    public Task CatalogCannotBeEditedWhileAnImportIsBeingSaved() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var import = files.WriteFile("import.json", "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}");
+        var save = new TaskCompletionSource();
+        app.Config.BeforeCatalogSave = save.Task;
+        var importing = app.Commands.ImportCatalogFileAsync(import);
+
+        Assert.False(app.Commands.AddGroupCommand.CanExecute(null));
+        Assert.False(app.Commands.CanEditSelectedGroup);
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+        save.SetResult();
+        await importing;
+        Assert.True(app.Commands.AddGroupCommand.CanExecute(null));
+        Assert.Equal(["Imported"], app.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>显式的空目录要先确认；取消时什么都不变。</summary>
+    [Theory]
+    [InlineData("{\"Groups\":[]}", true)]
+    [InlineData("{\"Groups\":[]}", false)]
+    [InlineData("{\"Groups\":[{\"Name\":\"空\",\"Commands\":[]}]}", false)]
+    public Task ImportWithoutAnyCommand_AsksBeforeClearing(string json, bool confirmed) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        app.Dialogs.OpenFilePath = files.WriteFile("import.json", json);
+        app.Dialogs.ConfirmAnswer = confirmed;
+        await app.Commands.ImportCatalogCommand.ExecuteAsync(null);
+
+        Assert.Contains("1 条命令", Assert.Single(app.Dialogs.Confirmations).Message);
+        Assert.Empty(app.Dialogs.Notifications);
+        Assert.True(app.Commands.AddGroupCommand.CanExecute(null));
+        string[] expected = confirmed ? [] : ["Custom"];
+        Assert.Equal(expected, app.Commands.Groups.Select(g => g.Name));
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(expected, restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task WrongFile_IsReportedWithoutAskingToClear() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        app.Dialogs.OpenFilePath = files.WriteFile("import.json", ProtocolConfig.CreateZdzC08().ToJson());
+        await app.Commands.ImportCatalogCommand.ExecuteAsync(null);
+        Assert.Empty(app.Dialogs.Confirmations);
+        var message = Assert.Single(app.Dialogs.Notifications).Message;
+        Assert.Contains("原有命令未改变", message);
+        Assert.Contains("不是命令目录", message);
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>旧版本可能已把不合法的命令存进数据库：目录照常读入、不改写，只有这条命令不能发送。</summary>
+    [Theory]
+    [InlineData("\"Encoding\":1,\"FrameHeader\":\"AA 55\",\"Checksum\":99", "Checksum")]
+    [InlineData("\"Encoding\":99", "Encoding")]
+    [InlineData("\"Parameters\":null", "Parameters")]
+    [InlineData("\"Parameters\":[null]", "Parameters")]
+    [InlineData("\"Parameters\":[{\"Key\":\"a\",\"EnumOptions\":null}]", "EnumOptions")]
+    [InlineData("\"Parameters\":[{\"Key\":null}]", "Key")]
+    [InlineData("\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[null]}]", "EnumMap")]
+    [InlineData("\"Encoding\":2,\"Template\":\"dat\",\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"5\"}]}]", "Value")]
+    [InlineData("\"Encoding\":2,\"Template\":\"dat\",\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Key\":\"mode\",\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"5\",\"Value\":0},{\"Label\":\"5\",\"Value\":5}]}]", "重复")]
+    [InlineData("\"Encoding\":1,\"Parameters\":[{\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"1\"},{\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"2\"}]", "重复")]
+    [InlineData("\"Encoding\":1,\"Parameters\":[{\"Key\":\"a\",\"Type\":5,\"DefaultValue\":\"1\",\"Endian\":99}]", "Endian")]
+    public Task InvalidCommandAlreadyInTheDatabase_OnlyBlocksThatCommand(string definition, string reason) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        var raw = "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"Custom\",\"Commands\":[{\"Id\":\"b\",\"Name\":\"Bad\"," + definition
+            + "},{\"Id\":\"p\",\"Name\":\"Ping\",\"Template\":\"PING\",\"AppendNewline\":false}]}]}";
+        await files.CreateLegacyAsync(CustomCatalog(), raw);
+        await using var app = await files.StartAsync();
+        var vm = app.Commands;
+        Assert.True(vm.IsCatalogLoaded);
+        Assert.Equal(["Bad", "Ping"], Assert.Single(vm.Groups).Commands.Select(c => c.Name));
+
+        await using var device = new RecordingConnection();
+        app.Bus.PublishConnectionChanged(device);
+        vm.ResponseTimeoutMs = 1;
+        vm.SelectedCommand = vm.Groups[0].Commands[0];
+        Assert.Contains(reason, vm.PreviewText);
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Empty(device.Sent);
+        Assert.StartsWith("未发送", vm.WriteStatus);
+        Assert.Contains(reason, vm.WriteStatus);
+        vm.SelectedCommand = vm.Groups[0].Commands[1];
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        Assert.Equal("PING"u8.ToArray(), Assert.Single(device.Sent));
+        app.Bus.PublishConnectionChanged(null);
+
+        // 继续编辑、保存后，那条命令仍在库中。
+        await vm.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+        Assert.Equal(["Bad", "Ping"], restarted.Commands.Groups[0].Commands.Select(c => c.Name));
+        // 重新保存不能把它“修好”：例如没有写的数值存成 0。
+        restarted.Commands.SelectedCommand = restarted.Commands.Groups[0].Commands[0];
+        Assert.Contains(reason, restarted.Commands.PreviewText);
+    });
+
+    /// <summary>旧库中的 CTMBS 命令：只看选中的选项。标签与数值相等只是写法不同时，照 v0.6.44 发标签原文。</summary>
+    [Theory]
+    [InlineData(1, "0", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}", "GET /11+X1+dat+0 /http/1.1\n")]
+    [InlineData(1, "05", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}", "GET /12+X1+dat+05 /http/1.1\n")]
+    [InlineData(0, "0", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5.0\",\"Value\":5}", "GET /11+X1+dat+0 /http/1.1\n")]
+    [InlineData(0, "5.0", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5.0\",\"Value\":5}", "GET /13+X1+dat+5.0 /http/1.1\n")]
+    [InlineData(1, "0", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5\",\"Value\":0}", "GET /11+X1+dat+0 /http/1.1\n")]
+    [InlineData(1, "0", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5\"}", "GET /11+X1+dat+0 /http/1.1\n")]
+    [InlineData(1, "历史", "{\"Label\":\"历史\",\"Value\":5},{\"Label\":\"历史\",\"Value\":5}", "GET /11+X1+dat+5 /http/1.1\n")]
+    [InlineData(1, "5", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5\",\"Value\":0}", null)]
+    [InlineData(0, "5.00000000000000000000000000001", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"5.00000000000000000000000000001\",\"Value\":5}", null)]
+    [InlineData(1, "历史", "{\"Label\":\"历史\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}", null)]
+    public Task SavedCtmbsCommand_IsCheckedOnlyForTheSelectedChoice(int type, string selected, string choices, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog(), "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"Custom\",\"Commands\":[{\"Id\":\"c\",\"Name\":\"Set\",\"Encoding\":2,\"Template\":\"dat\","
+            + "\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},{\"Key\":\"mode\",\"Type\":" + type + ",\"DefaultValue\":\"0\",\"EnumMap\":[" + choices + "]}]}]}]}");
+        await using var app = await files.StartAsync();
+        await using var device = new RecordingConnection();
+        app.Bus.PublishConnectionChanged(device);
+        app.Commands.ResponseTimeoutMs = 1;
+        app.Commands.SelectedCommand = app.Commands.Groups.Single().Commands.Single();
+        app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode").Value = selected;
+        await app.Commands.SendSelectedCommandCommand.ExecuteAsync(null);
+        if (expected is null)
+        {
+            Assert.Empty(device.Sent);
+            Assert.StartsWith("未发送", app.Commands.WriteStatus);
+            Assert.Contains($"“{selected}”", app.Commands.WriteStatus);
+        }
+        else Assert.Equal(System.Text.Encoding.ASCII.GetBytes(expected), Assert.Single(device.Sent));
+        app.Bus.PublishConnectionChanged(null);
+    });
+
+    /// <summary>导入时数值相等只是写法不同（05、5.0）的选项可以接受，发出的字节与旧版相同。</summary>
+    [Fact]
+    public Task ImportedChoicesThatOnlyDifferInNotation_AreAccepted() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json",
+            "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"dat\",\"Encoding\":2,\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X1\"},"
+            + "{\"Key\":\"mode\",\"DefaultValue\":\"05\",\"EnumMap\":[{\"Label\":\"05\",\"Value\":5},{\"Label\":\"5.0\",\"Value\":5}]}]}]}]}"));
+        app.Commands.SelectedCommand = app.Commands.Groups.Single().Commands.Single();
+        Assert.StartsWith("GET /12+X1+dat+05 /http/1.1", app.Commands.PreviewText);
+    });
+
+    /// <summary>旧库原文里命令或组没有 Id：每次读取生成的 Id 都不同，不能因此当成另一个窗口的修改而留下旧组。</summary>
+    [Theory]
+    [InlineData("{\"Groups\":[{\"Id\":\"g\",\"Name\":\"G\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"OLD\"}]}]}", true)]
+    [InlineData("{\"Groups\":[{\"Id\":\"g\",\"Name\":\"G\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"OLD\"}]}]}", false)]
+    [InlineData("{\"Groups\":[{\"Name\":\"G\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"OLD\"}]}]}", false)]
+    public Task ImportOverASavedCatalogWithoutIds_ReplacesIt(string raw, bool clear) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog(), raw);
+        await using var app = await files.StartAsync();
+        app.Dialogs.ConfirmAnswer = true;
+        await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json", clear ? "{\"Groups\":[]}"
+            : "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"G\",\"Commands\":[{\"Name\":\"Set\",\"Template\":\"NEW\"}]}]}"));
+
+        string[] expected = clear ? [] : ["G:NEW"];
+        Assert.Equal(expected, app.Commands.Groups.Select(g => $"{g.Name}:{g.Commands.Single().Template}"));
+        Assert.Null(app.Commands.CatalogNotice);
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(expected, restarted.Commands.Groups.Select(g => $"{g.Name}:{g.Commands.Single().Template}"));
+    });
+
+    /// <summary>导入开始时生成目录快照失败：仍能继续编辑、保存，退出不会一直等待。</summary>
+    [Fact]
+    public Task ImportThatFailsWhileTakingTheSnapshot_StillFinishes() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var import = files.WriteFile("import.json", "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}");
+        var parameter = new CommandParameter { Key = "a", Min = double.PositiveInfinity }; // JSON 不能表示
+        app.Commands.SelectedGroup = app.Commands.Groups[0];
+        app.Commands.Groups[0].Commands[0].Parameters.Add(parameter);
+
+        Assert.NotNull(await Record.ExceptionAsync(() => app.Commands.ImportCatalogFileAsync(import)));
+        Assert.True(app.Commands.CanEditSelectedGroup);
+        await app.Commands.WaitForCatalogSavesAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        parameter.Min = null;
+        await app.Commands.AddUserGroupAsync("New");
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>编辑框的说明与所选编码一致：CTMBS 的模板是命令字，参数按顺序追加，行尾只有 \n。</summary>
+    [Fact]
+    public Task CommandEditorHints_MatchTheEncoding() => WpfTestHost.RunAsync(() =>
+    {
+        var ctmbs = new MagnetometerSystem.App.Views.Dialogs.CommandEditDialog(new DeviceCommand { Name = "停止", Encoding = CommandEncoding.CtmbsRequest, Template = "stp" }, "编辑命令");
+        Assert.DoesNotContain("占位符 {key} 会", ctmbs.TemplateBox.ToolTip.ToString());
+        Assert.Contains("命令字", ctmbs.TemplateBox.ToolTip.ToString());
+        Assert.Equal("自动追加 \\n", ctmbs.AppendNewlineCheckBox.Content);
+        ctmbs.AsciiRadio.IsChecked = true;
+        Assert.Contains("占位符 {key} 会", ctmbs.TemplateBox.ToolTip.ToString());
+        Assert.Equal("自动追加 \\r\\n", ctmbs.AppendNewlineCheckBox.Content);
+        ctmbs.Close();
+        return Task.CompletedTask;
+    });
+
+    /// <summary>写成 null 的命令没有内容可显示：不列出，其他命令照常使用，保存时也不删掉它。</summary>
+    [Fact]
+    public Task NullCommandInTheDatabase_DoesNotHideTheOthers() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog(), "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"Custom\",\"Commands\":[null,{\"Id\":\"p\",\"Name\":\"Ping\",\"Template\":\"PING\"}]}]}");
+        await using var app = await files.StartAsync();
+        Assert.True(app.Commands.IsCatalogLoaded);
+        app.Commands.SelectedGroup = app.Commands.Groups.Single();
+        Assert.Equal(["Ping"], app.Commands.CurrentCommands.Select(c => c.Name));
+        await app.Commands.AddUserGroupAsync("New");
+        Assert.Contains("[null,", await files.ReadRawCatalogAsync());
+    });
+
+    /// <summary>协议 JSON 是命令的另一个入口：命令缺内容时协议仍可使用，只拦住这条命令。</summary>
+    [Fact]
+    public Task IncompleteCommandsInAProtocol_DoNotBreakTheCommandPage() => WpfTestHost.RunAsync(() =>
+    {
+        var protocol = ProtocolConfig.FromJson("""
+            {"Name":"P","Commands":[null,{"Name":"空组","Commands":null},{"Name":"组","Commands":[null,
+              {"Name":"Bad","Parameters":[{"Key":"a","EnumMap":[null]}]},{"Name":"NoParams","Parameters":null},{"Name":"Ping","Template":"PING","AppendNewline":false}]}]}
+            """)!;
+        using var vm = new DeviceCommandViewModel(new DataBus(), new MemoryConfig());
+        vm.SetProtocolCommands(protocol.Commands);
+        foreach (var group in vm.Groups.ToArray())
+        {
+            vm.SelectedGroup = group;
+            foreach (var command in vm.CurrentCommands.ToArray()) vm.SelectedCommand = command;
+        }
+        Assert.Equal(["Bad", "NoParams", "Ping"], vm.CurrentCommands.Select(c => c.Name));
+        Assert.Equal("PING", vm.PreviewText);
+        return Task.CompletedTask;
     });
 
     // ---- 两个窗口同时编辑命令目录 ----
@@ -499,6 +918,7 @@ public sealed class CommandPageTests
         public DatabaseInitializer Database { get; }
         public FaultableConfig Config { get; }
         public DataBus Bus { get; } = new();
+        public FakeDialogService Dialogs { get; } = new();
         public MainViewModel Main { get; }
         public DeviceCommandViewModel Commands => Main.DeviceCommandVM;
 
@@ -515,7 +935,7 @@ public sealed class CommandPageTests
             Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), Bus, corrector, repo), _chart,
                 new SessionListViewModel(_storage, new CsvExporter(_storage), Bus, corrector, repo), _history,
                 new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, Bus, _storage), new SensorCalibrationViewModel(repo),
-                new SettingsViewModel(Config, updates), new DeviceCommandViewModel(Bus, Config), Bus);
+                new SettingsViewModel(Config, updates), new DeviceCommandViewModel(Bus, Config, Dialogs), Bus);
         }
 
         public ValueTask DisposeAsync()
@@ -567,4 +987,191 @@ public sealed class CommandPageTests
         public Task SendAsync(byte[] data, CancellationToken ct = default) { Sent.Add([.. data]); return Task.CompletedTask; }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    // ---- 下拉参数的默认值与数字标签（PR #62 第三次复审）----
+
+    private const string Dat5 = "GET /21+X122PWZK0000+dat+5 /http/1.1\n";
+    private const string Dat05 = "GET /22+X122PWZK0000+dat+05 /http/1.1\n";
+    private const string Dat0 = "GET /21+X122PWZK0000+dat+0 /http/1.1\n";
+
+    /// <summary>只有一条命令的目录，从旧数据库载入或从文件导入。</summary>
+    private static async Task<RunningApp> LoadSingleCommandAsync(TempDatabase files, bool import, string command)
+    {
+        var json = "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"G\",\"Commands\":[{\"Id\":\"c\",\"Name\":\"Set\"," + command + "}]}]}";
+        if (import) await files.CreateLegacyAsync(CustomCatalog());
+        else await files.CreateLegacyAsync(CustomCatalog(), json);
+        var app = await files.StartAsync();
+        if (import) await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json", json));
+        app.Commands.ResponseTimeoutMs = 1;
+        app.Commands.SelectedCommand = app.Commands.Groups.Single().Commands.Single();
+        return app;
+    }
+
+    private static string DatCommand(string mode) =>
+        "\"Encoding\":2,\"Template\":\"dat\",\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X122PWZK0000\"},{\"Name\":\"模式\",\"Key\":\"mode\"," + mode + "}]";
+
+    /// <summary>发送一次；reasons 为空时应写出 expected，否则不能写出任何字节，并说明原因。</summary>
+    private static async Task SendAndCheckAsync(DeviceCommandViewModel vm, RecordingConnection device, string? expected, params string[] reasons)
+    {
+        device.Sent.Clear();
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        if (expected is not null)
+        {
+            Assert.Equal(expected, System.Text.Encoding.UTF8.GetString(Assert.Single(device.Sent)));
+            return;
+        }
+        Assert.Empty(device.Sent);
+        Assert.StartsWith("未发送", vm.WriteStatus);
+        foreach (var reason in reasons)
+        {
+            Assert.Contains(reason, vm.WriteStatus);
+            Assert.Contains(reason, vm.PreviewText);
+        }
+    }
+
+    /// <summary>载入或导入后不碰下拉框直接发送：默认值按标签、再按唯一的数值找选项，找不到时不发送，不能换成第一项。</summary>
+    [Theory]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"5\",\"Value\":5}]", "5", Dat5)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"0\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}]", "历史", Dat5)]
+    [InlineData("\"Type\":0,\"DefaultValue\":\"5.0\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"05\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"5\",\"Value\":5},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "实时", Dat0)]
+    [InlineData("\"Type\":1,\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "实时", Dat0)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"7\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", null, null)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5},{\"Label\":\"05\",\"Value\":5}]", null, null)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"历史\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", null, null)]
+    [InlineData("\"Type\":3,\"DefaultValue\":\"5\",\"EnumOptions\":[\"0\",\"05\"]", null, null)]
+    public Task DropdownDefault_IsNeverReplacedByTheFirstChoice(string mode, string? selected, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, DatCommand(mode));
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            var parameter = app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode");
+            Assert.Equal(selected, parameter.Value);
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", "重新选择");
+            // 选了之后可以正常发送。
+            parameter.Value = parameter.Choices[0];
+            await SendAndCheckAsync(app.Commands, device, Dat0);
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
+
+    /// <summary>按数值找选项时必须精确相等：很小的数不能当成 0，接近 5 的长小数不能当成 5。</summary>
+    [Theory]
+    [InlineData("1e-35", null)]
+    [InlineData("1e-29", null)]
+    [InlineData("1e-28", null)]
+    [InlineData("1e-99", null)]
+    [InlineData("0.00000000000000000000000000000000001", null)]
+    [InlineData("5.00000000000000000000000000001", null)]
+    [InlineData("4.99999999999999999999999999999999999", null)]
+    [InlineData("5e0", null)]
+    [InlineData("5", Dat5)]
+    [InlineData("05", Dat5)]
+    [InlineData("5.0", Dat5)]
+    [InlineData("-3", "GET /22+X122PWZK0000+dat+-3 /http/1.1\n")]
+    public Task DropdownDefault_MatchesOnlyExactlyEqualNumbers(string defaultValue, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        const string choices = "{\"Label\":\"负三\",\"Value\":-3},{\"Label\":\"0\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}";
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, DatCommand("\"Type\":1,\"DefaultValue\":\"" + defaultValue + "\",\"EnumOptions\":[],\"EnumMap\":[" + choices + "]"));
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", "重新选择");
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
+
+    /// <summary>ASCII 模板和二进制帧用同一条规则。</summary>
+    [Theory]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"DefaultValue\":\"2\",\"EnumMap\":[{\"Label\":\"A\",\"Value\":1},{\"Label\":\"B\",\"Value\":2}]}]", "SET 2")]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"DefaultValue\":\"9\",\"EnumMap\":[{\"Label\":\"A\",\"Value\":1},{\"Label\":\"B\",\"Value\":2}]}]", null)]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":3,\"DefaultValue\":\"\",\"EnumOptions\":[\"ON\",\"OFF\"]}]", "SET ON")]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":3,\"DefaultValue\":\"AUTO\",\"EnumOptions\":[\"ON\",\"OFF\"]}]", null)]
+    [InlineData("\"Encoding\":1,\"FrameHeader\":\"41\",\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"66\",\"EnumMap\":[{\"Label\":\"甲\",\"Value\":65},{\"Label\":\"乙\",\"Value\":66}]}]", "AB")]
+    [InlineData("\"Encoding\":1,\"FrameHeader\":\"41\",\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"67\",\"EnumMap\":[{\"Label\":\"甲\",\"Value\":65},{\"Label\":\"乙\",\"Value\":66}]}]", null)]
+    public Task DropdownDefault_FollowsTheSameRuleInEveryEncoding(string command, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, command);
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", "重新选择");
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
+
+    /// <summary>旧库里的空白选项：选中它时不发送，不能换成默认值，也不能发它对应的数值。</summary>
+    [Theory]
+    [InlineData("", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"\",\"Value\":5}")]
+    [InlineData("", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"\"}")]
+    [InlineData(" ", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\" \",\"Value\":5}")]
+    public Task BlankChoice_IsNotSentAsTheDefault(string label, string choices) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using var app = await LoadSingleCommandAsync(files, false, DatCommand("\"Type\":1,\"DefaultValue\":\"0\",\"EnumMap\":[" + choices + "]"));
+        await using var device = new RecordingConnection();
+        app.Bus.PublishConnectionChanged(device);
+        var parameter = app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode");
+        await SendAndCheckAsync(app.Commands, device, Dat0);
+        parameter.Value = label;
+        await SendAndCheckAsync(app.Commands, device, null, "模式", "空白");
+        parameter.Value = "0";
+        await SendAndCheckAsync(app.Commands, device, Dat0);
+        app.Bus.PublishConnectionChanged(null);
+    });
+
+    /// <summary>内置命令的下拉参数都写明了默认标签，不依赖“找不到就选第一项”。</summary>
+    [Fact]
+    public void BuiltInDropdowns_StartWithTheirDeclaredDefault()
+    {
+        var parameters = CommandCatalog.CreateDefault().Groups
+            .Concat(ProtocolConfig.CreateZdzC08().Commands).Concat(ProtocolConfig.CreateZdzC08MagneticOnly().Commands)
+            .Concat(ProtocolConfig.CreateCct5Gradiometer().Commands).Concat(ProtocolConfig.CreateCtmbs3X2000().Commands)
+            .SelectMany(g => g.Commands).SelectMany(c => c.Parameters).Select(p => new CommandParameterBinding(p)).Where(b => b.IsChoice).ToArray();
+        Assert.NotEmpty(parameters);
+        Assert.All(parameters, b =>
+        {
+            Assert.Contains(b.Definition.DefaultValue, b.Choices);
+            Assert.Equal(b.Definition.DefaultValue, b.Value);
+        });
+    }
+
+    /// <summary>按原文发送的数字标签只接受普通写法；其他写法会多出一段或提前换行，不发送并说明是哪个字符。</summary>
+    [Theory]
+    [InlineData(1, "05", 5, Dat05, null)]
+    [InlineData(0, "5.0", 5, "GET /23+X122PWZK0000+dat+5.0 /http/1.1\n", null)]
+    [InlineData(1, "-3", -3, "GET /22+X122PWZK0000+dat+-3 /http/1.1\n", null)]
+    [InlineData(1, "+5", 5, null, "第 1 个字符“+”")]
+    [InlineData(2, "5e+0", 5, null, "第 2 个字符“e”")]
+    [InlineData(0, "5\n", 5, null, "第 2 个字符换行（LF）")]
+    [InlineData(0, "5\r\n", 5, null, "第 2 个字符回车（CR）")]
+    [InlineData(0, " 5", 5, null, "第 1 个字符空格")]
+    [InlineData(0, "5\t", 5, null, "第 2 个字符制表符")]
+    [InlineData(0, "5.", 5, null, "第 2 个字符“.”")]
+    [InlineData(2, "1e-35", 0, null, "第 2 个字符“e”")]
+    public Task NumericLabel_IsSentAsWrittenOnlyInPlainNotation(int type, string label, long value, string? expected, string? reason) => WpfTestHost.RunAsync(async () =>
+    {
+        var choices = "{\"Label\":\"实时\",\"Value\":0},{\"Label\":" + System.Text.Json.JsonSerializer.Serialize(label) + ",\"Value\":" + value + "}";
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, DatCommand("\"Type\":" + type + ",\"DefaultValue\":\"实时\",\"EnumMap\":[" + choices + "]"));
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            await SendAndCheckAsync(app.Commands, device, Dat0);
+            app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode").Value = label;
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", reason ?? "");
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
 }
