@@ -272,7 +272,7 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
-                    <TextBlock Style="{StaticResource Hint}" Text="采集开始后显示。" Visibility="{Binding StatisticsRows.Count, Converter={StaticResource ZeroToVisible}}"/>
+                    <TextBlock Style="{StaticResource Hint}" Text="{Binding StatisticsText}" Visibility="{Binding StatisticsRows.Count, Converter={StaticResource ZeroToVisible}}"/>
                     <TextBlock Style="{StaticResource Hint}" Margin="0,10,0,0"
                                Text="统计使用原始读数，不含显示偏移和滤波；暂停显示时统计也随曲线冻结。长时段的噪声与漂移请用「分析」页。"/>
                 </StackPanel>

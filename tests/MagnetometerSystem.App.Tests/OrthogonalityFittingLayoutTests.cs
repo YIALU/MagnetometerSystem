@@ -421,8 +421,8 @@ public class OrthogonalityFittingLayoutTests
             return await inner.GetReadingsAsync(sessionId, startTime, endTime);
         }
 
-        public Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit) =>
-            inner.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit);
+        public Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default) =>
+            inner.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit, maxReadings, ct);
         public StorageWriteStatus WriteStatus => inner.WriteStatus;
         public event Action<StorageWriteStatus>? WriteStatusChanged { add => inner.WriteStatusChanged += value; remove => inner.WriteStatusChanged -= value; }
         public Task<string> StartSessionAsync(string name, SensorConfig sensorConfig, ConnectionConfig connectionConfig) => inner.StartSessionAsync(name, sensorConfig, connectionConfig);

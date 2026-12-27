@@ -173,6 +173,11 @@ public sealed class LiveCalibrationCollector : IDisposable
             if (_plan == null) return;
             MarkLinkDown();
             Watch(connection);
+            if (connection == null) return;
+            // 换了数据源：首条读数之前不显示上一次连接的值，首条读数立即显示。自动重连不经过这里。
+            Interlocked.Exchange(ref _lastLiveValues, 0);
+            var plan = _plan;
+            _postToUi(() => { if (IsCurrent(plan)) LiveValuesChanged?.Invoke("—"); });
         }
     }
 

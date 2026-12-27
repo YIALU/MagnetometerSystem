@@ -36,17 +36,22 @@ public interface IDataStorageService
     /// <summary>获取所有会话列表</summary>
     Task<IReadOnlyList<SessionInfo>> GetSessionsAsync();
 
-    /// <summary>获取指定会话的读数</summary>
+    /// <summary>获取指定会话的读数，按 UTC 时刻和 ID 排列；会话不存在、正在删除或删除未完成时抛出。</summary>
     Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(
         string sessionId, DateTime? startTime = null, DateTime? endTime = null);
 
     /// <summary>
     /// 有界分页读取 [startTime, endTime] 内的读数：每次至多 <paramref name="limit"/> 条，从 <paramref name="after"/> 之后继续。
-    /// 按存储键（时间戳、ID）顺序返回，每条只出现一次；没有更多数据时 <see cref="ReadingPage.Next"/> 为 null。
-    /// 用于长会话读取时控制内存；需要严格的时间顺序时由调用方排序。
+    /// 与 <see cref="GetReadingsAsync"/> 顺序相同，每条只出现一次；没有更多数据时 <see cref="ReadingPage.Next"/> 为 null。
+    /// 各页之间不占用数据库；续读时会话已被删除则抛出，已读到的各页不完整，不能使用。用于长会话读取时控制内存。
+    /// 只用于已结束的会话：各页不是同一时刻的快照，会话还在保存时，读过的位置之前新增的读数不会读到。
     /// </summary>
+    /// <param name="after">上一页的 <see cref="ReadingPage.Next"/>；只能用于同一会话、同一区间，否则抛出 <see cref="ArgumentException"/>。</param>
+    /// <param name="maxReadings">各页合计最多读多少条，超过时抛出 <see cref="ReadingLimitExceededException"/>，首页的准备过程中也会检查。</param>
+    /// <param name="ct">首页可能要先扫描整个会话，准备过程中也会响应取消。</param>
     Task<ReadingPage> GetReadingsPageAsync(
-        string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit);
+        string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit,
+        long maxReadings = long.MaxValue, CancellationToken ct = default);
 
     /// <summary>删除前的核对：是否有实例正在采集，以及数据库中的实际读数条数（不用只在结束时更新的总数）。</summary>
     Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string sessionId);
@@ -160,8 +165,25 @@ public sealed record SessionDeletionProgress(bool CorrectedResults, long Deleted
 /// <param name="IsDatabaseBusy">数据库被其他程序占用，实时保存正在等待；采集继续，读数留在内存。</param>
 public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError, bool IsDatabaseBusy = false);
 
-/// <summary>分页读取的续读位置：上一页最后一条的存储时间戳与 ID。</summary>
-public sealed record ReadingPageCursor(string Timestamp, long Id);
+/// <summary>分页读取的续读位置，只能用于同一会话、同一区间（UTC）的下一页。</summary>
+public sealed record ReadingPageCursor(string SessionId, DateTime StartUtc, DateTime EndUtc)
+{
+    /// <summary>已读多少条。</summary>
+    public int Position { get; init; }
+
+    /// <summary>上一页最后一条的存储时间戳与 ID，沿索引从它之后继续。</summary>
+    public string Timestamp { get; init; } = "";
+    public long Id { get; init; }
+
+    /// <summary>
+    /// 会话含早期版本写入的带时区偏移的时间文本时，区间内全部读数的 ID，已按 UTC 时刻和 ID 排好；
+    /// 续读从 <see cref="Position"/> 开始。其他会话为 null，直接沿索引续读。
+    /// </summary>
+    public IReadOnlyList<long>? OrderedIds { get; init; }
+}
+
+/// <summary>所选区间的读数超过调用方给出的上限，没有继续读取。</summary>
+public sealed class ReadingLimitExceededException(long limit) : Exception($"所选区间超过 {limit:N0} 条读数。");
 
 /// <summary>
 /// 一页读数及续读位置；<see cref="Next"/> 为 null 表示已读完。

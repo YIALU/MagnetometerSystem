@@ -1,3 +1,5 @@
+using MagnetometerSystem.Core.Models;
+
 namespace MagnetometerSystem.Infrastructure.Export;
 
 /// <summary>
@@ -46,6 +48,12 @@ public class ExportOptions
 
     /// <summary>结束时间（仅导出此时间之前的数据）</summary>
     public DateTime? EndTime { get; set; }
+
+    /// <summary>
+    /// 只导出这一批已经从该会话读出的原始读数，不再查询会话；null 表示按时间范围查询。
+    /// 正在采集的会话在读出之后还会增加读数，改正和导出须用同一批。设置后忽略起止时间。
+    /// </summary>
+    public IReadOnlyList<MagnetometerReading>? Readings { get; set; }
 
     /// <summary>是否包含校准/正交度状态列</summary>
     public bool IncludeCalibratedData { get; set; }

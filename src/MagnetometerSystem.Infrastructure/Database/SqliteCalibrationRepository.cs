@@ -78,7 +78,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync(sql, new { SensorSerial = sensorSerial });
-        return rows.Select(MapToOrthogonalityParams).ToList().AsReadOnly();
+        return rows.Select(MapToOrthogonalityParams).OrderByDescending(p => p.CreatedAt.ToUniversalTime()).ToList().AsReadOnly();
     }
 
     public async Task<OrthogonalityParams?> GetOrthogonalityProfileAsync(string id)
@@ -136,7 +136,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
 
         var rows = await conn.QueryAsync(sql,
             new { SensorType = sensorType?.ToString() });
-        return rows.Select(MapToCalibrationParams).ToList().AsReadOnly();
+        return rows.Select(MapToCalibrationParams).OrderByDescending(p => p.CreatedAt.ToUniversalTime()).ToList().AsReadOnly();
     }
 
     public async Task DeleteCalibrationProfileAsync(string id)
@@ -220,7 +220,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync(sql, new { DeviceId = deviceId });
-        return rows.Select(MapToOrthogonalityRecord).ToList();
+        return rows.Select(MapToOrthogonalityRecord).OrderByDescending(r => r.CreatedAt.ToUniversalTime()).ToList();
     }
 
     private static OrthogonalityCalibrationRecord MapToOrthogonalityRecord(dynamic row)

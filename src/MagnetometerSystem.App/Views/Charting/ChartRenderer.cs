@@ -203,11 +203,9 @@ public sealed class ChartRenderer : IDisposable
 
     private void OnChartStarted()
     {
-        var plot = SinglePlot.Plot;
-        plot.Clear();
-        plot.Axes.Bottom.Label.Text = "时间 (s)";
-        plot.Axes.Left.Label.Text = "数值（单位由协议定义）";
-        SinglePlot.Refresh();
+        SinglePlot.Plot.Axes.Bottom.Label.Text = "时间 (s)";
+        SinglePlot.Plot.Axes.Left.Label.Text = "数值（单位由协议定义）";
+        OnChartCleared(); // 多图也要清：没有新读数时不会重画，会一直留着上一次的曲线和十字准线
     }
 
     private void OnChartCleared()

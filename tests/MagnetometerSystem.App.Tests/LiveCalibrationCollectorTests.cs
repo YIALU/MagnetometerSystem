@@ -213,6 +213,21 @@ public class LiveCalibrationCollectorTests : IDisposable
         Assert.StartsWith("3,", rows[4]);
     }
 
+    /// <summary>方向互相抵消时指导不提示“可以记录”，但只作提示，用户仍可以手动记录。</summary>
+    [Fact]
+    public async Task ManualPointCanStillBeRecordedWhenTheGuideSeesOppositeDirections()
+    {
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        for (int i = 0; i < 10; i++) Publish(0, i < 5 ? -100 : 101, 0);
+        Assert.True(_bus.ManualOrthoState.HasEnoughBuffer);
+
+        var point = _collector.RecordPoint()!;
+
+        Assert.Null(point.Error);
+        Assert.Equal([0d, .5, 0], point.Sample);
+        Assert.Equal(1, _samples.Count);
+    }
+
     [Fact]
     public async Task ManualPointNeverMixesReadingsFromThePreviousPose()
     {
@@ -371,6 +386,25 @@ public class LiveCalibrationCollectorTests : IDisposable
     }
 
     private void PublishMany(int count, double value) { for (int i = 0; i < count; i++) Publish(value, value, value); }
+
+    [Fact]
+    public async Task ANewConnectionClearsTheLastValuesUntilItsFirstReading_ButAnAutomaticReconnectDoesNot()
+    {
+        var first = new FakeConnection("COM3");
+        _bus.PublishConnectionChanged(first);
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        Publish(50, 50, 50);
+        first.Raise(false);
+        first.Raise(true); // 同一次采集内自动重连：连接对象不变
+        RunUi();
+        Assert.Contains("50.0", Assert.Single(_liveValues));
+
+        _bus.PublishConnectionChanged(null);
+        _bus.PublishConnectionChanged(new FakeConnection("COM8"));
+        RunUi();
+        Assert.Equal("—", _liveValues[^1]);
+        _collector.Stop();
+    }
 
     [Fact]
     public async Task DisconnectDropsBufferedReadingsKeepsPointsAndTheNextDeviceStartsFresh()

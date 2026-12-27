@@ -73,7 +73,7 @@ public static class CommandDefinition
         if (p.EnumMap.Count(c => c?.Label == choice.Label) > 1) return $" 的标签“{choice.Label}”重复";
         if (encoding == CommandEncoding.CtmbsRequest && p.Key == Ctmbs3X2000FrameBuilder.DeviceIdKey) return null; // 设备 ID 按标签原文发送
         if (choice.DeclaredValue is not { } value) return $"（{choice.Label}）没有写 Value";
-        // v0.6.42 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0：标签是另一个数字时，分不清要发哪一个。
+        // v0.6.44 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0：标签是另一个数字时，分不清要发哪一个。
         if (encoding == CommandEncoding.CtmbsRequest && value.ToString(CultureInfo.InvariantCulture) != choice.Label
             && double.TryParse(choice.Label, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
             return $" 的标签“{choice.Label}”是数字，却对应另一个数值 {value}，不能确定要发送哪一个";
