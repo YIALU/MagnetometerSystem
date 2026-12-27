@@ -174,11 +174,17 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
         return JsonSerializer.Deserialize<T>(input);
     }
 
-    private static RawAttachment FromManifest(string id, string directory)
+    internal static RawManifest ReadManifest(string id, string directory)
     {
         var manifest = ReadShared<RawManifest>(Path.Combine(directory, "manifest.json"));
         if (manifest == null || manifest.Version != RawIndex.Version || manifest.Id != id)
             throw new InvalidDataException("原始报文版本或会话编号不匹配");
+        return manifest;
+    }
+
+    private static RawAttachment FromManifest(string id, string directory)
+    {
+        var manifest = ReadManifest(id, directory);
         string state = manifest.State;
         long size = 0;
         // 列表只做轻量的完整性检查。逐块重新校验原文和恢复连续前缀留给离线读取。

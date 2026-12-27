@@ -48,7 +48,7 @@ public sealed partial class AcquisitionEngine
     public bool IsStoppedUnsaved => _current is { Disconnected: true, Finished: false };
     public long ReceivedBytes => _current?.Bytes ?? 0;
     public long UnacceptedBytes => _current?.Unaccepted ?? 0;
-    public string? ActiveRawSessionId => _current is { Finished: false } current ? current.RawSessionId : null;
+    public string? RawSessionId => _current?.RawSessionId;
     public RawProgress? RawProgress => _current?.Recording?.Progress;
     public long ParseErrors => _current?.Errors ?? 0;
     // 三项可以同时存在。例如记录失败触发停止，尾批保存又发生故障。
@@ -181,13 +181,13 @@ public sealed partial class AcquisitionEngine
         catch (Exception error)
         {
             var cause = endingSession ? _session.State.Failure ?? error : error;
-            receiver.StopError = cause;
             if (endingSession)
             {
                 receiver.DatabaseFailed(cause);
                 await receiver.CloseRecordingAsync().ConfigureAwait(false);
             }
             else receiver.ConnectionFailed(error.Message);
+            receiver.StopError = cause;
             throw;
         }
         finally { Notify(StateChanged); }
@@ -388,11 +388,11 @@ public sealed partial class AcquisitionEngine
         }
 
         private void FailReceive(AcquisitionFaultSource source, string reason, ReceivedBlock block,
-            long offset, string location)
+            long offset, string location, long? frameIndexOffset = null)
         {
             var state = owner.SaveState;
             var fault = new AcquisitionFault(source, reason, location, block.Segment, block.Sequence, offset,
-                state.Accepted, state.Saved);
+                state.Accepted, state.Saved, frameIndexOffset);
             // 记录器可能在处理积压时失败。保留最早无法确认的字节位置。
             var previous = ReceiveFault;
             while (previous == null || offset < previous.ByteOffset)

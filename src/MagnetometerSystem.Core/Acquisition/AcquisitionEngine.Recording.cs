@@ -77,8 +77,10 @@ public sealed partial class AcquisitionEngine
             bool flush = error is RawRecordingException { DuringFlush: true };
             long sequence = flush ? progress.FlushedSequence : progress.LastSequence;
             long offset = flush ? progress.Flushed : progress.Written;
+            long? frameOffset = (error as RawRecordingException)?.FrameIndexOffset;
+            long failedBlock = frameOffset == null ? sequence + 1 : sequence;
             FailReceive(AcquisitionFaultSource.Recording, error.Message,
-                new(sequence + 1, Math.Max(1, progress.Segment), default, []), offset, progress.Directory);
+                new(failedBlock, Math.Max(1, progress.Segment), default, []), offset, progress.Directory, frameOffset);
         }
 
         public async Task CloseRecordingAsync()

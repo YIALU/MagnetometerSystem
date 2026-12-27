@@ -81,7 +81,7 @@ public sealed partial class RawFileRecorder
         if (_frameFailure || System.Text.Encoding.UTF8.GetByteCount(frame.Detail) > FrameBatch - 40)
         {
             _frameFailure = _failed = true;
-            throw new RawRecordingException("帧索引条目超过可保存的长度");
+            throw new RawRecordingException("帧索引条目超过可保存的长度", frameIndexOffset: _frameBytes);
         }
         RawIndex.AppendFrame(_frameRows, frame);
         if (_frameRows.Length < FrameBatch && Stopwatch.GetElapsedTime(_lastFrameWrite) < FrameInterval) return;
@@ -89,7 +89,7 @@ public sealed partial class RawFileRecorder
         catch (RawRecordingException ex)
         {
             _frameFailure = true;
-            throw new RawRecordingException($"帧索引写入失败，索引字节位置 {_frameBytes}。{ex.Message}", ex);
+            throw new RawRecordingException(ex.Message, ex, frameIndexOffset: _frameBytes);
         }
     }
 

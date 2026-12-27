@@ -25,7 +25,7 @@ public sealed partial class RawFileRecorder : IRawRecording
     private FileStream? _rx;
     private readonly List<(string Path, long Bytes)> _segments = [];
     private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes, _manifestBytes, _blockBytes;
-    private volatile bool _failed, _flushing;
+    private volatile bool _failed, _flushing, _writerTimedOut;
     private Task<RawVolume?>? _spaceQuery;
     private readonly ConcurrentBag<Task> _abandoned = [];
     internal TimeSpan IoTimeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -48,6 +48,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         catch (TimeoutException ex)
         {
             _failed = true;
+            if (writing) _writerTimedOut = true;
             _abandoned.Add(work);
             throw new RawRecordingException($"原始报文磁盘操作超过 {IoTimeout.TotalSeconds:g} 秒未完成", ex, writing && _flushing);
         }
@@ -195,7 +196,8 @@ public sealed partial class RawFileRecorder : IRawRecording
         long expected = _blocks.Position + index.Length;
         _blocks.Write(index);
         if (_blocks.Position != expected) throw new IOException("原始报文索引写入长度不足");
-        if (!_abandoned.IsEmpty) return;
+        // 帧索引与原文独立。即使帧索引超时，仍需让写入任务排空收到的字节并确认刷盘。
+        if (_writerTimedOut) return;
         _progress = Progress with { LastSequence = sequence, Written = Progress.Written + count, SegmentBytes = offset };
         RefreshSize();
         // 两项追加已经返回。检查点和空间查询是后续工作，不能推迟解析或吞掉已写的前缀。
@@ -283,7 +285,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         _rx?.Flush(true);
         WriteRow(new(BlockKind.Checkpoint, Progress.LastSequence, Progress.Segment, Progress.SegmentBytes));
         _blocks.Flush(true);
-        if (_abandoned.IsEmpty) _progress = Progress with { Flushed = Progress.Written, FlushedSequence = Progress.LastSequence };
+        if (!_writerTimedOut) _progress = Progress with { Flushed = Progress.Written, FlushedSequence = Progress.LastSequence };
         _flushing = false;
         RefreshSize();
     }

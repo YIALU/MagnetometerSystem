@@ -26,6 +26,7 @@ public partial class ConnectionViewModel
     internal event Action<string>? RawFailureRaised;
     internal event Action<string>? RawWarningRaised;
 
+    internal string? RawSessionId => _engine.RawSessionId;
     public bool CanConfigureRaw => !IsAcquiring && !IsConnecting;
     public string RawLocation => string.IsNullOrWhiteSpace(RawDirectory)
         ? _rawCatalog?.DefaultDirectory ?? "数据库旁的 raw 目录" : RawDirectory;
@@ -96,25 +97,26 @@ public partial class ConnectionViewModel
         var save = _engine.SaveState;
         long received = _engine.ReceivedBytes;
         long confirmed = raw?.Flushed ?? 0;
-        bool framesOnly = raw is { FrameIndexFailed: true } && confirmed == received &&
-            fault.Reason.StartsWith("帧索引", StringComparison.Ordinal);
+        bool framesOnly = fault.FrameIndexOffset != null && confirmed == received;
         string conclusion = framesOnly ? "帧索引写入失败，原始报文完整" : "原始报文写入失败";
         bool finished = !_engine.IsActive || _engine.StopError != null;
         string stopped = !finished ? "正在停止采集" :
             fault.Segment == 0 && received == 0 ? "未开始采集" : "已停止采集";
         string detail = fault.Segment == 0 ? "" : $"第 {fault.Segment} 段，";
-        if (fault.BlockSequence > 0 && fault.ByteOffset < received)
+        if (fault.FrameIndexOffset is { } frameOffset) detail += $"帧索引字节位置 {frameOffset:N0}。";
+        else if (fault.BlockSequence > 0 && fault.ByteOffset < received)
             detail += $"第 {fault.BlockSequence} 块，字节位置 {fault.ByteOffset:N0}。";
         if (fault.Segment > 0)
             detail += raw is { Flushed: > 0, FlushedSequence: > 0 }
-                ? $"已确认刷盘至第 {raw.FlushedSequence} 块（{confirmed:N0} 字节）。" : $"已确认刷盘 {confirmed:N0} 字节。";
+                ? $"原文已确认刷盘 {confirmed:N0} 字节，块索引已写至第 {raw.FlushedSequence} 块。" : $"已确认刷盘 {confirmed:N0} 字节。";
         if (finished && raw != null)
         {
             detail += ByteOutcome(received, raw);
             long unparsed = confirmed - (received - _engine.UnacceptedBytes);
             if (unparsed > 0) detail += $"另有 {unparsed:N0} 字节未形成读数，已在原始报文里。";
             if (raw.FrameIndexFailed) detail += raw.FrameIndexPending
-                ? "帧索引尚未补齐，请腾出空间后点“重试写入”。" : "帧索引已补写，会话仍标为不完整。";
+                ? "帧索引尚未补齐，请腾出空间后点“重试写入”。"
+                : raw.FrameIndexRepaired ? "帧索引已补写，会话仍标为不完整。" : "帧索引未确认，请保留报文目录。";
         }
         string advice = save.Pending > 0 && finished ? "未提交的读数仍在内存里，请不要关闭软件，腾出空间后点“重试写入”。"
             : "请检查磁盘空间、连接和权限，或更换保存位置后重新连接。";

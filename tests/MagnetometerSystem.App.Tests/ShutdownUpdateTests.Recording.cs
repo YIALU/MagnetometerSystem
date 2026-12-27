@@ -175,6 +175,7 @@ public partial class ShutdownUpdateTests
             fixture.Connection.Feed("1,2,3\n4,5,6\n");
             await WaitForAsync(() => !vm.IsAcquiring && vm.RawFailure != null, 15);
             Assert.Contains("帧索引写入失败", vm.RawFailure);
+            Assert.Contains("帧索引字节位置 32", vm.RawFailure);
             Assert.Contains("原始报文完整", vm.RawFailure);
             Assert.Contains("另有 6 字节未形成读数，已在原始报文里", vm.RawFailure);
             Assert.True(vm.CanRetryFrameIndex);
@@ -279,7 +280,9 @@ public partial class ShutdownUpdateTests
         File.WriteAllBytes(Path.Combine(vm.RawOpenLocation, "rx-0001.bin"), [0x42]);
         fixture.Connection.DisconnectFrame = "1,2,3\n";
         fixture.Settings.ReleaseSave.TrySetResult();
-        await Assert.ThrowsAsync<RawRecordingException>(() => fixture.Window.PrepareForExitAsync());
+        var failure = await Assert.ThrowsAsync<RawRecordingException>(() => fixture.Window.PrepareForExitAsync());
+        Assert.DoesNotContain(vm.RawOpenLocation, failure.ToString());
+        Assert.Contains(Assert.Single(await fixture.Storage.GetSessionsAsync()).Id, failure.Message);
         Assert.True(fixture.Window.IsEnabled);
         Assert.Equal(1, alerts);
         await fixture.Window.PrepareForExitAsync();

@@ -270,8 +270,9 @@ public partial class App : Application
     {
         bool alreadyNotified = mainVm.ConnectionVM.RawFailure != null;
         await mainVm.ConnectionVM.StopAcquisitionAsync();
-        if (!alreadyNotified && mainVm.ConnectionVM.RawFailure is { } failure)
-            throw new RawRecordingException(failure);
+        if (!alreadyNotified && mainVm.ConnectionVM.RawFailure != null)
+            // 更新器会记录异常。详细路径只留在主窗口横幅中。
+            throw new RawRecordingException($"原始报文收尾失败，会话 {mainVm.ConnectionVM.RawSessionId}");
         // Stop 已等待真实存储任务；异步刷新的错误文字/计数不能作为提交凭据。
         if (mainVm.SessionListVM.HasUnfinishedSession)
             throw new InvalidOperationException("当前会话尚未完成保存，请重试写入后再退出。");

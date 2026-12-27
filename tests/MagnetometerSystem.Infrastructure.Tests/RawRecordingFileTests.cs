@@ -123,6 +123,28 @@ public class RawRecordingFileTests
     }
 
     [Fact]
+    public async Task RetryingAnIndexCannotOverwriteAnotherSessionsManifest()
+    {
+        using var directory = new Scratch();
+        var file = directory.Catalog.Create();
+        var session = Session();
+        await file.PrepareAsync(session);
+        file.EndWriting();
+        file.BeforeIo = step => { if (step == "frames") throw new IOException("帧索引占用"); };
+        Assert.Throws<RawRecordingException>(() => file.IndexFrame(new(RawFrameKind.Accepted, 1, 0, 6, 1, "")));
+        await file.CloseAsync(new(0, 0, 0, 0, "帧索引占用", null));
+        Assert.True(file.Progress.FrameIndexPending);
+        Directory.Move(file.Location, file.Location + "-moved");
+        Directory.CreateDirectory(file.Location);
+        string path = Path.Combine(file.Location, "manifest.json");
+        File.WriteAllText(path, "unrelated");
+        file.BeforeIo = null;
+        await file.RetryCloseAsync(1);
+        Assert.Equal("unrelated", File.ReadAllText(path));
+        Assert.True(file.Progress.FrameIndexPending);
+    }
+
+    [Fact]
     public async Task AFrameIndexWriteCannotGrowTheRetryBufferWithoutLimit()
     {
         using var directory = new Scratch();

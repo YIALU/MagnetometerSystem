@@ -339,6 +339,35 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task AStuckFrameIndexDoesNotHideFlushedRxOrPromiseARetry()
+    {
+        var file = Catalog.Create();
+        using var release = new ManualResetEventSlim();
+        file.BeforeIo = stage =>
+        {
+            if (stage == "frames") release.Wait(Limit + Limit);
+        };
+        file.IoTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            using var peer = await StartAsync("1,2,3\n4,5,6\n"u8.ToArray(), recorder: file);
+            await WaitUntilAsync(() => !Engine.IsActive);
+            Assert.True(file.Progress.FrameIndexFailed);
+            Assert.Equal((long)RawIndex.HeaderSize, Engine.ReceiveFault?.FrameIndexOffset);
+            Assert.False(file.Progress.FrameIndexPending);
+            Assert.Equal(12, file.Progress.Flushed);
+            Assert.Equal(6, Engine.UnacceptedBytes);
+            Assert.Equal(1, Engine.SaveState.Saved);
+        }
+        finally
+        {
+            release.Set();
+            await file.Released.WaitAsync(Limit);
+        }
+        Assert.False(file.Progress.Complete);
+    }
+
+    [Fact]
     public async Task LowSpaceAndUnavailableEstimatesCannotStopWrites()
     {
         long available = 0;

@@ -33,7 +33,7 @@ public partial class SessionListViewModel
         {
             if (revision != Interlocked.Read(ref _revision)) return;
             // 数据库先结束时 SessionId 已清空，记录器仍可能在替换清单。
-            string? active = _engine.ActiveRawSessionId ?? _engine.SaveState.SessionId;
+            string? active = _engine.IsActive ? _engine.RawSessionId ?? _engine.SaveState.SessionId : null;
             var ids = Sessions.Select(s => s.Id).Where(id => id != active).Distinct().ToArray();
             var catalog = _rawCatalog!;
             var attachments = await Task.Run(() =>

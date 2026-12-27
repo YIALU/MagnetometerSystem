@@ -12,6 +12,7 @@ public sealed partial class RawFileRecorder
     {
         if (!_abandoned.IsEmpty)
         {
+            if (_frameFailure) _progress = Progress with { FrameIndexFailed = true };
             await ReleaseHandlesAsync().ConfigureAwait(false);
             return;
         }
@@ -35,7 +36,7 @@ public sealed partial class RawFileRecorder
                 catch (Exception ex)
                 {
                     _frameFailure = pending = true;
-                    failure ??= new RawRecordingException($"帧索引写入失败，索引字节位置 {_frameBytes}。{ex.Message}", ex);
+                    failure ??= new RawRecordingException(ex.Message, ex, frameIndexOffset: _frameBytes);
                 }
                 if (!_abandoned.IsEmpty) return;
                 _blockBytes = _blocks.Position;
@@ -49,7 +50,7 @@ public sealed partial class RawFileRecorder
         {
             _failed = true;
             var fault = new AcquisitionFault(AcquisitionFaultSource.Recording, failure.Message, Location,
-                Progress.Segment, Progress.LastSequence, Progress.Written, end.Accepted, end.Saved);
+                Progress.Segment, Progress.LastSequence, Progress.Written, end.Accepted, end.Saved, failure.FrameIndexOffset);
             end = end with { Reason = failure.Message, Fault = fault };
         }
         bool complete = !_failed && failure == null && Progress.Flushed == end.Received &&
@@ -100,16 +101,27 @@ public sealed partial class RawFileRecorder
     {
         if (_end == null || !_abandoned.IsEmpty || (!Progress.FrameIndexPending && Progress.ManifestWarning == null &&
             (_state != "不完整" || saved == _end.Saved))) return;
+        // 重试可能在很久之后。目录被移动或被另一个会话占用时，不覆盖新的清单。
+        try { await RunAsync(() => RawRecordingCatalog.ReadManifest(_session.Id, Location)).ConfigureAwait(false); }
+        catch (RawRecordingException)
+        {
+            Trace.TraceWarning($"补写前无法核对清单，会话 {_session.Id}");
+            return;
+        }
         if (Progress.FrameIndexPending)
         {
             long before = _frameBytes;
             try
             {
                 await RunAsync(RetryFrames).ConfigureAwait(false);
-                _progress = Progress with { FrameIndexPending = false };
+                _progress = Progress with { FrameIndexPending = false, FrameIndexRepaired = true };
             }
             catch (RawRecordingException) { Trace.TraceWarning($"帧索引补写未完成，会话 {_session.Id}"); }
-            if (!_abandoned.IsEmpty) return;
+            if (!_abandoned.IsEmpty)
+            {
+                _progress = Progress with { FrameIndexPending = false };
+                return;
+            }
             _progress = Progress with { FileBytes = Progress.FileBytes + _frameBytes - before };
         }
         _end = _end with { Saved = saved };

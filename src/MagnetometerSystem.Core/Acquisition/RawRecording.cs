@@ -14,7 +14,7 @@ public sealed record RawProgress(string Directory, long Written = 0, long Flushe
     long FreeBytes = 0, string? Warning = null, bool Complete = false, RawSpaceLevel SpaceLevel = RawSpaceLevel.Normal,
     long LastSequence = 0, long Segment = 0, long FileBytes = 0, long FlushedSequence = 0,
     string? MediaWarning = null, string? ManifestWarning = null, bool FrameIndexPending = false,
-    bool FrameIndexFailed = false);
+    bool FrameIndexFailed = false, bool FrameIndexRepaired = false);
 
 public sealed record RawEnd(long Received, long Accepted, long Saved, long AcceptedEnd, string Reason, AcquisitionFault? Fault);
 
@@ -32,8 +32,10 @@ public interface IRawRecording : IBlockRecorder
     Task RetryCloseAsync(long saved);
 }
 
-public sealed class RawRecordingException(string message, Exception? inner = null, bool duringFlush = false)
+public sealed class RawRecordingException(string message, Exception? inner = null, bool duringFlush = false,
+    long? frameIndexOffset = null)
     : IOException(message, inner)
 {
     public bool DuringFlush { get; } = duringFlush;
+    public long? FrameIndexOffset { get; } = frameIndexOffset;
 }
