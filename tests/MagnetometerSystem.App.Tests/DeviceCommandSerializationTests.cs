@@ -83,7 +83,9 @@ public class DeviceCommandSerializationTests
         Assert.False(second.IsCompleted);
         await fixture.Stream.WriteAsync("ACK\n"u8.ToArray());
         await second.WaitAsync(TimeSpan.FromSeconds(5));
+        // 两条命令的应答相同，前一条已超时：只收到一个应答时不能算作后一条的确认。
         Assert.Contains("收到匹配响应", fixture.Vm.ResponseStatus);
+        Assert.Contains("不能确定", fixture.Vm.ResponseStatus);
         Assert.False(fixture.Vm.IsSending);
     });
 

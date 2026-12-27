@@ -1173,14 +1173,15 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 {
                     _pendingConnection = null;
                     _pendingRealtimeParser = null;
-                    _responseCts?.Cancel();
                     var reply = acknowledged ? "设备 ACK" : "匹配响应";
                     var earlier = realtimeReceived ? null : TakeEarlierClaim(received, acknowledged ? CtmbsAck : _expectedResponse!);
                     var message = realtimeReceived ? "已收到实时帧；推送已到达，不能据此归因于本次命令"
                         : earlier is not null ? $"收到{reply}，但之前的“{earlier}”超时后仍可能应答，不能确定属于哪一条；执行结果未确认"
                         : acknowledged ? "收到设备 ACK；执行结果以设备协议为准"
                         : "收到匹配响应；执行结果以设备协议为准";
+                    // 先更新状态再结束等待：发送完成时界面上已经是这次的结果。
                     SetResponseStatus(_responseVersion, message);
+                    _responseCts?.Cancel();
                     var ms = Stopwatch.GetElapsedTime(_pendingSentTicks).TotalMilliseconds;
                     (result, level) = realtimeReceived ? ($"收到实时帧，{ms:0} ms（不能归因于本次命令）", "")
                         : earlier is not null ? ($"收到{reply}，{ms:0} ms，但也可能是之前“{earlier}”的迟到应答，不能确定", "warn")

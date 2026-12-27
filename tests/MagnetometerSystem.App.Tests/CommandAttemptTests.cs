@@ -42,7 +42,7 @@ public sealed class CommandAttemptTests
                 await vm.SendFreeCommandCommand.ExecuteAsync(null);
                 break;
             case "应答定义":
-                await Send(vm, Expecting("BAD", "(\\"));
+                await Send(vm, Expecting("BAD", "\\xZ"));
                 break;
             default:
                 device.IsConnected = false;
