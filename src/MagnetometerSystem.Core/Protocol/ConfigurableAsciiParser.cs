@@ -37,6 +37,8 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     }
 
     public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+    private bool HasPairedLf => _lineEnd == '\r' && _afterLineEnd && _ringBuffer.Count > 0 && _ringBuffer.Peek(0) == '\n';
+    public long IncompleteFrameOffset => ConsumedBytes + (HasPairedLf ? 1 : 0);
 
     public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
 
@@ -123,7 +125,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     {
         int length = end < 0 ? _ringBuffer.Count : end;
         if (length == 0) return 0;
-        bool paired = _lineEnd == '\n' ? _ringBuffer.Peek(length - 1) == '\r' : _afterLineEnd && _ringBuffer.Peek(0) == '\n';
+        bool paired = _lineEnd == '\n' ? _ringBuffer.Peek(length - 1) == '\r' : HasPairedLf;
         return paired ? length - 1 : length;
     }
 

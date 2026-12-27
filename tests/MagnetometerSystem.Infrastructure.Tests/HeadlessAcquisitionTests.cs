@@ -318,6 +318,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
             Assert.Equal(7, fault.BlockSequence);
             Assert.Equal(6, fault.ByteOffset);
             Assert.Empty(_accepted);
+            Assert.Equal(0, Engine.UnacceptedBytes); // 仍在排队的 6 字节不能提前报成损失。
         }
         finally { recorder.Release.TrySetResult(); }
         await Engine.StopAsync().WaitAsync(Limit);

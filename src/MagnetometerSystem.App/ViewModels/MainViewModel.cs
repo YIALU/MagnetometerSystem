@@ -223,15 +223,13 @@ public partial class MainViewModel : ObservableObject
     {
         switch (e.PropertyName)
         {
-            case nameof(ConnectionViewModel.IsConnected):
+            case nameof(ConnectionViewModel.CaptureState):
                 ConnectionStatus = ConnectionVM.IsConnected ? "已连接" : "未连接";
                 // 连接成功后自动切换到采集页
                 if (ConnectionVM.IsConnected) CurrentView = this;
                 UpdateLinkState();
                 break;
-            case nameof(ConnectionViewModel.IsAcquiring):
             case nameof(ConnectionViewModel.IsConnecting):
-            case nameof(ConnectionViewModel.IsStoppedUnsaved):
                 UpdateLinkState();
                 break;
             case nameof(ConnectionViewModel.SampleRate):
@@ -312,9 +310,7 @@ public partial class MainViewModel : ObservableObject
         var busy = LinkState is LinkState.Acquiring or LinkState.Interrupted or LinkState.Stopping or LinkState.StoppedUnsaved
             ? LinkState.Stopping : LinkState.Connecting;
         var state = vm.IsConnecting && (busy == LinkState.Connecting ? !vm.IsConnected : vm.IsAcquiring) ? busy
-            : vm.IsAcquiring && vm.IsConnected ? LinkState.Acquiring
-            : vm.IsAcquiring ? (vm.IsStoppedUnsaved ? LinkState.StoppedUnsaved : LinkState.Interrupted)
-            : LinkState.Idle;
+            : vm.CaptureState;
         if (state == LinkState) return;
         var wasIdle = LinkState == LinkState.Idle;
         LinkState = state;

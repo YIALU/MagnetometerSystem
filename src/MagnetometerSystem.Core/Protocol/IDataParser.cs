@@ -23,6 +23,9 @@ public interface IDataParser
     /// </summary>
     long ConsumedBytes { get; }
 
+    /// <summary>段尾未完成帧的起点。允许解析器排除紧跟上一帧的配对行尾字节。</summary>
+    long IncompleteFrameOffset => ConsumedBytes;
+
     /// <summary>
     /// 尝试从缓冲区解析出一条完整读数。
     /// 返回 true 表示成功解析出一条，reading 为结果；

@@ -45,6 +45,7 @@ public sealed class AcquisitionEngine
     public AcquisitionSaveState SaveState => _session.State;
     public bool IsActive => _current is { Finished: false };
     public bool IsConnected => _current is { Disconnected: false, Connected: true };
+    public bool IsDisconnecting => _current is { Disconnecting: true };
     public bool IsStoppedUnsaved => _current is { Disconnected: true, Finished: false };
     public long ReceivedBytes => _current?.Bytes ?? 0;
     public long UnacceptedBytes => _current?.Unaccepted ?? 0;
@@ -153,6 +154,7 @@ public sealed class AcquisitionEngine
         {
             if (!receiver.Disconnected)
             {
+                receiver.Disconnecting = true;
                 try { await receiver.DisconnectAsync().ConfigureAwait(false); }
                 catch (Exception first)
                 {
@@ -160,6 +162,7 @@ public sealed class AcquisitionEngine
                     Trace.TraceWarning($"首次断开失败，正在重试: {first}");
                     await receiver.DisconnectAsync().ConfigureAwait(false);
                 }
+                finally { receiver.Disconnecting = false; }
                 Notify(StateChanged);
             }
             await receiver.DrainAsync().ConfigureAwait(false);
@@ -175,11 +178,7 @@ public sealed class AcquisitionEngine
         {
             var cause = endingSession ? _session.State.Failure ?? error : error;
             receiver.StopError = cause;
-            if (endingSession)
-            {
-                receiver.DatabaseFailed(cause);
-                receiver.LogUnaccepted();
-            }
+            if (endingSession) receiver.DatabaseFailed(cause);
             else receiver.ConnectionFailed(error.Message);
             throw;
         }
@@ -200,9 +199,11 @@ public sealed class AcquisitionEngine
     {
         var receiver = _current;
         if (generation != _bus.AcceptanceGeneration || receiver == null || receiver.Finished || receiver.Faulted) return;
-        receiver.Faulted = true;
+        // 接收、解析都已结束时，仍记录尾批写入错误，但无需再次发起自动停止。
+        bool stopInput = !receiver.InputCompleted;
+        if (stopInput) receiver.Faulted = true;
         receiver.DatabaseFailed(error);
-        ScheduleStop(receiver);
+        if (stopInput) ScheduleStop(receiver);
         Notify(StateChanged);
     }
 
@@ -231,16 +232,17 @@ public sealed class AcquisitionEngine
         private ReceivedBlock? _arrival;
         private bool _insideSegment;
         private bool _disposed;
-        private int _loggedBoundary;
+        private long _unaccepted;
         public IDeviceConnection Device => device;
-        public volatile bool Connected, Disconnected, Finished, Faulted;
+        public volatile bool Connected, Disconnecting, Disconnected, Finished, Faulted;
+        public bool InputCompleted => Disconnected && _worker.IsCompleted;
         public volatile AcquisitionFault? ReceiveFault, DatabaseFault, ConnectionFault;
         public volatile string? LastDiagnostic;
         public volatile Exception? StopError;
         public int StopScheduled;
         public long Bytes => Interlocked.Read(ref _bytes);
         public long Errors => Interlocked.Read(ref _errors);
-        public long Unaccepted => Faulted || DatabaseFault != null || ReceiveFault != null ? Math.Max(0, Bytes - Interlocked.Read(ref _lastAcceptedEnd)) : 0;
+        public long Unaccepted => Interlocked.Read(ref _unaccepted);
 
         public async Task ConnectAsync()
         {
@@ -429,13 +431,20 @@ public sealed class AcquisitionEngine
             finally
             {
                 if (latestHostReading.HasValue) owner._session.IncludeReadingTime(latestHostReading.Value);
-                LogUnaccepted();
+                // 排空已入队的部分、普通订阅者返回后才有准确的最后接纳位置。
+                // 此后若仅尾批保存失败，正常段尾的残帧不能再被算作故障停收损失。
+                if (Faulted || ReceiveFault != null)
+                {
+                    Interlocked.Exchange(ref _unaccepted, Math.Max(0, Bytes - _lastAcceptedEnd));
+                    Trace.TraceError($"采集故障：收到 {Bytes} 字节，最后接纳帧之后有 {Unaccepted} 字节未接纳。");
+                    if (Unaccepted > 0) owner.UpdateState();
+                }
             }
 
             void FinishSegment()
             {
                 if (segment == 0) return;
-                long remaining = offset - segmentStart - _parser.ConsumedBytes;
+                long remaining = offset - segmentStart - _parser.IncompleteFrameOffset;
                 // 数据库故障后没有交给解析器的字节单独计入未接纳量，不能误报为残帧。
                 if (!Faulted && remaining > 0)
                 {
@@ -459,7 +468,7 @@ public sealed class AcquisitionEngine
                 if (!owner._bus.TryPublishAcquisitionReading(raw)) break;
                 if (_parser is not Ctmbs3X2000Parser && (latestHostReading == null || raw.TimestampUtc > latestHostReading))
                     latestHostReading = raw.TimestampUtc;
-                Interlocked.Exchange(ref _lastAcceptedEnd, segmentStart + _parser.ConsumedBytes);
+                _lastAcceptedEnd = segmentStart + _parser.ConsumedBytes;
                 var display = raw;
                 try { display = owner._display.Apply(_corrector, raw, _units); }
                 catch (Exception ex) { Diagnose("改正未应用，原始数据已保留: " + ex.Message); }
@@ -475,13 +484,6 @@ public sealed class AcquisitionEngine
             if (owner.HasDiagnostics)
                 _preview.Append(data, owner._display.Hex, (_parser as IParserDiagnostics)?.Records);
             owner.UpdateDiagnostics();
-        }
-
-        // 普通订阅者返回后才有准确的最后一帧位置。不要在刚断开、积压还未排空时估算。
-        public void LogUnaccepted()
-        {
-            if ((DatabaseFault != null || ReceiveFault != null) && Interlocked.Exchange(ref _loggedBoundary, 1) == 0)
-                Trace.TraceError($"采集故障：收到 {Bytes} 字节，最后接纳帧之后有 {Unaccepted} 字节未接纳。");
         }
     }
 }
