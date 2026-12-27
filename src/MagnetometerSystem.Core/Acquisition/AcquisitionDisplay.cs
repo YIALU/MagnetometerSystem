@@ -50,8 +50,8 @@ internal sealed class AcquisitionPreview
 {
     private const int Limit = ParseRecordLog.DefaultCapacity;
     private readonly Queue<string> _blocks = new();
-    private readonly Queue<ParseRecord> _records = new();
-    private long _dropped;
+    private readonly LinkedList<ParseRecord> _records = new();
+    private long _dropped, _parserDropped;
 
     public void Append(byte[] data, bool hex, ParseRecordLog? log)
     {
@@ -61,20 +61,26 @@ internal sealed class AcquisitionPreview
         {
             if (_blocks.Count == Limit) _blocks.Dequeue();
             _blocks.Enqueue(preview);
+            _parserDropped = log?.DroppedCount ?? 0;
             if (records == null) return;
             foreach (var record in records)
             {
-                if (_records.Count == Limit) { _records.Dequeue(); _dropped++; }
-                _records.Enqueue(record);
+                if (_records.Last is { } last && last.Value.CanMerge(record))
+                    last.Value = last.Value.Merge(record);
+                else
+                {
+                    if (_records.Count == Limit) { _records.RemoveFirst(); _dropped++; }
+                    _records.AddLast(record);
+                }
             }
         }
     }
 
-    public AcquisitionDiagnostics Drain(long parserDropped)
+    public AcquisitionDiagnostics Drain()
     {
         lock (_blocks)
         {
-            var result = new AcquisitionDiagnostics(_blocks.ToArray(), _records.ToArray(), _dropped + parserDropped);
+            var result = new AcquisitionDiagnostics(_blocks.ToArray(), _records.ToArray(), _dropped + _parserDropped);
             _blocks.Clear();
             _records.Clear();
             return result;

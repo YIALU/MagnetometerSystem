@@ -57,6 +57,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     private string _manualStatus = "";   // 链路条上的指导提示，由界面更新
     private TimeSpan _lastReadingAt;
     private IDeviceConnection? _watched; // 正在监听状态的连接：TCP 自动重连时连接对象不变，只有状态事件
+    private long _readingSegment;
     private bool _linkDown;              // 断开之后还没有收到新读数
 
     /// <param name="dataBus">读数来源，以及链路条上的手动采集状态。</param>
@@ -120,6 +121,7 @@ public sealed class LiveCalibrationCollector : IDisposable
             _expectedPoint = 0;
             _manualStatus = "";
             _lastReadingAt = Clock();
+            _readingSegment = _dataBus.ReadingSegment;
             _linkDown = false;
             Watch(_dataBus.CurrentConnection);
             if (plan.Manual) _dataBus.ManualOrthoState.Update(true, 0, _recorder.FilePath, "等待数据缓冲...", false);
@@ -172,6 +174,7 @@ public sealed class LiveCalibrationCollector : IDisposable
         {
             if (_plan == null) return;
             MarkLinkDown();
+            _readingSegment = 0;
             Watch(connection);
         }
     }
@@ -180,7 +183,9 @@ public sealed class LiveCalibrationCollector : IDisposable
     {
         lock (_gate)
         {
-            if (!connected && _plan != null && ReferenceEquals(sender, _watched)) MarkLinkDown();
+            // 连续采样要先收完断开前已排队的读数。串口仍打开时的读取错误也不是段界。
+            if (!connected && _plan is { Manual: true } && ReferenceEquals(sender, _watched)
+                && _watched?.IsConnected != true) MarkLinkDown();
         }
     }
 
@@ -227,6 +232,10 @@ public sealed class LiveCalibrationCollector : IDisposable
         lock (_gate)
         {
             if (!ReferenceEquals(_plan, plan)) return;
+            if (plan.Manual && !_dataBus.IsCurrentReadingSegment) return;
+            long segment = _dataBus.ReadingSegment;
+            if (_readingSegment != 0 && segment != _readingSegment) MarkLinkDown();
+            _readingSegment = segment;
             if (_linkDown)
             {
                 if (_watched == null) return;   // 已断开，这条读数属于上一次连接
@@ -276,7 +285,7 @@ public sealed class LiveCalibrationCollector : IDisposable
             int buffered = _recentReadings.Count;
             if (_currentPoint is not { } current)
                 return Rejected($"{ManualPoses.Count} 点都已记录；要重录某一点，先在格子里选中它", buffered);
-            if (_linkDown)
+            if (_linkDown || !_dataBus.IsCurrentReadingSegment)
                 return Rejected($"设备已断开，已记录的点保留；重新连接并收满 {RecentBufferSize} 条新读数后再记录", buffered);
             if (buffered == 0)
                 return Rejected("上一次记录或换点之后还没有收到读数：确认设备已连接并在输出数据", buffered);

@@ -751,13 +751,7 @@ public sealed record ParseRecordRow(ParseRecord Record)
     public string Level => Record.Outcome switch { ParseOutcome.Accepted => "ok", ParseOutcome.Rejected => "err", _ => "warn" };
 
     /// <summary>同一结论、同一说明的相邻记录合并（跨越两次刷新的连续通过帧或连续丢弃）。</summary>
-    public bool CanMerge(ParseRecord next) => Record.Outcome != ParseOutcome.Rejected
-        && next.Outcome == Record.Outcome && next.Detail == Record.Detail;
+    public bool CanMerge(ParseRecord next) => Record.CanMerge(next);
 
-    public ParseRecordRow Merge(ParseRecord next) => new(Record with
-    {
-        LastTime = next.LastTime,
-        FrameCount = Record.FrameCount + next.FrameCount,
-        ByteCount = Record.ByteCount + next.ByteCount,
-    });
+    public ParseRecordRow Merge(ParseRecord next) => new(Record.Merge(next));
 }

@@ -4,7 +4,17 @@ using System.Threading.Channels;
 namespace MagnetometerSystem.Core.Acquisition;
 
 /// <summary>序号在一个会话内连续；连接段从 1 开始。数据归采集引擎所有。</summary>
-public readonly record struct ReceivedBlock(long Sequence, long Segment, DateTime ReceivedAtUtc, ReadOnlyMemory<byte> Data);
+public readonly record struct ReceivedBlock
+{
+    internal ReceivedBlock(long sequence, long segment, DateTime receivedAtUtc, byte[] data) =>
+        (Sequence, Segment, ReceivedAtUtc, Bytes) = (sequence, segment, receivedAtUtc, data);
+
+    public long Sequence { get; }
+    public long Segment { get; }
+    public DateTime ReceivedAtUtc { get; }
+    public ReadOnlyMemory<byte> Data => Bytes;
+    internal byte[] Bytes { get; }
+}
 
 /// <summary>启用记录时，只有追加成功的块才能交给解析器。默认不记录。</summary>
 public interface IBlockRecorder

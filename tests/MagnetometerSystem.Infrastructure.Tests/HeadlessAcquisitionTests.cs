@@ -233,6 +233,43 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
         Assert.Equal(1, _stopped);
     }
 
+    [Fact]
+    public async Task AFailedAppendStopsReceptionWithoutParsingOrReplayingTheFailedBlock()
+    {
+        var recorder = new RejectAfterFirstFrame();
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: recorder);
+        await WaitUntilAsync(() => _engine.SaveState.Accepted == 1);
+        await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
+        await WaitUntilAsync(() => !_engine.IsActive);
+        Assert.Contains($"第 {recorder.FailedSequence} 块", _engine.ReceiveError);
+        Assert.Contains("模拟追加失败", _engine.ReceiveError);
+        Assert.Equal(_engine.ReceivedBytes - 6, _engine.UnacceptedBytes);
+        Assert.Equal(1, _engine.SaveState.Accepted);
+        Assert.Equal(1, _engine.SaveState.Saved);
+        await _engine.RetryAsync();
+        Assert.Equal(recorder.FailedSequence, recorder.Calls);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        Assert.Equal([1d, 2, 3], Assert.Single(await _storage.GetReadingsAsync(session.Id)).ChannelValues);
+    }
+
+    private sealed class RejectAfterFirstFrame : IBlockRecorder
+    {
+        private int _bytes;
+        public long FailedSequence { get; private set; }
+        public long Calls { get; private set; }
+        public ValueTask AppendAsync(ReceivedBlock block)
+        {
+            Calls++;
+            if (_bytes >= 6)
+            {
+                FailedSequence = block.Sequence;
+                throw new IOException("模拟追加失败");
+            }
+            _bytes += block.Data.Length;
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private async Task<TcpClient> StartAsync(byte[] first, ProtocolConfig? protocol = null, IBlockRecorder? recorder = null, bool reconnect = false)
     {
         var accept = _listener.AcceptTcpClientAsync();
@@ -289,7 +326,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
 
     private sealed class PausedRecorder(int passBytes = 0) : IBlockRecorder
     {
-        private readonly List<ReceivedBlock> _blocks = [];
+        private readonly List<(long Sequence, long Segment, DateTime ReceivedAtUtc, byte[] Data)> _blocks = [];
         private int _written;
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -301,7 +338,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
                 Entered.TrySetResult();
                 await Release.Task.WaitAsync(Limit + Limit);
             }
-            _blocks.Add(block with { Data = block.Data.ToArray() });
+            _blocks.Add((block.Sequence, block.Segment, block.ReceivedAtUtc, block.Data.ToArray()));
             _written += block.Data.Length;
         }
 
@@ -312,7 +349,7 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
             Assert.All(_blocks, b => Assert.Equal(DateTimeKind.Utc, b.ReceivedAtUtc.Kind));
             // TCP 可以任意切包；逐字节核对所属段和内容，不能假定一次 Write 就是一个块。
             Assert.Equal(expected.SelectMany((data, i) => data.Select(value => ((long)i + 1, value))),
-                _blocks.SelectMany(b => b.Data.ToArray().Select(value => (b.Segment, value))));
+                _blocks.SelectMany(b => b.Data.Select(value => (b.Segment, value))));
         }
     }
 }

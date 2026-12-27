@@ -251,10 +251,28 @@ public class ProtocolFlowTests
             var transmitted = new byte[expected.Length];
             await stream.ReadExactlyAsync(transmitted).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(expected, transmitted);
+            // 在 ACK 通知里卡住界面。接收回调仍应能判定并交付接下来的数据。
+            using var nextBlock = new ManualResetEventSlim();
+            var whileBusy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bus.CurrentConnection!.DataReceived += (_, data) =>
+            {
+                if (data.Contains((byte)'6')) nextBlock.Set();
+            };
+            vm.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName != nameof(vm.ResponseStatus) || !vm.ResponseStatus.Contains("收到设备 ACK")
+                    || whileBusy.Task.IsCompleted) return;
+                stream.Write("4,5,6\n"u8);
+                whileBusy.TrySetResult(nextBlock.Wait(TimeSpan.FromSeconds(2)));
+            };
             await stream.WriteAsync("$ack\n"u8.ToArray());
             await send.WaitAsync(TimeSpan.FromSeconds(3));
             await WaitForAsync(() => vm.ResponseStatus.Contains("收到设备 ACK"));
+            Assert.True(await whileBusy.Task.WaitAsync(TimeSpan.FromSeconds(3)));
             Assert.Equal(1, engine.SaveState.Accepted);
+            resume.Set();
+            await engine.StopAsync();
+            Assert.Equal(2, engine.SaveState.Saved);
         }
         finally
         {

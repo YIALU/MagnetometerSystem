@@ -25,7 +25,18 @@ public sealed record ParseRecord(
     long FrameCount,
     long ByteCount,
     string Detail,
-    string? Preview);
+    string? Preview)
+{
+    public bool CanMerge(ParseRecord next) => Outcome != ParseOutcome.Rejected
+        && next.Outcome == Outcome && next.Detail == Detail;
+
+    public ParseRecord Merge(ParseRecord next) => this with
+    {
+        LastTime = next.LastTime,
+        FrameCount = FrameCount + next.FrameCount,
+        ByteCount = ByteCount + next.ByteCount,
+    };
+}
 
 /// <summary>
 /// 解析器内部的有界记录缓冲。解析器在 Feed / TryParse 中写入，调用方在访问解析器的同一把锁内 <see cref="Drain"/>。

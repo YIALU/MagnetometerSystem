@@ -156,6 +156,16 @@ public class DataBus
     /// <summary>当前活跃连接</summary>
     public IDeviceConnection? CurrentConnection { get; private set; }
 
+    // 物理接收可以领先解析多段。手动取样只能用当前段，连续取样按读数的段号分组。
+    private long _receivingSegment, _readingSegment;
+    public long ReadingSegment
+    {
+        get => Interlocked.Read(ref _readingSegment);
+        internal set => Interlocked.Exchange(ref _readingSegment, value);
+    }
+    public bool IsCurrentReadingSegment => ReadingSegment == Interlocked.Read(ref _receivingSegment);
+    internal void SetReceivingSegment(long segment) => Interlocked.Exchange(ref _receivingSegment, segment);
+
     private IReadOnlyList<string> _acquisitionChannelUnits = Array.AsReadOnly(Array.Empty<string>());
     /// <summary>连接准备时冻结的采集通道单位；只读，不包含回放配置。</summary>
     public IReadOnlyList<string> AcquisitionChannelUnits => _acquisitionChannelUnits;
@@ -263,6 +273,8 @@ public class DataBus
     public void PublishAcquisitionStopped()
     {
         CloseAcquisitionAcceptance();
+        SetReceivingSegment(0);
+        ReadingSegment = 0;
         _acquisitionChannelUnits = Array.AsReadOnly(Array.Empty<string>());
         _acquisitionChannelNames = Array.AsReadOnly(Array.Empty<string>());
         // 曲线正由历史回放使用时（例如连接准备失败，回放没有让出），实时采集的停止不能停掉回放的显示。

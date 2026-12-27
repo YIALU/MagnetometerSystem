@@ -727,10 +727,8 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     private void SetResponseStatus(long version, string message) => OnUi(() =>
     {
-        lock (_responseGate)
-        {
-            if (version == _responseVersion) ResponseStatus = message;
-        }
+        // PropertyChanged 可能执行耗时的界面代码，不能在接收回调需要的锁内触发。
+        if (version == Interlocked.Read(ref _responseVersion)) ResponseStatus = message;
     });
 
     private static void OnUi(Action action)

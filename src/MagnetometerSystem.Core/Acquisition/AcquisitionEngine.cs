@@ -93,8 +93,6 @@ public sealed class AcquisitionEngine
                 if (receiver.Faulted || SaveState.SessionId == null)
                     throw new InvalidOperationException("采集准备期间已停止或发生保存故障，不能开始接收。");
                 _bus.PublishAcquisitionStarted(config);
-                // 应答直订物理连接，优先于可能等待队列空位的测量入口。
-                _bus.PublishConnectionChanged(receiver.Device);
                 await receiver.ConnectAsync();
                 Notify(StateChanged);
             }
@@ -184,6 +182,7 @@ public sealed class AcquisitionEngine
         private IDataParser _parser = parser;
         private Task _worker = Task.CompletedTask;
         private long _segment, _sequence, _bytes, _lastAcceptedEnd, _errors, _rejected;
+        private ReceivedBlock? _arrival;
         private bool _insideSegment;
         private bool _disposed;
         public IDeviceConnection Device => device;
@@ -198,7 +197,11 @@ public sealed class AcquisitionEngine
         public async Task ConnectAsync()
         {
             device.ReceiveSegmentChanged += SegmentChanged;
+            // 同一次同步通知内先给收到的字节计时、编号，再让命令页直接判定应答，
+            // 最后移交测量队列。即使命令匹配耗时或队列已满，也不会分别推迟取时或本次 ACK。
             device.DataReceived += Receive;
+            owner._bus.PublishConnectionChanged(device);
+            device.DataReceived += EnqueueArrival;
             device.ErrorOccurred += Error;
             device.ConnectionStateChanged += ConnectionChanged;
             _worker = Task.Run(ConsumeAsync);
@@ -216,6 +219,7 @@ public sealed class AcquisitionEngine
             await closing.ConfigureAwait(false);
             device.ReceiveSegmentChanged -= SegmentChanged;
             device.DataReceived -= Receive;
+            device.DataReceived -= EnqueueArrival;
             device.ErrorOccurred -= Error;
             device.ConnectionStateChanged -= ConnectionChanged;
             // 不把排空、慢订阅者或重试耗时计入会话。
@@ -247,6 +251,7 @@ public sealed class AcquisitionEngine
         {
             if (started) _segment++;
             _insideSegment = started;
+            owner._bus.SetReceivingSegment(started ? _segment : 0);
         }
 
         // TCP 读循环和串口读取边界各自保证串行。绝不从连接状态变化推断段结束。
@@ -258,8 +263,15 @@ public sealed class AcquisitionEngine
             Interlocked.Add(ref _bytes, data.Length);
             if (!_insideSegment) SegmentChanged(sender, true); // 只实现 DataReceived 的连接在首次交付时开段。
             if (ReceiveError != null) return;
-            if (!_queue.Enqueue(new(sequence, _segment, time, data.ToArray())))
-                FailReceive($"接收积压超过内存或等待上限，第 {sequence} 块起未入队，已停止接收。");
+            _arrival = new(sequence, _segment, time, data.ToArray());
+        }
+
+        private void EnqueueArrival(object? sender, byte[] data)
+        {
+            if (_arrival is not { } block) return;
+            _arrival = null;
+            if (!_queue.Enqueue(block))
+                FailReceive($"接收积压超过内存或等待上限，第 {block.Sequence} 块起未入队，已停止接收。");
         }
 
         private void FailReceive(string error)
@@ -277,7 +289,7 @@ public sealed class AcquisitionEngine
             owner.UpdateDiagnostics();
         }
 
-        public AcquisitionDiagnostics Drain() => _preview.Drain((_parser as IParserDiagnostics)?.Records?.DroppedCount ?? 0);
+        public AcquisitionDiagnostics Drain() => _preview.Drain();
 
         private async Task ConsumeAsync()
         {
@@ -291,6 +303,7 @@ public sealed class AcquisitionEngine
                 {
                     _parser.Reset();
                     segment = block.Segment;
+                    owner._bus.ReadingSegment = segment;
                     segmentStart = offset;
                 }
                 offset += block.Data.Length;
@@ -305,7 +318,7 @@ public sealed class AcquisitionEngine
                     }
                 }
                 if (Faulted) continue;
-                var data = block.Data.ToArray();
+                var data = block.Bytes;
                 try
                 {
                     _parser.Feed(data, 0, data.Length, block.ReceivedAtUtc);

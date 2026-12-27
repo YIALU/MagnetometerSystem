@@ -31,6 +31,23 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
     private const int ReadingsPerStep = 40;
 
     [Fact]
+    public Task CommandObserversRunAfterTheBlockHasBeenTimestamped() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var app = await Workspace.OpenAsync();
+        app.Bus.ConnectionChanged += device =>
+        {
+            if (device != null)
+                device.DataReceived += (_, _) => app.Computer.Advance(TimeSpan.FromMilliseconds(100));
+        };
+        await app.ConnectAsync();
+        var delivered = app.Computer.UtcNow;
+        app.Transport.Send("10,20,30\n");
+        await app.Connection.StopAcquisitionAsync();
+        var session = Assert.Single(await app.Storage.GetSessionsAsync());
+        Assert.Equal(delivered, Assert.Single(await app.Storage.GetReadingsAsync(session.Id)).TimestampUtc);
+    });
+
+    [Fact]
     public Task ReadingTimesRelativeToDeliveryWithASlowObserver() => WpfTestHost.RunAsync(async () =>
     {
         await using var app = await Workspace.OpenAsync();
