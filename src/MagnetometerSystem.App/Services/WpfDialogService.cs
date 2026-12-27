@@ -13,6 +13,12 @@ public sealed class WpfDialogService : IDialogService
 
     public void Notify(string message, string title) => MessageBox.Show(message, title);
 
+    public string? PickFolder(string title)
+    {
+        var picker = new OpenFolderDialog { Title = title };
+        return picker.ShowDialog() == true ? picker.FolderName : null;
+    }
+
     public string? PromptText(string title, string prompt, string defaultValue)
     {
         // 使用简单的 WPF Window 作为输入对话框

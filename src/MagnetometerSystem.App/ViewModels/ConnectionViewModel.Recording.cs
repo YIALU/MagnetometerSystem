@@ -1,0 +1,149 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using MagnetometerSystem.App.Services;
+using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Infrastructure.Recording;
+
+namespace MagnetometerSystem.App.ViewModels;
+
+public partial class ConnectionViewModel
+{
+    private readonly RawRecordingCatalog? _rawCatalog;
+    private readonly IDialogService _rawDialogs;
+    private DispatcherTimer? _rawTimer;
+    private bool _alerted;
+    private int _stopVersion;
+    [ObservableProperty] private bool _saveRawMessages = true;
+    [ObservableProperty] private string _rawDirectory = "";
+    [ObservableProperty] private string? _rawSummary;
+    [ObservableProperty] private string? _rawWarning;
+    [ObservableProperty] private string? _rawFailure;
+    internal event Action<string>? RawFailureRaised;
+
+    public bool CanConfigureRaw => !IsAcquiring && !IsConnecting;
+    public string RawLocation => string.IsNullOrWhiteSpace(RawDirectory)
+        ? _rawCatalog?.DefaultDirectory ?? "数据库旁的 raw 目录" : RawDirectory;
+    public string RawOpenLocation => _engine.RawProgress?.Directory ?? RawLocation;
+    internal void RefreshRawLocation()
+    {
+        OnPropertyChanged(nameof(RawLocation));
+        OnPropertyChanged(nameof(RawOpenLocation));
+    }
+    partial void OnRawDirectoryChanged(string value) => RefreshRawLocation();
+
+    [RelayCommand]
+    private void SelectRawDirectory()
+    {
+        if (CanConfigureRaw && _rawDialogs.PickFolder("选择原始报文保存位置") is { } folder)
+            RawDirectory = folder;
+    }
+
+    [RelayCommand]
+    private void DefaultRawDirectory()
+    {
+        if (CanConfigureRaw) RawDirectory = "";
+    }
+
+    [RelayCommand]
+    private Task OpenRawDirectoryAsync() => RawFolders.OpenAsync(RawOpenLocation, _rawDialogs);
+
+    private async Task<RawFileRecorder?> PrepareRawAsync(int version)
+    {
+        RawFailure = RawWarning = RawSummary = null;
+        _alerted = false;
+        if (_rawCatalog == null) return null;
+        if (!SaveRawMessages) return _rawCatalog.Create(enabled: false);
+        string root = RawLocation;
+        try
+        {
+            var volume = await _rawCatalog.CheckAsync(root);
+            if (version != _stopVersion) return null;
+            if (volume.Warning(0, 0, 0) is { } warning &&
+                !_rawDialogs.Confirm($"{warning}。\n原始报文保存位置：{root}\n继续连接吗？", "检查原始报文保存位置"))
+            {
+                StatusMessage = "已取消连接，可更换原始报文保存位置。";
+                return null;
+            }
+            return _rawCatalog.Create(root);
+        }
+        catch (Exception ex)
+        {
+            if (version != _stopVersion) return null;
+            var reason = ex is TimeoutException ? "目录检查超时" : ex.Message;
+            RawFailure = $"原始报文写入失败，未开始采集。{reason}。位置：{root}。请检查空间和权限，或更换保存位置后重新连接。";
+            ReportError(RawFailure);
+            AlertOnce();
+            return null;
+        }
+    }
+
+    private string RecordingFailure(AcquisitionFault fault)
+    {
+        var raw = _engine.RawProgress;
+        var save = _engine.SaveState;
+        string conclusion = raw?.LowSpace == true ? "原始报文空间不足" : "原始报文写入失败";
+        string stopped = _engine.IsActive && !_engine.IsStoppedUnsaved ? "正在停止采集" :
+            fault.Segment == 0 && _engine.ReceivedBytes == 0 ? "未开始采集" : "已停止采集";
+        long confirmed = raw?.Flushed ?? 0;
+        long unknown = Math.Max(0, _engine.ReceivedBytes - confirmed);
+        string detail = fault.Segment == 0 ? "" : $"第 {fault.Segment} 段，已确认刷盘至第 {raw?.FlushedSequence ?? 0} 块（{confirmed:N0} 字节）。";
+        if (unknown > 0) detail += $"另有 {unknown:N0} 字节未确认。";
+        return $"{conclusion}，{stopped}。{fault.Reason}。位置：{fault.Location}。{detail}" +
+            $"已接纳 {save.Accepted:N0} 条，已提交 {save.Saved:N0} 条。请检查磁盘空间、连接和权限，或更换保存位置后重新连接。";
+    }
+
+    internal static string DescribeUnaccepted(long missing, long received, RawProgress? raw)
+    {
+        if (raw == null) return $" 另有 {missing:N0} 字节未形成已接纳的读数，没有保存。";
+        long confirmed = Math.Clamp(raw.Flushed - (received - missing), 0, missing);
+        if (confirmed == missing) return $" 另有 {missing:N0} 字节未接纳，已保存在原始报文里。";
+        string saved = confirmed > 0 ? $"其中 {confirmed:N0} 字节已保存在原始报文里，" : "";
+        return $" 另有 {missing:N0} 字节未接纳，{saved}{missing - confirmed:N0} 字节尚未确认刷盘。";
+    }
+
+    private void ShowRecordingState()
+    {
+        if (_rawCatalog == null) return;
+        RefreshRawLocation();
+        RefreshRawProgress();
+        if (_engine.IsActive && _engine.RawProgress != null && Application.Current?.Dispatcher is { } dispatcher)
+        {
+            _rawTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background,
+                (_, _) => RefreshRawProgress(), dispatcher);
+            _rawTimer.Start();
+        }
+        else _rawTimer?.Stop();
+
+        if (_engine.ReceiveFault is { Source: AcquisitionFaultSource.Recording } fault)
+        {
+            RawFailure = RecordingFailure(fault);
+            RawWarning = null;
+            if (!_engine.IsActive || _engine.IsStoppedUnsaved || _engine.StopError != null) AlertOnce();
+        }
+    }
+
+    private void AlertOnce()
+    {
+        if (_alerted || RawFailure == null) return;
+        _alerted = true;
+        RawFailureRaised?.Invoke(RawFailure);
+    }
+
+    private void RefreshRawProgress()
+    {
+        if (_rawCatalog == null) return;
+        if (_engine.RawProgress is not { } raw)
+        {
+            RawSummary = IsAcquiring && !SaveRawMessages ? "未开启原始报文，本次只保存读数，无法还原报文。" : null;
+            RawWarning = null;
+            return;
+        }
+        ReceivedByteCount = _engine.ReceivedBytes;
+        RawWarning = IsAcquiring && !IsStoppedUnsaved && RawFailure == null ? raw.Warning : null;
+        long pending = Math.Max(0, ReceivedByteCount - raw.Written);
+        RawSummary = $"原始报文  {RawFolders.Size(raw.FileBytes)}    待写 {pending:N0} 字节    已写入 {raw.Written:N0} 字节    已刷盘 {raw.Flushed:N0} 字节";
+    }
+}

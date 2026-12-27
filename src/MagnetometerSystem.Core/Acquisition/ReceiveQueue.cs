@@ -39,7 +39,7 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
     private long _bytes;
     private bool _stopping;
-    private ReceivedBlock? _inFlight;
+    private ReceivedBlock? _inFlight, _tailBoundary;
     private bool _hasSegmentData;
 
     public bool Enqueue(ReceivedBlock block)
@@ -79,7 +79,12 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
     {
         lock (_gate)
         {
-            if (_inFlight != null || (!_hasSegmentData && boundary == null)) return;
+            if (_inFlight != null)
+            {
+                _tailBoundary = boundary;
+                return;
+            }
+            if (!_hasSegmentData && boundary == null) return;
             _hasSegmentData = false;
             _blocks.Writer.TryWrite(boundary ?? new ReceivedBlock(0, segment, default, []));
         }
@@ -138,6 +143,7 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
             yield return block;
         }
         if (_inFlight is { } tail) yield return tail;
-        _inFlight = null;
+        if (_tailBoundary is { } last) yield return last;
+        _inFlight = _tailBoundary = null;
     }
 }

@@ -162,6 +162,25 @@
 
                     <Rectangle Height="1" Fill="{DynamicResource Line2Brush}" Margin="0,16"/>
 
+                    <StackPanel IsEnabled="{Binding CanConfigureRaw}">
+                        <CheckBox x:Name="SaveRawMessages" Content="保存原始报文" IsChecked="{Binding SaveRawMessages}"
+                                  FontWeight="SemiBold" Margin="0,0,0,8"/>
+                        <StackPanel Visibility="{Binding SaveRawMessages, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="保存位置" Style="{StaticResource FieldLabel}"/>
+                            <TextBlock Text="{Binding RawLocation}" ToolTip="{Binding RawLocation}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                            <WrapPanel>
+                                <Button Content="更换目录…" Command="{Binding SelectRawDirectoryCommand}" Margin="0,0,6,6"/>
+                                <Button Content="恢复默认" Command="{Binding DefaultRawDirectoryCommand}" Margin="0,0,0,6"/>
+                            </WrapPanel>
+                            <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
+                                       Text="每秒或累计 4 MiB 刷盘，断线和停止时再刷盘。突然断电可能丢失尚未确认刷盘的部分。"/>
+                        </StackPanel>
+                        <TextBlock Foreground="{DynamicResource WarnBrush}" TextWrapping="Wrap"
+                                   Visibility="{Binding SaveRawMessages, Converter={StaticResource InverseBoolToVis}}"
+                                   Text="本次只保存读数，没有可供还原的原始报文。"/>
+                    </StackPanel>
+                    <Rectangle Height="1" Fill="{DynamicResource Line2Brush}" Margin="0,16"/>
+
                     <TextBlock Text="协议库" Style="{StaticResource PanelTitle}" Margin="0,0,0,12"/>
                     <ComboBox ItemsSource="{Binding SavedProtocols}" SelectedItem="{Binding SelectedSavedProtocol}" DisplayMemberPath="Name" Margin="0,0,0,8"/>
                     <WrapPanel IsEnabled="{Binding IsAcquiring, Converter={StaticResource InverseBool}}">

@@ -230,6 +230,22 @@
 
             <!-- ===== 保存失败横幅：不能清空待写批次后继续显示成功 ===== -->
             <StackPanel Grid.Column="1" Grid.Row="1">
+                <DockPanel Background="{DynamicResource GraphiteBrush}" LastChildFill="True"
+                           Visibility="{Binding ConnectionVM.RawSummary, Converter={StaticResource NullToCollapsed}}">
+                    <Button DockPanel.Dock="Right" Content="打开原始报文目录" Margin="8,2,16,5"
+                            Padding="8,1" MinHeight="22" FontSize="12" Command="{Binding ConnectionVM.OpenRawDirectoryCommand}"
+                            ToolTip="{Binding ConnectionVM.RawOpenLocation}"/>
+                    <TextBlock x:Name="RawSummary" Text="{Binding ConnectionVM.RawSummary}" FontSize="12" Padding="16,4,0,6"
+                               TextTrimming="CharacterEllipsis" ToolTip="{Binding ConnectionVM.RawSummary}"
+                               Foreground="{DynamicResource GInkBrush}"/>
+                </DockPanel>
+                <TextBlock Text="{Binding ConnectionVM.RawWarning}" TextWrapping="Wrap" Padding="16,6"
+                           Visibility="{Binding ConnectionVM.RawWarning, Converter={StaticResource NullToCollapsed}}"
+                           Foreground="{DynamicResource WarnBrush}"/>
+                <TextBlock x:Name="RawFailure" Text="{Binding ConnectionVM.RawFailure}" TextWrapping="Wrap"
+                           Padding="16,8" FontWeight="SemiBold" Background="{DynamicResource ErrSoftBrush}"
+                           Foreground="{DynamicResource ErrBrush}"
+                           Visibility="{Binding ConnectionVM.RawFailure, Converter={StaticResource NullToCollapsed}}"/>
                 <Border Background="{DynamicResource ErrSoftBrush}" BorderBrush="#EFC2BC" BorderThickness="0,0,0,1"
                         Padding="16,8" Visibility="{Binding HasStorageError, Converter={StaticResource BoolToVisibilityConverter}}">
                     <DockPanel>

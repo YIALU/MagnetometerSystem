@@ -27,6 +27,8 @@ public interface IDialogService
     /// <summary>输入一行文字，取消时返回 null。</summary>
     string? PromptText(string title, string prompt, string defaultValue);
 
+    string? PickFolder(string title) => null;
+
     /// <summary>选择要打开的文件，取消时返回 null。</summary>
     string? PickOpenFile(string title, string filter, string defaultExt);
 

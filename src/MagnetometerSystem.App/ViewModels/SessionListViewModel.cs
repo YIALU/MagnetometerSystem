@@ -9,6 +9,7 @@ using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Infrastructure.Recording;
 using MagnetometerSystem.Core.Storage;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
@@ -73,6 +74,7 @@ public partial class SessionListViewModel : ObservableObject
 
     partial void OnSelectedSessionChanged(SessionInfo? value)
     {
+        OnPropertyChanged(nameof(SelectedRaw));
         // 列表刷新换成同一会话的新对象时保留已选的改正版本，只重新读取。
         if (value != null && value.Id == _correctionVersionSessionId)
         {
@@ -181,11 +183,13 @@ public partial class SessionListViewModel : ObservableObject
     public SessionListViewModel(
         IDataStorageService storageService, IDataExporter dataExporter, AcquisitionEngine engine,
         OrthogonalityCorrector orthogonalityCorrector, ICalibrationRepository calibrationRepository,
-        IDialogService? dialogs = null)
+        IDialogService? dialogs = null, RawRecordingCatalog? rawCatalog = null)
     {
         _storageService = storageService;
         _dataExporter = dataExporter;
         _engine = engine;
+        _rawCatalog = rawCatalog;
+        if (rawCatalog != null) _engine.StateChanged += () => OnUi(RefreshRawAttachments);
         _orthogonalityCorrector = orthogonalityCorrector;
         _calibrationRepository = calibrationRepository;
         _dialogs = dialogs ?? new WpfDialogService();
@@ -306,6 +310,7 @@ public partial class SessionListViewModel : ObservableObject
                     Sessions.Remove(session);
                 }
                 SessionsView.Refresh();
+                RefreshRawAttachments();
             });
         }
         catch (Exception ex)
@@ -430,8 +435,9 @@ public partial class SessionListViewModel : ObservableObject
                 await RefreshSessionsAsync();
             }
 
+            string rawNotice = await RawDeletionNoticeAsync(session.Id);
             if (!_dialogs.Confirm(
-                    $"确定要删除会话 '{session.Name}' 及其 {info.ActualReadings} 条数据吗？此操作不可恢复。", "确认删除"))
+                    $"确定要删除会话 '{session.Name}' 及其 {info.ActualReadings} 条数据吗？此操作不可恢复。" + rawNotice, "确认删除"))
                 return;
 
             DeletionStatus = $"正在删除 {session.Name}…可以继续采集和其他操作";

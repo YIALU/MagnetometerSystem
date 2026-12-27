@@ -273,6 +273,8 @@ public sealed partial class AcquisitionEngine
             var closing = device.DisconnectAsync();
             RequestStop();
             await closing.ConfigureAwait(false);
+            // 只实现 DataReceived 的连接没有独立的段尾。物理断开返回后才允许补齐。
+            if (_insideSegment && Recording != null) SegmentChanged(device, false);
             device.ReceiveSegmentChanged -= SegmentChanged;
             device.DataReceived -= Receive;
             device.DataReceived -= EnqueueArrival;

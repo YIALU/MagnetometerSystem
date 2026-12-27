@@ -11,6 +11,7 @@ using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
 using MagnetometerSystem.Infrastructure.Services;
 using MagnetometerSystem.Infrastructure.Update;
+using MagnetometerSystem.Infrastructure.Recording;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.Helpers;
 using MagnetometerSystem.App.ViewModels;
@@ -51,6 +52,8 @@ public partial class App : Application
             // 先显示窗口，再异步初始化
             var mainVm = Services.GetRequiredService<MainViewModel>();
             var mainWindow = new MainWindow { DataContext = mainVm };
+            mainVm.ConnectionVM.RawFailureRaised += message =>
+                mainWindow.Dispatcher.BeginInvoke(() => RawRecordingAlert.Show(mainWindow, message));
             mainWindow.Show();
 
             _ = InitializeAsync(mainVm);
@@ -69,6 +72,7 @@ public partial class App : Application
         services.AddSingleton<IConnectionFactory, ConnectionFactory>();
         services.AddSingleton<DataBus>();
         services.AddSingleton<AcquisitionEngine>();
+        services.AddSingleton<RawRecordingCatalog>();
 
         services.AddSingleton<ConnectionViewModel>();
         services.AddTransient<RealtimeChartViewModel>();
@@ -146,6 +150,8 @@ public partial class App : Application
                 if (loadedSettings != null)
                 {
                     mainVm.WorkspaceLayout.Restore(loadedSettings.WorkbenchPanels);
+                    mainVm.ConnectionVM.SaveRawMessages = loadedSettings.SaveRawMessages;
+                    mainVm.ConnectionVM.RawDirectory = loadedSettings.RawDirectory;
                     if (loadedSettings.ChartRefreshRate > 0)
                         mainVm.RealtimeChartVM.RefreshRate = mainVm.SettingsVM.ChartRefreshRate = loadedSettings.ChartRefreshRate;
                     if (!string.IsNullOrEmpty(loadedSettings.DefaultPortName))
@@ -157,6 +163,7 @@ public partial class App : Application
                     if (loadedSettings.DefaultPort > 0)
                         mainVm.ConnectionVM.Port = loadedSettings.DefaultPort;
                 }
+                mainVm.ConnectionVM.RefreshRawLocation();
                 mainVm.IsInitialized = true;
             });
 
@@ -250,6 +257,8 @@ public partial class App : Application
         settings.DefaultBaudRate = mainVm.ConnectionVM.BaudRate;
         settings.DefaultIpAddress = mainVm.ConnectionVM.IpAddress;
         settings.DefaultPort = mainVm.ConnectionVM.Port;
+        settings.SaveRawMessages = mainVm.ConnectionVM.SaveRawMessages;
+        settings.RawDirectory = mainVm.ConnectionVM.RawDirectory;
         settings.WorkbenchPanels = mainVm.WorkspaceLayout.GetPersistedPanels();
         await configService.SaveSettingsAsync(settings);
     }
@@ -257,7 +266,10 @@ public partial class App : Application
     /// <summary>所有正常退出入口都先等待物理连接停止、会话提交和设置保存。</summary>
     public static async Task PrepareForExitAsync(MainViewModel mainVm, IAppConfigService? configService = null)
     {
+        bool alreadyNotified = mainVm.ConnectionVM.RawFailure != null;
         await mainVm.ConnectionVM.StopAcquisitionAsync();
+        if (!alreadyNotified && mainVm.ConnectionVM.RawFailure is { } failure)
+            throw new RawRecordingException(failure);
         // Stop 已等待真实存储任务；异步刷新的错误文字/计数不能作为提交凭据。
         if (mainVm.SessionListVM.HasUnfinishedSession)
             throw new InvalidOperationException("当前会话尚未完成保存，请重试写入后再退出。");

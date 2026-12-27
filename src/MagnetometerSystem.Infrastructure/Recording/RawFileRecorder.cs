@@ -296,8 +296,11 @@ public sealed partial class RawFileRecorder : IRawRecording
                 string state = complete ? "完整" : "不完整";
                 long before = _manifestBytes;
                 Manifest(state, end, replace: true);
-                if (_abandoned.IsEmpty)
-                    _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
+                if (!_abandoned.IsEmpty) return;
+                _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
+                // 清单是状态真源。更新登记摘要失败时，最初登记的位置仍可用。
+                try { _catalog.Register(new(_session.Id, Location, state, Progress.FileBytes), replace: true); }
+                catch (Exception error) { Trace.TraceWarning($"原始报文登记摘要更新失败: {error.Message}"); }
             }, writing: true).ConfigureAwait(false);
         }
         finally { ReleaseLater(); }
