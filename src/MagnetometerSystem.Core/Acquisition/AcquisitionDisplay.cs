@@ -69,11 +69,23 @@ internal sealed class AcquisitionPreview
                     last.Value = last.Value.Merge(record);
                 else
                 {
-                    if (_records.Count == Limit) { _records.RemoveFirst(); _dropped++; }
-                    _records.AddLast(record);
+                    AddRecord(record);
                 }
             }
         }
+    }
+
+    public void IncompleteFrame(long segment, long bytes)
+    {
+        var now = DateTime.Now;
+        lock (_blocks) AddRecord(new(ParseOutcome.Rejected, now, now, 1, bytes,
+            $"第 {segment} 段结束，残帧 {bytes} 字节", null));
+    }
+
+    private void AddRecord(ParseRecord record)
+    {
+        if (_records.Count == Limit) { _records.RemoveFirst(); _dropped++; }
+        _records.AddLast(record);
     }
 
     public AcquisitionDiagnostics Drain()

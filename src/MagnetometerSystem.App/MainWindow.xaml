@@ -229,21 +229,35 @@
             </Border>
 
             <!-- ===== 保存失败横幅：不能清空待写批次后继续显示成功 ===== -->
-            <Border Grid.Column="1" Grid.Row="1" Background="{DynamicResource ErrSoftBrush}" BorderBrush="#EFC2BC" BorderThickness="0,0,0,1"
-                    Padding="16,8" Visibility="{Binding HasStorageError, Converter={StaticResource BoolToVisibilityConverter}}">
-                <DockPanel>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button Content="重试写入" Style="{StaticResource PrimaryButton}" Command="{Binding SessionListVM.RetryStorageCommand}" Margin="8,0,0,0"/>
-                        <Button Content="打开日志目录" Command="{Binding OpenLogDirectoryCommand}" Margin="8,0,0,0"/>
-                    </StackPanel>
-                    <StackPanel VerticalAlignment="Center">
-                        <TextBlock Foreground="{DynamicResource ErrBrush}" FontWeight="SemiBold">
-                            <Run Text="保存失败，采集已停止接收新数据；已接收的 "/><Run Text="{Binding SessionListVM.PendingReadingCount, Mode=OneWay, StringFormat=N0}"/><Run Text=" 条读数仍在内存中，等待重试写入。"/>
-                        </TextBlock>
-                        <TextBlock Text="{Binding SessionListVM.StorageError}" Foreground="{DynamicResource ErrBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0"/>
-                    </StackPanel>
-                </DockPanel>
-            </Border>
+            <StackPanel Grid.Column="1" Grid.Row="1">
+                <Border Background="{DynamicResource ErrSoftBrush}" BorderBrush="#EFC2BC" BorderThickness="0,0,0,1"
+                        Padding="16,8" Visibility="{Binding HasStorageError, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="重试写入" Style="{StaticResource PrimaryButton}" Command="{Binding SessionListVM.RetryStorageCommand}" Margin="8,0,0,0"/>
+                            <Button Content="打开日志目录" Command="{Binding OpenLogDirectoryCommand}" Margin="8,0,0,0"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Foreground="{DynamicResource ErrBrush}" FontWeight="SemiBold">
+                                <Run Text="保存失败，采集已停止接收新数据，已接纳的读数中还有 "/><Run Text="{Binding SessionListVM.PendingReadingCount, Mode=OneWay, StringFormat=N0}"/><Run Text=" 条在内存中等待重试写入。"/>
+                            </TextBlock>
+                            <TextBlock Text="{Binding SessionListVM.StorageError}" Foreground="{DynamicResource ErrBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <TextBlock x:Name="UnacceptedNotice" Text="{Binding ConnectionVM.UnacceptedNotice}" Foreground="{DynamicResource ErrBrush}"
+                           Background="{DynamicResource ErrSoftBrush}" Padding="16,6" TextWrapping="Wrap">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ConnectionVM.UnacceptedNotice}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </StackPanel>
 
             <!-- ===== 页面 ===== -->
             <ContentControl Grid.Column="1" Grid.Row="2" Content="{Binding CurrentView}" Focusable="False">

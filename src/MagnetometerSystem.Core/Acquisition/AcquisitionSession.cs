@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
@@ -5,7 +6,7 @@ using MagnetometerSystem.Core.Storage;
 namespace MagnetometerSystem.Core.Acquisition;
 
 public sealed record AcquisitionSaveState(string? SessionId, bool Recording, long Accepted, long Saved,
-    long Pending, bool DatabaseBusy, string? WriteError, Exception? Failure);
+    long Pending, bool DatabaseBusy, string? WriteError, Exception? Failure, bool IsBacklogged);
 
 /// <summary>一个引擎只有一个关键接纳者。批量提交和重试交给存储服务，直至保存并结束成功才释放会话。</summary>
 internal sealed class AcquisitionSession
@@ -18,7 +19,9 @@ internal sealed class AcquisitionSession
     private readonly object _enqueue = new();
     private readonly List<MagnetometerReading> _buffer = new(FlushBatchSize);
     private Timer? _timer;
-    private long? _lastFlush;
+    private long? _lastFlush, _pendingSince;
+    private long _lastSaved;
+    private bool _stalled;
     private string? _id;
     private bool _accepting;
     private long _accepted, _baseline;
@@ -27,6 +30,7 @@ internal sealed class AcquisitionSession
     private string? _writeError;
 
     public event Action? Changed;
+    public Exception? CreationFailure { get; private set; }
 
     public AcquisitionSession(DataBus bus, IDataStorageService storage, TimeProvider time)
     {
@@ -36,7 +40,33 @@ internal sealed class AcquisitionSession
         bus.RegisterAcquisitionReadingAcceptor(Accept);
         bus.ReadingReceived += OnAccepted;
         bus.AcceptanceFaulted += OnFault;
-        storage.WriteStatusChanged += _ => Changed?.Invoke();
+        storage.WriteStatusChanged += OnWriteStatus;
+    }
+
+    // 正常的 200 ms 批量保存也有待写。只有积压达到两批，或一秒没有提交进展时才提示。
+    private void OnWriteStatus(StorageWriteStatus status)
+    {
+        lock (_buffer)
+        {
+            if (status.SavedReadings > _lastSaved)
+            {
+                _lastSaved = status.SavedReadings;
+                _pendingSince = _accepted > _lastSaved - _baseline ? _time.GetTimestamp() : null;
+                _stalled = false;
+            }
+        }
+        Changed?.Invoke();
+    }
+
+    private void CheckProgress(string id)
+    {
+        lock (_buffer)
+        {
+            if (_id != id || !_accepting || _stalled || _pendingSince is not { } since ||
+                _time.GetElapsedTime(since) < TimeSpan.FromSeconds(1)) return;
+            _stalled = true;
+        }
+        Changed?.Invoke();
     }
 
     public AcquisitionSaveState State
@@ -48,7 +78,8 @@ internal sealed class AcquisitionSession
             {
                 long saved = Math.Max(0, status.SavedReadings - _baseline);
                 return new(_id, _accepting, _accepted, saved, Math.Max(0, _accepted - saved),
-                    status.IsDatabaseBusy, _writeError ?? status.LastError, _error);
+                    status.IsDatabaseBusy, _writeError ?? status.LastError, _error,
+                    _accepted > saved && (_stalled || _accepted - saved >= 2 * FlushBatchSize));
             }
         }
     }
@@ -59,13 +90,16 @@ internal sealed class AcquisitionSession
         try
         {
             if (_id != null) throw new InvalidOperationException("上一个会话尚未完成保存，请先重试存储。");
+            CreationFailure = null;
             var name = AcquisitionEngine.DefaultSessionName(config.ProtocolType, _bus.Clock.Now);
             long baseline = _storage.WriteStatus.SavedReadings;
             var id = await _storage.StartSessionAsync(name, config, _bus.AcquisitionConnectionConfig ?? new()).ConfigureAwait(false);
             lock (_buffer)
             {
                 _id = id;
-                _baseline = baseline;
+                _baseline = _lastSaved = baseline;
+                _pendingSince = null;
+                _stalled = false;
                 _accepted = 0;
                 _error = null;
                 _writeError = null;
@@ -73,15 +107,20 @@ internal sealed class AcquisitionSession
                 _stoppedAt = null;
                 _accepting = true;
             }
+            Trace.TraceInformation($"采集会话已创建 {id}（{name}），通道 {string.Join("、", config.ChannelNames)}");
             _timer = new Timer(_ =>
             {
                 _bus.Clock.Check();
                 FlushIfNeeded(id, periodic: true);
+                CheckProgress(id);
             }, null, FlushIntervalMs, FlushIntervalMs);
         }
         catch (Exception ex)
         {
-            lock (_buffer) _error = ex;
+            // 未建成的会话没有待写数据，连接操作负责显示失败原因。
+            if (_id == null) CreationFailure = ex;
+            else lock (_buffer) _error = ex;
+            Trace.TraceError($"创建会话失败，本次不打开连接: {ex}");
             throw;
         }
         finally { _lifecycle.Release(); }
@@ -104,7 +143,11 @@ internal sealed class AcquisitionSession
     private void OnAccepted(MagnetometerReading _)
     {
         string? id;
-        lock (_buffer) id = _id;
+        lock (_buffer)
+        {
+            id = _id;
+            if (_accepted > _lastSaved - _baseline) _pendingSince ??= _time.GetTimestamp();
+        }
         if (id != null) FlushIfNeeded(id, periodic: false);
         Changed?.Invoke();
     }
@@ -224,6 +267,8 @@ internal sealed class AcquisitionSession
             if (timer != null) await timer.DisposeAsync().ConfigureAwait(false);
             await FlushAndWaitAsync(id).ConfigureAwait(false);
             await _storage.EndSessionAsync(id, _stoppedAt).ConfigureAwait(false);
+            var saved = State;
+            Trace.TraceInformation($"采集会话已结束 {id}: 接纳 {saved.Accepted} 条，已提交 {saved.Saved} 条");
             lock (_buffer) { _id = null; _error = null; _writeError = null; }
         }
         catch (Exception ex)
@@ -244,6 +289,7 @@ internal sealed class AcquisitionSession
         try
         {
             if (id == null || id != _id || _accepting) return null;
+            Trace.TraceInformation($"重试保存会话 {id}，待保存 {State.Pending} 条");
             await _storage.RetryPendingWritesAsync().ConfigureAwait(false);
             await FlushAndWaitAsync(id).ConfigureAwait(false);
             lock (_buffer) { _error = null; _writeError = null; }

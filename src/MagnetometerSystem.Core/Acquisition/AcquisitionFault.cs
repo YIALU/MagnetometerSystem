@@ -1,6 +1,6 @@
 namespace MagnetometerSystem.Core.Acquisition;
 
-public enum AcquisitionFaultSource { Recording, Database, Connection, ReceiveBacklog }
+public enum AcquisitionFaultSource { Recording, Database, Connection, ReceiveBacklog, Processing }
 
 /// <summary>
 /// 故障发生时的快照。段号和块号从 1 开始，尚未收包时为 0。

@@ -45,7 +45,7 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 
 - `HeadlessAcquisitionTests` 在无 WPF 环境下使用真实 TCP 回环与临时 SQLite，核对首尾帧、重连、接收时间、停收、重试和数据库内容。`AcquisitionBoundaryTests` 在应用调用链上使用同一组 ASCII 与二进制输入，对比迁移前后的条数、值和顺序。记录接口用内存替身覆盖正常、暂停和追加失败，另测关闭记录。故障检查原因、连接段、块号和位置，不涉及文件系统写入或恢复。
 - `AcquisitionClockTests`、`Ctmbs3X2000ParserTests` 覆盖分包、同块多帧、延后重新同步、对时和跨午夜日期。`ReceiveQueueTests` 用小容量和短超时检查等待、唤醒、超限和排空。实际限制按每块字节数加 128 字节估算，合计 64 MiB，连续等满 10 秒才停止。
-- `SerialReceiveLifecycleTests` 用可控读取回调复现并发和同线程重入，验证读取、交付与段结束的先后。`TcpAcquisitionLoopbackTests` 验证真实网络流。以上不覆盖真实串口驱动、设备吞吐、硬件缓冲和人工操作，仍须按后文验收。
+- `SerialReceiveLifecycleTests` 用可控读取回调复现并发和同线程重入，验证读取、交付与段结束的先后。`TcpAcquisitionLoopbackTests` 验证真实网络流。`StorageFaultAcquisitionTests`、`ShutdownUpdateTests` 和 `HeadlessAcquisitionTests` 还核对首次断开异常后的自动重试、积压提示、建会话失败、未接纳字节、重连和停收时的残帧诊断、记录路径与诊断访问异常、运行日志。以上不覆盖真实串口驱动、设备吞吐、硬件缓冲和人工操作，仍须按后文验收。
 
 用同一份输入核对迁移前后结果时，先看 [v0.6.42 对照测试](https://github.com/YIALU/MagnetometerSystem/actions/runs/52064027393) 的 TRX。旧版手动停止漏掉已读到的最后一字节，原始报文面板更新时下一次接收被阻塞，这两项在旧版失败。ASCII 和二进制输入各有 3 条有效读数，按自增 ID 的顺序应为 `[100,2,3]`、`[-7.5,8,9]`、`[0,11,12]`。用可控时钟让订阅者每次耗时 100 ms，旧版同块三帧与送达时刻相差 0、100、200 ms，[迁移后的 Windows 对照运行](https://github.com/YIALU/MagnetometerSystem/actions/runs/52065738903) 为 0、1、2 个 tick（每个 0.1 微秒），首尾帧、慢界面及上述数值和顺序检查均通过。
 

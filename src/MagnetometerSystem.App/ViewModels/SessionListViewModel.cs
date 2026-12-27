@@ -34,6 +34,7 @@ public partial class SessionListViewModel : ObservableObject
     [ObservableProperty] private string? _storageError;
     /// <summary>数据库被其他程序占用，实时保存正在等待；采集继续。</summary>
     [ObservableProperty] private bool _isDatabaseBusy;
+    [ObservableProperty] private bool _isBacklogged;
     [ObservableProperty] private long _pendingReadingCount;
     [ObservableProperty] private long _savedReadingCount;
     [ObservableProperty] private string _firstCorrectionChannels = "";
@@ -231,12 +232,13 @@ public partial class SessionListViewModel : ObservableObject
         ActiveSessionReadingCount = state.Accepted;
         SavedReadingCount = state.Saved;
         PendingReadingCount = state.Pending;
+        IsBacklogged = state.IsBacklogged;
         IsDatabaseBusy = state.DatabaseBusy;
         StorageError = state.WriteError ?? (state.Failure == null ? null : DatabaseErrorText.Describe(state.Failure));
         StorageStatus = state.Failure != null ? "保存失败 · 采集已停止，数据待重试"
             : state.WriteError != null ? "保存失败 · 数据待重试"
             : IsDatabaseBusy ? $"数据库正忙，正在等待保存，{PendingReadingCount:N0} 条待写"
-            : PendingReadingCount > 0 ? "正在保存" : IsRecording ? "自动保存中" : "全部保存完成";
+            : IsBacklogged || (!IsRecording && PendingReadingCount > 0) ? "正在保存" : IsRecording ? "自动保存中" : "全部保存完成";
         if (refresh) _ = RefreshSessionsAsync();
     }
 

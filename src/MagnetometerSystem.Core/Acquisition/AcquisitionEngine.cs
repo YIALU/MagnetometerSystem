@@ -118,7 +118,8 @@ public sealed class AcquisitionEngine
             }
             catch (Exception start)
             {
-                if (_session.State.Failure != null) receiver.DatabaseFailed(start);
+                if (_session.State.Failure != null || ReferenceEquals(_session.CreationFailure, start))
+                    receiver.DatabaseFailed(start);
                 else receiver.ConnectionFailed(start.Message);
                 try { await StopCoreAsync(receiver); }
                 catch (Exception cleanup) { throw new AggregateException(start, cleanup); }
@@ -152,7 +153,13 @@ public sealed class AcquisitionEngine
         {
             if (!receiver.Disconnected)
             {
-                await receiver.DisconnectAsync().ConfigureAwait(false);
+                try { await receiver.DisconnectAsync().ConfigureAwait(false); }
+                catch (Exception first)
+                {
+                    // USB 串口拔出时，驱动可能已释放句柄却在首次关闭时报错。只补一次断开，绝不重试写库。
+                    Trace.TraceWarning($"首次断开失败，正在重试: {first}");
+                    await receiver.DisconnectAsync().ConfigureAwait(false);
+                }
                 Notify(StateChanged);
             }
             await receiver.DrainAsync().ConfigureAwait(false);
@@ -160,7 +167,7 @@ public sealed class AcquisitionEngine
             endingSession = true;
             await _bus.PublishAcquisitionStoppingAsync().ConfigureAwait(false);
             receiver.StopError = null;
-            if (_session.State.Failure == null) receiver.DatabaseFault = null;
+            if (_session.State.Failure == null && _session.CreationFailure == null) receiver.DatabaseFault = null;
             receiver.Finished = true;
             _bus.PublishAcquisitionStopped();
         }
@@ -182,8 +189,11 @@ public sealed class AcquisitionEngine
     public async Task RetryAsync()
     {
         var receiver = _current;
-        if (await _session.RetryAsync().ConfigureAwait(false) != null)
+        if (await _session.RetryAsync().ConfigureAwait(false) is { } id)
+        {
             await StopAsync(receiver).ConfigureAwait(false);
+            Trace.TraceInformation($"重试保存完成，会话 {id}");
+        }
     }
 
     private void OnFault(Exception error, long generation)
@@ -281,6 +291,7 @@ public sealed class AcquisitionEngine
         {
             Connected = connected;
             if (connected) ConnectionFault = null;
+            Trace.TraceInformation($"连接状态: {(connected ? "已连接" : "已断开")} {Endpoint(device.Config)}");
             owner.UpdateState();
         }
 
@@ -295,7 +306,7 @@ public sealed class AcquisitionEngine
 
         public void DatabaseFailed(Exception error)
         {
-            var failure = AtProgress(AcquisitionFaultSource.Database, error.Message, owner.SaveState.SessionId);
+            var failure = AtProgress(AcquisitionFaultSource.Database, error.Message, owner.SaveState.SessionId ?? "创建数据库会话");
             Interlocked.CompareExchange(ref DatabaseFault, failure, null);
         }
 
@@ -309,6 +320,7 @@ public sealed class AcquisitionEngine
         private void SegmentChanged(object? sender, bool started)
         {
             if (started) _segment++;
+            else _queue.EndSegment(_segment);
             _insideSegment = started;
             owner._bus.SetReceivingSegment(started ? _segment : 0);
         }
@@ -365,71 +377,104 @@ public sealed class AcquisitionEngine
 
         private async Task ConsumeAsync()
         {
-            bool recorderFailed = false;
             DateTime? latestHostReading = null;
             long segment = 0, offset = 0, segmentStart = 0;
-            await foreach (var block in _queue.ReadAllAsync().ConfigureAwait(false))
+            ReceivedBlock current = default;
+            bool failed = false;
+            try
             {
-                if (recorderFailed) continue;
-                if (block.Segment != segment)
+                await foreach (var block in _queue.ReadAllAsync().ConfigureAwait(false))
                 {
-                    _parser.Reset();
-                    segment = block.Segment;
-                    owner._bus.ReadingSegment = segment;
-                    segmentStart = offset;
-                }
-                offset += block.Data.Length;
-                if (recorder != null)
-                {
-                    try { await recorder.AppendAsync(block).ConfigureAwait(false); }
-                    catch (Exception ex)
+                    if (failed) continue;
+                    if (block.Sequence == 0)
                     {
-                        recorderFailed = true;
-                        FailReceive(AcquisitionFaultSource.Recording, ex.Message, block,
-                            offset - block.Data.Length, recorder.Location);
+                        FinishSegment();
                         continue;
                     }
-                }
-                if (Faulted) continue;
-                var data = block.Bytes;
-                try
-                {
-                    _parser.Feed(data, 0, data.Length, block.ReceivedAtUtc);
-                    while (!Faulted && _parser.TryParse(out var reading))
+                    current = block;
+                    if (block.Segment != segment)
                     {
-                        if (reading == null) continue;
-                        var raw = _adapter.Process(reading);
-                        if (!owner._bus.TryPublishAcquisitionReading(raw)) break;
-                        if (_parser is not Ctmbs3X2000Parser && (latestHostReading == null || raw.TimestampUtc > latestHostReading))
-                            latestHostReading = raw.TimestampUtc;
-                        Interlocked.Exchange(ref _lastAcceptedEnd, segmentStart + _parser.ConsumedBytes);
-                        var display = raw;
-                        try { display = owner._display.Apply(_corrector, raw, _units); }
-                        catch (Exception ex) { Diagnose("改正未应用，原始数据已保留: " + ex.Message); }
-                        owner._bus.PublishProcessedReading(display);
+                        FinishSegment();
+                        segment = block.Segment;
+                        owner._bus.ReadingSegment = segment;
+                        segmentStart = offset;
                     }
-                    if (_parser is IParserDiagnostics diagnostics)
+                    if (recorder != null)
                     {
-                        long rejected = diagnostics.RejectedFrameCount - _rejected;
-                        _rejected = diagnostics.RejectedFrameCount;
-                        Interlocked.Add(ref _errors, rejected);
-                        if (rejected > 0 && diagnostics.LastError != null) Diagnose(diagnostics.LastError);
+                        try { await recorder.AppendAsync(block).ConfigureAwait(false); }
+                        catch (Exception ex)
+                        {
+                            // 设备被拔掉时，连路径查询也可能失败，不能盖住首次写入错误。
+                            string location;
+                            try { location = recorder.Location; }
+                            catch (Exception pathError) { location = $"路径不可用（{pathError.Message}）"; }
+                            FailReceive(AcquisitionFaultSource.Recording, ex.Message, block, offset, location);
+                            failed = true;
+                            continue;
+                        }
                     }
+                    offset += block.Data.Length;
+                    if (!Faulted) Parse(block, segmentStart, ref latestHostReading);
                 }
-                catch (Exception ex)
-                {
-                    Interlocked.Increment(ref _errors);
-                    _parser.Reset();
-                    segmentStart = offset;
-                    Diagnose("接收解析失败，已重置解析器: " + ex.Message);
-                }
-                if (owner.HasDiagnostics)
-                    _preview.Append(data, owner._display.Hex, (_parser as IParserDiagnostics)?.Records);
-                owner.UpdateDiagnostics();
+                if (!failed) FinishSegment();
             }
-            _parser.Reset();
-            if (latestHostReading.HasValue) owner._session.IncludeReadingTime(latestHostReading.Value);
-            LogUnaccepted();
+            catch (Exception ex)
+            {
+                // 未预料的解析、段尾处理或诊断异常不能让停止流程永久等待一个失败的任务。
+                Interlocked.Increment(ref _errors);
+                FailReceive(AcquisitionFaultSource.Processing, ex.Message, current,
+                    Math.Max(0, offset - current.Data.Length), "解析与诊断");
+                await foreach (var _ in _queue.ReadAllAsync().ConfigureAwait(false)) { }
+            }
+            finally
+            {
+                if (latestHostReading.HasValue) owner._session.IncludeReadingTime(latestHostReading.Value);
+                LogUnaccepted();
+            }
+
+            void FinishSegment()
+            {
+                if (segment == 0) return;
+                long remaining = offset - segmentStart - _parser.ConsumedBytes;
+                // 数据库故障后没有交给解析器的字节单独计入未接纳量，不能误报为残帧。
+                if (!Faulted && remaining > 0)
+                {
+                    _preview.IncompleteFrame(segment, remaining);
+                    Interlocked.Increment(ref _errors);
+                    owner.UpdateDiagnostics();
+                }
+                _parser.Reset();
+                segment = 0;
+            }
+        }
+
+        private void Parse(ReceivedBlock block, long segmentStart, ref DateTime? latestHostReading)
+        {
+            var data = block.Bytes;
+            _parser.Feed(data, 0, data.Length, block.ReceivedAtUtc);
+            while (!Faulted && _parser.TryParse(out var reading))
+            {
+                if (reading == null) continue;
+                var raw = _adapter.Process(reading);
+                if (!owner._bus.TryPublishAcquisitionReading(raw)) break;
+                if (_parser is not Ctmbs3X2000Parser && (latestHostReading == null || raw.TimestampUtc > latestHostReading))
+                    latestHostReading = raw.TimestampUtc;
+                Interlocked.Exchange(ref _lastAcceptedEnd, segmentStart + _parser.ConsumedBytes);
+                var display = raw;
+                try { display = owner._display.Apply(_corrector, raw, _units); }
+                catch (Exception ex) { Diagnose("改正未应用，原始数据已保留: " + ex.Message); }
+                owner._bus.PublishProcessedReading(display);
+            }
+            if (_parser is IParserDiagnostics diagnostics)
+            {
+                long rejected = diagnostics.RejectedFrameCount - _rejected;
+                _rejected = diagnostics.RejectedFrameCount;
+                Interlocked.Add(ref _errors, rejected);
+                if (rejected > 0 && diagnostics.LastError != null) Diagnose(diagnostics.LastError);
+            }
+            if (owner.HasDiagnostics)
+                _preview.Append(data, owner._display.Hex, (_parser as IParserDiagnostics)?.Records);
+            owner.UpdateDiagnostics();
         }
 
         // 普通订阅者返回后才有准确的最后一帧位置。不要在刚断开、积压还未排空时估算。

@@ -664,6 +664,8 @@ public class StorageFaultAcquisitionTests
         Assert.Null(fixture.Sessions.ActiveSessionId);
         Assert.Null(fixture.Sessions.StorageError);
         Assert.Null(fixture.Engine.SaveState.Failure);
+        Assert.Equal(AcquisitionFaultSource.Database, fixture.Engine.DatabaseFault?.Source);
+        Assert.Null(fixture.Engine.ConnectionFault);
         await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
         Assert.Empty(await fixture.Storage.GetSessionsAsync());
     });

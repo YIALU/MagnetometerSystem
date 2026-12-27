@@ -217,6 +217,8 @@ public partial class ConnectionViewModel : ObservableObject
     }
 
     [ObservableProperty] private bool _isStoppedUnsaved;
+    [ObservableProperty] private string? _unacceptedNotice;
+    private string? _startError;
 
     partial void OnShowHexChanged(bool value) => UpdateDisplay();
     partial void OnIsOrthogonalityCorrectionEnabledChanged(bool value) => UpdateDisplay();
@@ -247,6 +249,7 @@ public partial class ConnectionViewModel : ObservableObject
             };
             ReceivedByteCount = ParsedReadingCount = ParseErrorCount = DroppedParseRecords = 0;
             LastError = "";
+            UnacceptedNotice = _startError = null;
             _lastDiagnostic = null;
             ShowHex = ProtocolConfig.Category == ProtocolCategory.Binary;
             UpdateDisplay();
@@ -260,7 +263,11 @@ public partial class ConnectionViewModel : ObservableObject
         {
             ShowStopError(ex);
         }
-        catch (Exception ex) { ReportError("连接失败: " + DatabaseErrorText.Describe(ex)); }
+        catch (Exception ex)
+        {
+            _startError = "连接失败: " + DatabaseErrorText.Describe(ex);
+            ReportError(_startError);
+        }
         finally { IsConnecting = false; }
     }
 
@@ -273,7 +280,7 @@ public partial class ConnectionViewModel : ObservableObject
         }
         var save = _engine.SaveState;
         ReportError("停止时保存没有完成，数据仍保留，可点“重试写入”: "
-            + (save.WriteError ?? DatabaseErrorText.Describe(save.Failure ?? error)));
+            + (save.WriteError ?? DatabaseErrorText.Describe(save.Failure ?? error)) + UnacceptedNotice);
     }
 
     public async Task StopAcquisitionAsync()
@@ -287,6 +294,8 @@ public partial class ConnectionViewModel : ObservableObject
     {
         AcquisitionFaultSource.Recording =>
             $"原始报文写入失败，已停止接收。{fault.Location}，第 {fault.Segment} 段，第 {fault.BlockSequence} 块，字节位置 {fault.ByteOffset}。{fault.Reason}",
+        AcquisitionFaultSource.Processing =>
+            $"接收处理失败，已停止接收。第 {fault.Segment} 段，第 {fault.BlockSequence} 块。{fault.Reason}",
         AcquisitionFaultSource.ReceiveBacklog =>
             $"{fault.Reason}，第 {fault.BlockSequence} 块起未入队，已停止接收。",
         _ => null
@@ -296,9 +305,15 @@ public partial class ConnectionViewModel : ObservableObject
     {
         var receiveError = ReceiveFailure(_engine.ReceiveFault);
         bool wasAcquiring = IsAcquiring;
-        IsConnected = _engine.IsConnected;
+        // 连接时先进入采集，停止时最后退出，避免各属性通知之间插入一条虚假的断开事件。
+        var active = _engine.IsActive;
+        if (active) IsAcquiring = true;
         IsStoppedUnsaved = _engine.IsStoppedUnsaved;
-        IsAcquiring = _engine.IsActive;
+        IsConnected = _engine.IsConnected;
+        if (!active) IsAcquiring = false;
+        var missing = _engine.UnacceptedBytes;
+        UnacceptedNotice = missing > 0 && (_engine.DatabaseFault != null || receiveError == null)
+            ? $" 另有 {missing:N0} 字节未形成已接纳的读数，没有保存。" : null;
         if (!IsAcquiring || IsStoppedUnsaved) FlushReceiveStatus();
         if (!IsAcquiring)
         {
@@ -308,13 +323,14 @@ public partial class ConnectionViewModel : ObservableObject
                 Serilog.Log.Information("已断开: 收到 {ReceivedBytes} 字节，接纳 {Accepted} 条，已提交 {Saved} 条，解析错误 {Errors} 处",
                     ReceivedByteCount, saved.Accepted, saved.Saved, ParseErrorCount);
             }
-            LastError = receiveError ?? _engine.LastDiagnostic ?? "";
-            StatusMessage = receiveError ?? "已断开 · 会话已保存";
+            LastError = _startError ?? receiveError ?? _engine.LastDiagnostic ?? "";
+            StatusMessage = _startError ?? receiveError ?? (UnacceptedNotice == null
+                ? "已断开 · 会话已保存" : "已断开 · 已接纳的读数已保存。" + UnacceptedNotice);
         }
         else if (_engine.StopError is { } stop)
             ShowStopError(stop);
         else if (_engine.SaveState.Failure is { } fault)
-            ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + DatabaseErrorText.Describe(fault));
+            ReportError("保存失败，采集已停止接收，已接纳的读数保留待重试: " + DatabaseErrorText.Describe(fault) + UnacceptedNotice);
         else if (receiveError != null) ReportError(receiveError);
         else StatusMessage = IsStoppedUnsaved ? "正在保存尾批数据..." :
             IsConnected ? "已连接 · 原始数据自动保存" : "连接中断 · 停止后可结束当前会话";

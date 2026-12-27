@@ -37,6 +37,7 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
     private long _bytes;
     private bool _stopping;
     private ReceivedBlock? _inFlight;
+    private bool _hasSegmentData;
 
     public bool Enqueue(ReceivedBlock block)
     {
@@ -63,8 +64,21 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
                 return true;
             }
             if (!_blocks.Writer.TryWrite(block)) return false;
+            _hasSegmentData = true;
             _bytes += cost;
             return true;
+        }
+    }
+
+    // 段尾跟在最后一个已入队的块后面，序号 0 只供队列内部使用。空段不占位置，
+    // 每个数据块至多带一个标记，所需的通道槽已计入每块固定开销。移交的尾块随队列结束收尾。
+    public void EndSegment(long segment)
+    {
+        lock (_gate)
+        {
+            if (!_hasSegmentData || _inFlight != null) return;
+            _hasSegmentData = false;
+            _blocks.Writer.TryWrite(new ReceivedBlock(0, segment, default, []));
         }
     }
 
@@ -84,10 +98,13 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
     {
         await foreach (var block in _blocks.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            lock (_gate)
+            if (block.Sequence != 0)
             {
-                _bytes -= block.Data.Length + BlockOverhead;
-                Monitor.Pulse(_gate);
+                lock (_gate)
+                {
+                    _bytes -= block.Data.Length + BlockOverhead;
+                    Monitor.Pulse(_gate);
+                }
             }
             yield return block;
         }

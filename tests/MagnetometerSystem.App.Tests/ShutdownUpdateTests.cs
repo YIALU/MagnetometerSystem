@@ -130,6 +130,46 @@ public class ShutdownUpdateTests
     });
 
     [Fact]
+    public Task DatabaseFailureNoticeSurvivesRetryUntilANewConnectionStarts() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var main = fixture.Main;
+        var notice = Assert.IsType<TextBlock>(fixture.Window.FindName("UnacceptedNotice"));
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Equal(Visibility.Collapsed, notice.Visibility);
+        using var db = new SqliteConnection($"Data Source={fixture.DatabasePath}");
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;";
+        command.ExecuteNonQuery();
+        try
+        {
+            fixture.Connection.DisconnectFrame = "4,5,6\n";
+            fixture.Connection.Feed("1,2,3\n");
+            await WaitForAsync(() => main.HasStorageError && main.ConnectionVM.StatusMessage.Contains("停止时保存没有完成"));
+            await WpfTestHost.PumpAsync();
+            Assert.Equal(Visibility.Visible, notice.Visibility);
+            Assert.Contains("6 字节", notice.Text);
+            Assert.Contains("没有保存", notice.Text);
+        }
+        finally
+        {
+            command.CommandText = "DROP TRIGGER refuse;";
+            command.ExecuteNonQuery();
+        }
+        await main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.False(main.HasStorageError);
+        Assert.Equal(Visibility.Visible, notice.Visibility);
+        Assert.Contains("6 字节", notice.Text);
+        Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Equal(Visibility.Collapsed, notice.Visibility);
+    });
+
+    [Fact]
     public Task ActualSqliteWriteFailurePreventsInstallerAndPreservesSessionForRetry() => WpfTestHost.RunAsync(async () =>
     {
         await using var fixture = await Fixture.CreateAsync();
