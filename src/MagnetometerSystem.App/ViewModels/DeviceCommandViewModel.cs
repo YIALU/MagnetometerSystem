@@ -95,7 +95,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private long _shownAttempt;     // 界面上的写出结果、字节数和应答属于哪次尝试
     private long _responseAttempt;  // 正在等待（或刚结束等待）应答的是哪次尝试
     private readonly List<UnansweredCommand> _unanswered = [];
-    private readonly List<byte> _lateBuffer = [];
+    private readonly List<byte> _lateBuffer = []; // 收到但还没有算给任何命令的数据；跨过发送和超时保留，归属不取决于怎样分包
     private long _connectionVersion;
     private long _pendingSentTicks;
     private string? _pendingCommandName;
@@ -737,7 +737,8 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 _pendingCommandName = name;
                 _pendingSentTicks = Stopwatch.GetTimestamp();
                 _responseBuffer.Clear();
-                _lateBuffer.Clear();
+                // 没有命令欠应答时不需要之前的数据；这次没有配置应答时，之后收到的也分不清是谁的。
+                if (_unanswered.Count == 0 || PendingReply is null) _lateBuffer.Clear();
             }
             ShowAttempt(attempt, "正在写出...", expected is null && !isCtmbs
                 ? "等待接收（未配置响应匹配，不能确认执行结果）" : "等待协议响应");
@@ -803,24 +804,34 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private void RememberUnanswered()
     {
         if (_pendingConnection is null) return;
-        var reply = _pendingCtmbs ? CtmbsAck : _expectedResponse;
-        if (reply is { Length: > 0 })
-            _unanswered.Add(new(_pendingCommandName ?? "", reply, Stopwatch.GetTimestamp() + (long)(LateReplyWindow.TotalSeconds * Stopwatch.Frequency)));
-        _lateBuffer.Clear();
+        if (PendingReply is not { } reply) return;
+        _unanswered.Add(new(_pendingCommandName ?? "", reply, Stopwatch.GetTimestamp() + (long)(LateReplyWindow.TotalSeconds * Stopwatch.Frequency)));
+        TakeLateReply(); // 等待期间可能已收全更早那条的应答
+    }
+
+    /// <summary>在 _responseGate 内使用：当前命令期待的应答；没有配置时为 null。</summary>
+    private byte[]? PendingReply => _pendingCtmbs ? CtmbsAck : _expectedResponse is { Length: > 0 } ? _expectedResponse : null;
+
+    private void KeepReceived(byte[] data)
+    {
+        _lateBuffer.AddRange(data);
+        if (_lateBuffer.Count > 65536) _lateBuffer.RemoveRange(0, _lateBuffer.Count - 65536);
     }
 
     /// <summary>
-    /// 在 _responseGate 内调用：收到的 <paramref name="reply"/> 可能属于之前超时的命令、因而不能算给当前命令时，返回那条命令的名称。
+    /// 在 _responseGate 内调用：当前命令收到的 <paramref name="reply"/> 可能属于之前超时的命令、因而不能算给当前命令时，返回那条命令的名称。
     /// 应答的个数足够两边各一个时没有疑问。应答用掉之后仍欠一个，由当前命令接着等，期限不延长。
     /// </summary>
-    private string? TakeEarlierClaim(ReadOnlySpan<byte> received, byte[] reply)
+    private string? TakeEarlierClaim(byte[] reply)
     {
+        int count = 0, end = 0;
+        ReadOnlySpan<byte> received = _lateBuffer.ToArray();
+        for (int at; (at = received[end..].IndexOf(reply)) >= 0; count++) end += at + reply.Length;
+        _lateBuffer.RemoveRange(0, end); // 已算给当前命令，不能再算给别的命令
         _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
         var claims = _unanswered.Where(u => Alike(u.Reply, reply)).ToArray();
         if (claims.Length == 0) return null;
         foreach (var claim in claims) _unanswered.Remove(claim);
-        int count = 0;
-        for (int at; (at = received.IndexOf(reply)) >= 0; received = received[(at + reply.Length)..]) count++;
         if (count > claims.Length) return null;
         _unanswered.AddRange(claims.Skip(count));
         _unanswered.Add(new(_pendingCommandName ?? "", reply, claims[^1].Deadline));
@@ -831,15 +842,13 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private static bool Alike(byte[] a, byte[] b) => a.AsSpan().IndexOf(b) >= 0 || b.AsSpan().IndexOf(a) >= 0;
 
     /// <summary>
-    /// 在 _responseGate 内调用：收到的数据是否为之前超时的命令迟到的应答；是则返回命令名称。一次可能收到几条命令的应答，全部核销。
+    /// 在 _responseGate 内调用：还没有归属的数据里是否有之前超时的命令迟到的应答；有则返回命令名称。一次可能收到几条命令的应答，全部核销。
     /// 正在等待的命令期待 <paramref name="pending"/>：与它分不清的应答留给 <see cref="TakeEarlierClaim"/> 判断。
     /// </summary>
-    private string? TakeLateReply(byte[] data, byte[]? pending = null)
+    private string? TakeLateReply(byte[]? pending = null)
     {
         _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
         if (_unanswered.Count == 0) return null;
-        _lateBuffer.AddRange(data);
-        if (_lateBuffer.Count > 65536) _lateBuffer.RemoveRange(0, _lateBuffer.Count - 65536);
         var names = new List<string>();
         while (true)
         {
@@ -848,7 +857,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 .Where(m => m.At >= 0).OrderBy(m => m.At).FirstOrDefault();
             if (command is null) break;
             _unanswered.Remove(command);
-            _lateBuffer.RemoveRange(0, at + command.Reply.Length);
+            _lateBuffer.RemoveRange(at, command.Reply.Length); // 前面可能还有当前命令的应答，留着
             names.Add(command.Name);
         }
         return names.Count == 0 ? null : string.Join("、", names.Distinct());
@@ -1177,14 +1186,18 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 }
                 command = _pendingCommandName;
                 // 当前命令没有配置应答时，收到的内容也可能是它的，不核销。
-                var lateReply = (_pendingCtmbs ? CtmbsAck : _expectedResponse) is { Length: > 0 } pendingReply ? TakeLateReply(data, pendingReply) : null;
+                string? lateReply = null;
+                if (PendingReply is { } pendingReply)
+                {
+                    KeepReceived(data);
+                    lateReply = TakeLateReply(pendingReply);
+                }
                 if (acknowledged || matched || realtimeReceived)
                 {
                     _pendingConnection = null;
                     _pendingRealtimeParser = null;
-                    _lateBuffer.Clear(); // 里面有当前命令的应答，不能再算给之前的命令
                     var reply = acknowledged ? "设备 ACK" : "匹配响应";
-                    var earlier = realtimeReceived ? null : TakeEarlierClaim(received, acknowledged ? CtmbsAck : _expectedResponse!);
+                    var earlier = realtimeReceived ? null : TakeEarlierClaim(acknowledged ? CtmbsAck : _expectedResponse!);
                     var message = realtimeReceived ? "已收到实时帧；推送已到达，不能据此归因于本次命令"
                         : earlier is not null ? $"收到{reply}，但之前的“{earlier}”超时后仍可能应答，不能确定属于哪一条；执行结果未确认"
                         : acknowledged ? "收到设备 ACK；执行结果以设备协议为准"
@@ -1210,9 +1223,10 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     result = _expectedResponse is { Length: > 0 } || _pendingCtmbs ? "尚未匹配应答" : "未配置预期应答";
                 }
             }
-            else if (_pendingConnection is null && TakeLateReply(data) is { } late)
+            else if (_pendingConnection is null && _unanswered.Count > 0)
             {
-                (command, result, level) = (late, LateReplyNote, "warn");
+                KeepReceived(data);
+                if (TakeLateReply() is { } late) (command, result, level) = (late, LateReplyNote, "warn");
             }
         }
         // 直接进缓冲区（线程安全），UI 由 _logFlushTimer 节拍刷新
