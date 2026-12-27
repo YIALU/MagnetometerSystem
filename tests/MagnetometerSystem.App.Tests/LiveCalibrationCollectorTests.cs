@@ -213,6 +213,21 @@ public class LiveCalibrationCollectorTests : IDisposable
         Assert.StartsWith("3,", rows[4]);
     }
 
+    /// <summary>方向互相抵消时指导不提示“可以记录”，但只作提示，用户仍可以手动记录。</summary>
+    [Fact]
+    public async Task ManualPointCanStillBeRecordedWhenTheGuideSeesOppositeDirections()
+    {
+        await StartAsync([0, 1, 2], manual: true, channels: 3);
+        for (int i = 0; i < 10; i++) Publish(0, i < 5 ? -100 : 101, 0);
+        Assert.True(_bus.ManualOrthoState.HasEnoughBuffer);
+
+        var point = _collector.RecordPoint()!;
+
+        Assert.Null(point.Error);
+        Assert.Equal([0d, .5, 0], point.Sample);
+        Assert.Equal(1, _samples.Count);
+    }
+
     [Fact]
     public async Task ManualPointNeverMixesReadingsFromThePreviousPose()
     {

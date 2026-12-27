@@ -8,7 +8,7 @@ namespace MagnetometerSystem.Core.Protocol;
 
 public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
 {
-    /// <summary>单行上限，不含行尾的分行字节。</summary>
+    /// <summary>单行正文的上限；行尾不算在内，因此用 LF、CR 还是 CRLF 结束没有区别。</summary>
     private const int MaxLineLength = 131072;
     /// <summary>调用方一直不取数时，未处理数据的上限；正常每次收包后都会取尽，只剩不足一行。</summary>
     private const int MaxPendingBytes = 32 * MaxLineLength;
@@ -70,7 +70,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
                 continue;
             }
             // 行尾未到时按已收到的长度判断，与整行一次收到时的结论相同，因此结果不受拆块方式影响。
-            if ((end < 0 ? _ringBuffer.Count : end) > MaxLineLength)
+            if (BodyLength(end) > MaxLineLength)
             {
                 RejectOversizedLine(end);
                 continue;
@@ -110,6 +110,18 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             reading = new MagnetometerReading { Timestamp = _clock.Now, ChannelValues = values };
             return true;
         }
+    }
+
+    /// <summary>
+    /// 当前行已收到的正文长度，<paramref name="end"/> 为行尾位置，未到时为负。CRLF 的另一个字节不算正文：
+    /// 按 LF 分行时是末尾的 CR（LF 可能在下一包，此时末尾的 CR 也先不计），按 CR 分行时是上一行留下的开头的 LF。
+    /// </summary>
+    private int BodyLength(int end)
+    {
+        int length = end < 0 ? _ringBuffer.Count : end;
+        if (length == 0) return 0;
+        bool paired = _lineEnd == '\n' ? _ringBuffer.Peek(length - 1) == '\r' : _ringBuffer.Peek(0) == '\n';
+        return paired ? length - 1 : length;
     }
 
     /// <summary>

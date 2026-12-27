@@ -52,6 +52,9 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 - `MultiPlatformUpdateServiceTests`：真实更新解析、下载与文件校验调用链，使用隔离 HttpMessageHandler 和临时目录验证双平台版本不同步、单平台失败、指定平台、同版本镜像切换、取消和坏校验；不是外网下载证据。`UpdateSourceUiTests` 使用真实临时 SQLite 和 WPF 控件验证平台偏好持久化、下载选择、两项目链接；真实安装升级仍需人工验收。
 - `CtmbsAcquisitionFlowTests`：真实 TCP 夹入状态/参数响应、坏长度头和合法推送，仅合法测量入库与绘图。`VariableLengthSegmentParserTests` 覆盖保留区、未映射尾部、动态校验和帧尾；`ZdzUnitAxesTests` / `UnitWorkflowTests` 覆盖各单位轴范围、回放单位、计算单位及非法来源。
 - 界面重设计后新增（见 [交接](ui-redesign/交接.md)）：`NativeWorkspace…` 打开真实主窗口，切换全部页面、校正页三个页签和向导四步并断言无绑定错误；`DisconnectKeepsLastCurveVisible…` 经真实 TCP 连接 → 收帧 → 断开，验证未启用校正时曲线也有数据、断开后空状态不遮住曲线；`RawFramesDockShowsPerFrameResults…` 经真实 TCP 发送噪声、正确帧和坏校验帧，验证“原始报文”逐帧记录（通过 / XOR 校验失败及两个值 / 重新同步丢弃字节）和“收发”行；`DraggingOnPlot…` 验证拖动选区间、区间统计使用原始值、十字准线读数；`CalibrationWizardTests` 用总线读数走完正交度向导采集 → 计算 → 保存 → 配置库，覆盖手动 48 点的记录 / 撤销 / 清空 / 链路条记录，并用一个确定性用例防止校正采集在接收锁内同步等待界面线程（该用例在旧写法下会超时）；`AnalysisViewModelTests` 用真实临时 SQLite 的 65 分钟会话验证分块边界去重、原始值优先、闭区间时间段、空段 / 非法段提示、CSV 转义与精度、按块取消；`DialogRenderTests` 逐个打开六个对话框并检查绑定。`ProtocolFlowTests` 的两个命令用例同时断言结构化收发记录。Core 的 `ParseRecordLogTests` 覆盖三类解析器的逐帧记录、合并与有界缓冲。
+- `ReadingOrderTests` / `LargeSessionPagingTests` / `SavedSessionConsistencyTests`：真实临时 SQLite 中同一毫秒、不同时区偏移和新旧格式混合的读数，查询、分页、改正结果和 CSV 顺序一致；60 万条会话分页期间实时保存不受影响，用时写入测试输出；读取途中会话被另一实例删除时各入口中止；会话仍在增长时改正与导出用同一批读数，三种结果分别提示。
+- `ChartSourceSwitchTests`：换数据源后首帧前不显示上一次的最新值和统计；`LiveChainContinuityTests` 验证自动重连时保留。
+- `SimulatorScriptTests`：运行 `tools/serial_simulator` 的 Python 测试（替身串口），核对正常结束和各种串口异常的退出码；没有 Python 时跳过。
 - `AnalysisPerformanceTests`：只在设置 `MAGNETOMETER_TEST_PERF=1` 时运行，生成约百万条读数的临时库并记录分析耗时与内存（结果见下方记录），默认跳过。
 
 这些条目表示测试代码的覆盖范围。最近一次完整运行结果见下面的日期记录；实体串口、真实设备 ACK/执行结果与长时间稳定性，在没有对应运行记录时一律视为未验证。

@@ -79,7 +79,7 @@ python tools\serial_simulator\serial_simulator.py --list
 python tools\serial_simulator\serial_simulator.py --headless --port COM1 --protocol 7 --rate 200 --seconds 10 --noise 5 --bad 5 --truncate 5 --split
 ```
 
-`--protocol` 可以是 `--list` 列出的序号、名称片段或 JSON 文件路径。无窗口运行中发送被停止（例如表头没能完整写出）时立即结束，退出码为 1。`--seed` 用来固定随机序列，`--batch` 和 `--echo` 的作用与窗口中对应的设置相同。
+`--protocol` 可以是 `--list` 列出的序号、名称片段或 JSON 文件路径。无窗口运行中发送被停止（例如表头没能完整写出）或串口出错（例如设备被拔出）时立即结束，退出码为 1；到时间或按 Ctrl+C 正常结束时为 0。`--seed` 用来固定随机序列，`--batch` 和 `--echo` 的作用与窗口中对应的设置相同。
 
 ## 局限
 

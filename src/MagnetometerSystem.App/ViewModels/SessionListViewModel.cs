@@ -212,7 +212,7 @@ public partial class SessionListViewModel : ObservableObject
         SessionsView = CollectionViewSource.GetDefaultView(Sessions);
         SessionsView.Filter = FilterSession;
         SessionsView.SortDescriptions.Add(
-            new SortDescription(nameof(SessionInfo.StartedAt), ListSortDirection.Descending));
+            new SortDescription(nameof(SessionInfo.StartedAtUtc), ListSortDirection.Descending));
         Sessions.CollectionChanged += (_, _) => OnPropertyChanged(nameof(EmptyListHint));
 
         // 订阅采集事件。
@@ -807,22 +807,26 @@ public partial class SessionListViewModel : ObservableObject
             var count = await CorrectAndExportAsync(session, snapshot, csvPath);
             if (count == 0)
             {
-                MessageBox.Show("会话中没有数据。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                _dialogs.Notify("会话中没有数据，没有生成改正结果和 CSV 文件。", "提示");
                 return;
             }
 
             CorrectionProgress = 100;
-            MessageBox.Show(
+            _dialogs.Notify(
                 $"校正完成！\n处理 {count} 条数据。\n" +
                 $"• 数据库：已保存到 corrected_readings 表\n" +
                 $"• 文件：{csvPath}",
-                "成功",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+                "成功");
+        }
+        catch (CorrectionExportException ex)
+        {
+            Serilog.Log.Warning(ex, "改正结果已保存，导出 CSV 失败");
+            _dialogs.Notify($"{ex.Message}\n可在“导出”中选择这个改正版本重新导出，不必重新生成；如果会话之后又保存了新读数，请重新生成。", "改正已保存，导出失败");
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"批量校正失败: {DatabaseErrorText.Describe(ex)}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            Serilog.Log.Warning(ex, "生成改正结果失败");
+            _dialogs.Notify($"生成改正结果失败，没有导出 CSV 文件：{DatabaseErrorText.Describe(ex)}", "错误");
         }
         finally
         {
@@ -830,7 +834,14 @@ public partial class SessionListViewModel : ObservableObject
         }
     }
 
-    /// <summary>读取原始读数、应用校正、保存结果并导出 CSV；返回处理的条数，会话没有数据时为 0 且不写文件。</summary>
+    /// <summary>改正结果已保存，只有随后的 CSV 导出失败。</summary>
+    internal sealed class CorrectionExportException(int count, Exception inner)
+        : Exception($"改正结果已保存（{count:N0} 条），但导出 CSV 失败：{DatabaseErrorText.Describe(inner)}", inner);
+
+    /// <summary>
+    /// 读取原始读数、应用校正、保存结果并导出 CSV；返回处理的条数，会话没有数据时为 0 且不写文件。
+    /// 改正和导出用同一批读数，期间新采集的不包含在内。结果已保存而导出失败时抛出 <see cref="CorrectionExportException"/>。
+    /// </summary>
     internal async Task<int> CorrectAndExportAsync(SessionInfo session, OrthogonalityCorrectionSnapshot snapshot, string csvPath)
     {
         // SQLite 的异步方法实际同步执行，读取和导出都放到后台。
@@ -849,13 +860,18 @@ public partial class SessionListViewModel : ObservableObject
                 SelectedCorrectionVersion = AvailableCorrectionVersions.FirstOrDefault(v => v.Id == snapshot.VersionId);
         }
 
-        await Task.Run(() => _dataExporter.ExportAsync(session.Id, csvPath, new ExportOptions
+        try
         {
-            Source = ExportDataSource.Corrected,
-            CorrectionProfileId = snapshot.VersionId,
-            IncludeUnits = true,
-            IncludeCalibratedData = true
-        }));
+            await Task.Run(() => _dataExporter.ExportAsync(session.Id, csvPath, new ExportOptions
+            {
+                Source = ExportDataSource.Corrected,
+                CorrectionProfileId = snapshot.VersionId,
+                Readings = readings,
+                IncludeUnits = true,
+                IncludeCalibratedData = true
+            }));
+        }
+        catch (Exception ex) { throw new CorrectionExportException(correctedReadings.Count, ex); }
         return correctedReadings.Count;
     }
 

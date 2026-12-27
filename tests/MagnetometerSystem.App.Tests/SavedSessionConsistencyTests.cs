@@ -198,6 +198,43 @@ public class SavedSessionConsistencyTests
         Assert.Equal(3, (await f.Storage.GetCorrectedReadingsAsync(session.Id, Correction.VersionId)).Count);
     });
 
+    /// <summary>从界面命令走一遍：成功、只有导出失败、生成失败，三种结果分别说明。</summary>
+    [Theory]
+    [InlineData("success", "成功", "校正完成")]
+    [InlineData("export", "改正已保存，导出失败", "磁盘空间不足")]
+    [InlineData("generate", "错误", "生成改正结果失败，没有导出 CSV 文件")]
+    public Task CorrectionCommandReportsWhichPartFailed(string outcome, string title, string message) => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var session = await f.CreateSessionAsync(3);
+        var path = f.File("command.csv");
+        var dialogs = new FakeDialogService { ConfirmAnswer = true, SaveFilePath = path };
+        // 选好保存位置后，会话在读取前被另一个窗口删除。
+        IDataStorageService storage = outcome == "generate" ? new DeletedBeforeReading(f.Storage, () => f.DeleteElsewhereAsync(session.Id)) : f.Storage;
+        var vm = f.Sessions(storage, outcome == "export" ? new FailingExporter() : null, dialogs);
+        vm.SelectedCorrectionProfile = new OrthogonalityParams { Name = "参数", Unit = "nT", Offset = [1, 0, 0] };
+        vm.FirstCorrectionChannels = "0,1,2";
+
+        await vm.ApplyBatchCorrectionCommand.ExecuteAsync(session);
+
+        var shown = Assert.Single(dialogs.Notifications);
+        Assert.Equal(title, shown.Title);
+        Assert.Contains(message, shown.Message);
+        Assert.Equal(outcome == "export", shown.Message.Contains("不必重新生成"));
+        Assert.Equal(outcome == "success", File.Exists(path));
+        Assert.Equal(outcome == "generate" ? 0 : 1, (await f.Storage.GetCorrectionVersionIdsAsync(session.Id)).Count);
+        Assert.False(vm.IsCorrecting);
+    });
+
+    private sealed class DeletedBeforeReading(IDataStorageService inner, Func<Task> delete) : StorageDecorator(inner)
+    {
+        public override async Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string sessionId, DateTime? startTime = null, DateTime? endTime = null)
+        {
+            await delete();
+            return await base.GetReadingsAsync(sessionId, startTime, endTime);
+        }
+    }
+
     // ---- 旧库的时间文本 ----
 
     [Fact]
