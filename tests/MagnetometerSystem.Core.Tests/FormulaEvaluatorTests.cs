@@ -281,7 +281,7 @@ public class FormulaEvaluatorTests
     [InlineData("CH0+CH1*2", 9)]
     [InlineData("((CH0))", 5)]
     [InlineData("pow((CH0+1),abs(-2))", 36)]
-    [InlineData("sqrt(pow(CH0,2)-pow(CH1,2)*4)", 3)]
+    [InlineData("sqrt(pow(CH0,2)+pow(CH1,2)*6)", 7)]
     [InlineData("pow(abs(-(CH0-CH1)),-(-2))", 9)]
     [InlineData("-(-(-CH0))", -5)]
     public void NestedFormulas_KeepTheirResults(string formula, double expected)
