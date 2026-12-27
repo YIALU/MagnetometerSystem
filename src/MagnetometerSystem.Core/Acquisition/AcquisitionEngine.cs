@@ -230,6 +230,9 @@ public sealed class AcquisitionEngine
         private Task _worker = Task.CompletedTask;
         private long _segment, _sequence, _bytes, _lastAcceptedEnd, _errors, _rejected;
         private ReceivedBlock? _arrival;
+        // 仅解析任务读写。接纳开关可能先于 OnFault 关闭，不能抢先设置自动停收使用的 Faulted。
+        private bool _refusedFrame;
+        private bool ParsingStopped => Faulted || _refusedFrame;
         private bool _insideSegment;
         private bool _disposed;
         private long _unaccepted;
@@ -416,7 +419,7 @@ public sealed class AcquisitionEngine
                         }
                     }
                     offset += block.Data.Length;
-                    if (!Faulted) Parse(block, segmentStart, ref latestHostReading);
+                    if (!ParsingStopped) Parse(block, segmentStart, ref latestHostReading);
                 }
                 if (!failed) FinishSegment();
             }
@@ -433,7 +436,7 @@ public sealed class AcquisitionEngine
                 if (latestHostReading.HasValue) owner._session.IncludeReadingTime(latestHostReading.Value);
                 // 排空已入队的部分、普通订阅者返回后才有准确的最后接纳位置。
                 // 此后若仅尾批保存失败，正常段尾的残帧不能再被算作故障停收损失。
-                if (Faulted || ReceiveFault != null)
+                if (ParsingStopped || ReceiveFault != null)
                 {
                     Interlocked.Exchange(ref _unaccepted, Math.Max(0, Bytes - _lastAcceptedEnd));
                     Trace.TraceError($"采集故障：收到 {Bytes} 字节，最后接纳帧之后有 {Unaccepted} 字节未接纳。");
@@ -446,7 +449,7 @@ public sealed class AcquisitionEngine
                 if (segment == 0) return;
                 long remaining = offset - segmentStart - _parser.IncompleteFrameOffset;
                 // 数据库故障后没有交给解析器的字节单独计入未接纳量，不能误报为残帧。
-                if (!Faulted && remaining > 0)
+                if (!ParsingStopped && remaining > 0)
                 {
                     _preview.IncompleteFrame(segment, remaining);
                     Interlocked.Increment(ref _errors);
@@ -465,7 +468,11 @@ public sealed class AcquisitionEngine
             {
                 if (reading == null) continue;
                 var raw = _adapter.Process(reading);
-                if (!owner._bus.TryPublishAcquisitionReading(raw)) break;
+                if (!owner._bus.TryPublishAcquisitionReading(raw))
+                {
+                    _refusedFrame = true;
+                    break;
+                }
                 if (_parser is not Ctmbs3X2000Parser && (latestHostReading == null || raw.TimestampUtc > latestHostReading))
                     latestHostReading = raw.TimestampUtc;
                 _lastAcceptedEnd = segmentStart + _parser.ConsumedBytes;
