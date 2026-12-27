@@ -331,7 +331,7 @@ public class ProtocolFlowTests
             vm.SetProtocolCommands(commands);
             vm.SelectedCommand = command;
             if (mnemonic == "dat") vm.CurrentParameters.Single(p => p.Definition.Key == "mode").Value = mode;
-            var values = vm.CurrentParameters.ToDictionary(p => p.Definition.Key, p => p.Value);
+            var values = vm.CurrentParameters.ToDictionary(p => p.Definition.Key, p => p.Value ?? "");
             var expected = Ctmbs3X2000FrameBuilder.BuildRequestBytes(command, values);
             var send = vm.SendSelectedCommandCommand.ExecuteAsync(null);
             byte[] transmitted = new byte[expected.Length];

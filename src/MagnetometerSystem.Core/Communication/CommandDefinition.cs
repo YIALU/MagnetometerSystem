@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using MagnetometerSystem.Core.Models;
 
 namespace MagnetometerSystem.Core.Communication;
@@ -87,6 +88,31 @@ public static class CommandDefinition
         && !(decimal.TryParse(label, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number == value);
 
     internal static bool IsNumber(string label) => double.TryParse(label, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+
+    /// <summary>文本是数字，并且与数值相等（写法可以不同）。</summary>
+    public static bool IsSameNumber(string text, long value) => IsNumber(text) && !IsAnotherNumber(text, value);
+
+    /// <summary>
+    /// 普通写法的数字：可选负号、数字、可选小数部分（05、5.0、-3）。返回第一个不符合的字符的位置，全部符合时为 -1。
+    /// </summary>
+    internal static int FindUnusualNotation(string number)
+    {
+        int length = PlainNumber.Match(number).Length;
+        return length == number.Length ? -1 : length;
+    }
+
+    private static readonly Regex PlainNumber = new(@"\A-?([0-9]+(\.[0-9]+)?)?", RegexOptions.CultureInvariant);
+
+    /// <summary>说明文字里的“第几个字符”；看不见的字符写出名称。</summary>
+    internal static string DescribeCharacter(string text, int index) => $"第 {index + 1} 个字符" + text[index] switch
+    {
+        '\r' => "回车（CR）",
+        '\n' => "换行（LF）",
+        '\t' => "制表符",
+        ' ' => "空格",
+        var c when char.IsControl(c) => $"（U+{(int)c:X4}）",
+        var c => $"“{c}”",
+    };
 
     internal static string AnotherNumber(string label, long value) => $"标签“{label}”是数字，却对应另一个数值 {value}，不能确定要发送哪一个";
 

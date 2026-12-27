@@ -189,17 +189,16 @@ public static class CalibrationCsvImporter
         }
 
         /// <summary>
-        /// 数据行能否按表头的位置取值；不能时说明原因。混用分隔符时，每个分隔符都要与表头的位置和符号相同；
-        /// 只用一种时，比表头多出来的列只能是行尾的空列，比表头少时不能确定缺的是哪几列。
+        /// 数据行能否按表头的位置取值；不能时说明原因。比表头多出来的列只能是行尾的空列，比表头少时不能确定缺的是哪几列；
+        /// 混用分隔符时，每个分隔符还要与表头的位置和符号相同。
         /// </summary>
         public bool Fits(string line, out string problem)
         {
             var marks = new StringBuilder();
             var parts = Split(line, Separators, out _, marks: marks);
             problem = "";
-            if (IsMixed)
+            if (IsMixed && marks.ToString() != Marks)
             {
-                if (marks.ToString() == Marks) return true;
                 problem = "分隔符的位置或符号与表头不同，不能确定各列的位置";
                 return false;
             }
@@ -237,7 +236,7 @@ public static class CalibrationCsvImporter
                 if (agrees) return mixed;
                 if (one == null)
                 {
-                    error = "表头用了不止一种分隔符，数据行的分隔符与它的位置或符号不同，不能确定各列的位置。请只用一种分隔符后再导入。";
+                    error = "表头用了不止一种分隔符，数据行的分隔符与它的位置或符号不同，或没有名称的列里有数值，不能确定各列的位置。请只用一种分隔符，给有数值的列补上名称后再导入。";
                     return null;
                 }
             }

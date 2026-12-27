@@ -27,8 +27,9 @@ public partial class CommandParameterBinding : ObservableObject
 {
     public CommandParameter Definition { get; }
 
+    /// <summary>当前输入值；下拉参数还没有选择时为 null。</summary>
     [ObservableProperty]
-    private string _value = "";
+    private string? _value = "";
 
     /// <summary>枚举可选项（有值时 UI 出下拉框，否则出文本框）</summary>
     public IReadOnlyList<string> Choices { get; }
@@ -48,10 +49,29 @@ public partial class CommandParameterBinding : ObservableObject
             ? [.. def.EnumMap.Select(c => c.Label)]
             : (def.Type == CommandParameterType.Enum ? [.. def.EnumOptions] : Array.Empty<string>());
 
-        // 默认值不在候选里时回落到首项，避免下拉空白且发出去的是空值
-        Value = IsChoice && !Choices.Contains(def.DefaultValue)
-            ? Choices[0]
-            : def.DefaultValue;
+        Value = IsChoice ? DefaultChoice(def) : def.DefaultValue;
+    }
+
+    /// <summary>
+    /// 下拉参数一开始选中的标签：先找与默认值相同的标签，再找数值与它相等的唯一一项。
+    /// 没有写默认值时选第一项；写了却找不到或不唯一时返回 null，由用户重新选择，不换成别的选项。
+    /// </summary>
+    private string? DefaultChoice(CommandParameter def)
+    {
+        if (Choices.Contains(def.DefaultValue)) return def.DefaultValue;
+        if (string.IsNullOrEmpty(def.DefaultValue)) return Choices[0];
+        var equal = def.EnumMap.Where(c => c.DeclaredValue is { } value && CommandDefinition.IsSameNumber(def.DefaultValue, value)).ToArray();
+        return equal.Length == 1 ? equal[0].Label : null;
+    }
+
+    /// <summary>用于构帧的值。下拉参数没有选择，或选中空白选项时抛出 <see cref="FormatException"/>，不用默认值代替。</summary>
+    public string RequireValue()
+    {
+        if (!IsChoice || !string.IsNullOrWhiteSpace(Value)) return Value ?? "";
+        var name = string.IsNullOrWhiteSpace(Definition.Name) ? Definition.Key : Definition.Name;
+        throw new FormatException(Value is null
+            ? $"参数“{name}”的默认值“{Definition.DefaultValue}”不能对应到唯一的可选项，请重新选择"
+            : $"参数“{name}”选中的是空白选项，请重新选择");
     }
 }
 
@@ -516,9 +536,9 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var values = BuildParamDict();
         try
         {
+            var values = BuildParamDict();
             if (SelectedCommand.Encoding == CommandEncoding.AsciiTemplate)
             {
                 var rendered = CommandFrameBuilder.RenderAsciiTemplate(SelectedCommand, values);
@@ -555,7 +575,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     {
         var dict = new Dictionary<string, string>();
         foreach (var p in CurrentParameters)
-            dict[p.Definition.Key] = p.Value ?? "";
+            dict[p.Definition.Key] = p.RequireValue();
         return dict;
     }
 
