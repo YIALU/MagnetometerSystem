@@ -16,6 +16,7 @@
 | --- | --- |
 | 应用启动 / DI | `src/MagnetometerSystem.App/App.xaml.cs` |
 | 主窗口 / 导航 | `src/MagnetometerSystem.App/MainWindow.xaml`、`ViewModels/MainViewModel.cs` |
+| 采集架构 / 数据流 | [采集架构与数据流](docs/采集架构与数据流.md) |
 | 连接 / 收包 / 解析 | `Core/Acquisition/AcquisitionEngine.cs`、`Core/Communication/`、`Core/Protocol/ParserBuffer.cs`、`App/ViewModels/ConnectionViewModel.cs` |
 | 协议 / 命令定义 | `Core/Models/ProtocolConfig.cs`、`Core/Models/DeviceCommand.cs` |
 | 命令发送 | `App/ViewModels/DeviceCommandViewModel.cs`、`Core/Communication/CommandFrameBuilder.cs` |
@@ -29,7 +30,7 @@
 
 表中 `App/`、`Core/`、`Infrastructure/` 是 `src/MagnetometerSystem.*` 的简称。
 
-数据主线由 Core 的 `AcquisitionEngine` 统一协调。连接按读取顺序交付段界和字节 → `AcquisitionClock` 取时、编号、有界排队 → 可选 `IBlockRecorder` → 按段解析 → 关键保存消费者接纳原始副本，成功后才计数并发布 `ReadingReceived`；可选处理结果通过 `ProcessedReadingReceived` 驱动图表。保存接纳与故障停收互斥，普通订阅者、UI 和实际写库在接纳锁外运行；接纳不等于事务已提交。两条流的订阅者各收到独立读数副本。扩展可生成校正值，但不得覆盖原始读数。同一会话内 TCP 重连换段，段之间不拼帧。`AcquisitionFault` 区分记录、数据库、连接和收包积压，保留原因与故障位置。手动停止先等物理收包返回，再排空队列、交尾批、结束会话。命令页直接订阅连接应答。发送主线：命令参数 → 帧构造 → 当前连接写出 → 协议响应判定。
+数据主线由 Core 的 `AcquisitionEngine` 统一协调。接纳原始副本后才发布读数，显示和改正使用独立副本。各步骤的线程、计数和故障边界见[采集架构与数据流](docs/采集架构与数据流.md)，后续每一步的 PR 都要同步更新这份图文。
 
 ## 架构边界与不变量
 

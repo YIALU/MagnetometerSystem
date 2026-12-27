@@ -41,7 +41,7 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 
 ## 当前证据与缺口
 
-### v0.6.46 采集引擎
+### v0.7.0 采集引擎
 
 - `HeadlessAcquisitionTests` 在无 WPF 环境下使用真实 TCP 回环与临时 SQLite，核对首尾帧、重连、接收时间、停收、重试和数据库内容。`AcquisitionBoundaryTests` 在应用调用链上使用同一组 ASCII 与二进制输入，对比迁移前后的条数、值和顺序。记录接口用内存替身覆盖正常、暂停和追加失败，另测关闭记录。故障检查原因、连接段、块号和位置，不涉及文件系统写入或恢复。
 - `AcquisitionClockTests`、`Ctmbs3X2000ParserTests` 覆盖分包、同块多帧、延后重新同步、对时和跨午夜日期。`ReceiveQueueTests` 用小容量和短超时检查等待、唤醒、超限和排空。实际限制按每块字节数加 128 字节估算，合计 64 MiB，连续等满 10 秒才停止。
