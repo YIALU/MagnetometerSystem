@@ -821,7 +821,13 @@ public partial class SessionListViewModel : ObservableObject
         catch (CorrectionExportException ex)
         {
             Serilog.Log.Warning(ex, "改正结果已保存，导出 CSV 失败");
-            _dialogs.Notify($"{ex.Message}\n可在“导出”中选择这个改正版本重新导出，不必重新生成；如果会话之后又保存了新读数，请重新生成。", "改正已保存，导出失败");
+            if (await IsCorrectionAvailableAsync(session.Id, snapshot.VersionId))
+                _dialogs.Notify($"{ex.Message}\n可在“导出”中选择这个改正版本重新导出，不必重新生成；如果会话之后又保存了新读数，请重新生成。", "改正已保存，导出失败");
+            else
+            {
+                _dialogs.Notify("生成改正结果后，会话或这个改正版本已被删除，没有导出 CSV 文件。", "导出失败");
+                await RefreshSessionsAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -831,6 +837,21 @@ public partial class SessionListViewModel : ObservableObject
         finally
         {
             IsCorrecting = false;
+        }
+    }
+
+    /// <summary>刚保存的改正版本现在还能不能用来导出：另一个窗口可能已删除会话。读不到状态时按仍可用处理，原因已在导出失败中说明。</summary>
+    private async Task<bool> IsCorrectionAvailableAsync(string sessionId, string versionId)
+    {
+        try
+        {
+            return CanUseSession((await _storageService.GetSessionsAsync()).FirstOrDefault(s => s.Id == sessionId))
+                && (await _storageService.GetCorrectionVersionIdsAsync(sessionId)).Contains(versionId);
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "导出失败后没有读到改正版本的状态");
+            return true;
         }
     }
 

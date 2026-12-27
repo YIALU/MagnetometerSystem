@@ -26,6 +26,8 @@ public class CsvExporter(IDataStorageService storageService) : IDataExporter
             ? options.ChannelIndices.ToArray() : Enumerable.Range(0, session.ChannelCount).ToArray();
         if (indices.Any(i => i < 0 || i >= session.ChannelCount) || indices.Distinct().Count() != indices.Length)
             throw new ArgumentException("导出通道索引越界或重复。");
+        if (options.Readings?.Any(r => r.SessionId != sessionId) == true)
+            throw new ArgumentException("要导出的读数不全属于该会话。");
         var readings = options.Readings ?? await storageService.GetReadingsAsync(sessionId, options.StartTime, options.EndTime);
         ct.ThrowIfCancellationRequested();
         var corrections = new Dictionary<long, CorrectedReading>();

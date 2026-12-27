@@ -113,8 +113,7 @@ public partial class AnalysisViewModel : ObservableObject
     partial void OnSelectedSessionChanged(SessionInfo? value)
     {
         Channels.Clear();
-        Results.Clear();
-        FocusedResult = null;
+        ClearResults();
         RangeStartText = RangeEndText = "";
         OnPropertyChanged(nameof(SessionSpanText));
         if (value == null) return;
@@ -186,20 +185,14 @@ public partial class AnalysisViewModel : ObservableObject
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
         IsBusy = true;
-        Results.Clear();
-        FocusedResult = null;
+        ClearResults();
+        var maxPoints = Math.Max(1, MaxAnalysisValues / (1 + channels.Length));
         try
         {
-            var maxPoints = Math.Max(1, MaxAnalysisValues / (1 + channels.Length));
             var indices = channels.Select(c => c.Index).ToArray();
             // Microsoft.Data.Sqlite 的异步方法实际同步执行，整个读取循环放到后台，界面才能处理取消。
             var (times, columns, processedOnly) = await Task.Run(() => LoadAsync(session.Id, from, to, indices, maxPoints, token), token);
             token.ThrowIfCancellationRequested();
-            if (times.Count > maxPoints)
-            {
-                Report($"所选时间段超过 {maxPoints:N0} 个时间点（{channels.Length} 个通道时的上限），请缩短时间段或减少通道后再分析。", true);
-                return;
-            }
             if (times.Count == 0)
             {
                 Report("所选时间段内没有数据。", true);
@@ -228,7 +221,15 @@ public partial class AnalysisViewModel : ObservableObject
             Report($"已分析 {times.Count:N0} 个时间点，{rows.Length} 个通道。{(processedOnly > 0 ? "注意：" + DescribeProcessedOnly(processedOnly) : "")}", false);
         }
         catch (OperationCanceledException) { Report("已取消分析。", false); }
-        catch (Exception ex) { Report($"分析失败：{DatabaseErrorText.Describe(ex)}", true); }
+        catch (ReadingLimitExceededException)
+        {
+            Report($"所选时间段超过 {maxPoints:N0} 个时间点（{channels.Length} 个通道时的上限），请缩短时间段或减少通道后再分析。", true);
+        }
+        catch (Exception ex)
+        {
+            Report($"分析失败：{DatabaseErrorText.Describe(ex)}", true);
+            await RefreshIfUnavailableAsync(session.Id);
+        }
         finally
         {
             IsBusy = false;
@@ -237,12 +238,35 @@ public partial class AnalysisViewModel : ObservableObject
         }
     }
 
+    /// <summary>上一次的结果和图底部的说明一起清掉。</summary>
+    private void ClearResults()
+    {
+        Results.Clear();
+        FocusedResult = null;
+        AnalysisSettingsText = "";
+    }
+
+    /// <summary>失败是因为会话已被删除或正在删除时刷新列表，不再选着它；其他原因不改用户的选择和时间段。</summary>
+    private async Task RefreshIfUnavailableAsync(string sessionId)
+    {
+        try
+        {
+            if ((await _storage.GetSessionsAsync()).Any(s => s.Id == sessionId && !s.IsDeletionPending)) return;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"分析失败后没有读到会话状态: {ex.Message}"); // 保留分析失败的原因
+            return;
+        }
+        await RefreshSessionsAsync();
+    }
+
     internal static string DescribeProcessedOnly(int count) => $"其中 {count:N0} 条{OrthogonalityCorrector.MissingOriginalDescription}，已按处理后的数值计算。";
 
     /// <summary>
     /// 按固定行数分页读取并只保留所选通道的原始值（键集分页，每条只读一次）。
-    /// 点数超过 <paramref name="maxPoints"/> 时立即停止读取，返回的时间点数会大于上限，由调用方提示。
-    /// 只有处理值、缺少原始值的读数使用处理值，并返回条数供标明。在后台线程调用，每页之间检查取消。
+    /// 点数超过 <paramref name="maxPoints"/> 时立即停止读取，抛出 <see cref="ReadingLimitExceededException"/>。
+    /// 只有处理值、缺少原始值的读数使用处理值，并返回条数供标明。在后台线程调用；每页之间和首页的准备过程中检查取消。
     /// </summary>
     private async Task<(List<DateTime> Times, double[][] Columns, int ProcessedOnly)> LoadAsync(
         string sessionId, DateTime from, DateTime to, int[] indices, long maxPoints, CancellationToken token)
@@ -255,7 +279,7 @@ public partial class AnalysisViewModel : ObservableObject
         {
             token.ThrowIfCancellationRequested();
             Report($"正在读取，已读 {times.Count:N0} 条…", false);
-            var page = await _storage.GetReadingsPageAsync(sessionId, from, to, cursor, ReadPageSize);
+            var page = await _storage.GetReadingsPageAsync(sessionId, from, to, cursor, ReadPageSize, maxPoints, token);
             for (int n = 0; n < page.Readings.Count; n++)
             {
                 var r = page.Readings[n];
@@ -266,7 +290,6 @@ public partial class AnalysisViewModel : ObservableObject
                 for (int k = 0; k < indices.Length; k++)
                     columns[k].Add(indices[k] < raw.Length ? raw[indices[k]] : double.NaN);
             }
-            if (times.Count > maxPoints) return (times, [], processedOnly);
             cursor = page.Next;
         }
         while (cursor != null);

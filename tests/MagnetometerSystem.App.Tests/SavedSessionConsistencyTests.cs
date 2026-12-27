@@ -87,9 +87,9 @@ public class SavedSessionConsistencyTests
         public Func<Task>? AfterPage, AfterSessions, AfterCorrections;
         private static Task RunOnce(ref Func<Task>? action) => Interlocked.Exchange(ref action, null)?.Invoke() ?? Task.CompletedTask;
 
-        public override async Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit)
+        public override async Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default)
         {
-            var page = await base.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit);
+            var page = await base.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit, maxReadings, ct);
             await RunOnce(ref AfterPage);
             return page;
         }

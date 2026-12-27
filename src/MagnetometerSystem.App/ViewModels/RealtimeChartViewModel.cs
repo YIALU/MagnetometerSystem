@@ -314,7 +314,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
 
             ClearLatestValues("等待读数，收到后显示。");
             ChartStarted?.Invoke();
-            RequestRedraw(); // 上面清空了单图；在此之前到达并画过的读数要重新画出
+            RequestRedraw(); // 上面清空了各张图；在此之前到达并画过的读数要重新画出
             _renderTimer.Start();
 
             // 恢复图表顺序
@@ -535,7 +535,6 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ClearChart()
     {
-        _hoverTime = null;
         _samples.Clear();
         DataPointCount = 0;
         ClearLatestValues("暂无数据");
@@ -544,10 +543,11 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         ChartCleared?.Invoke();
     }
 
-    /// <summary>清掉最新值、滚动统计和十字准线读数；<paramref name="statisticsText"/> 在下一条读数之前代替统计显示。</summary>
+    /// <summary>清掉最新值、滚动统计和十字准线；<paramref name="statisticsText"/> 在下一条读数之前代替统计显示。</summary>
     private void ClearLatestValues(string statisticsText)
     {
         _lastFrame = null;
+        _hoverTime = null;
         _pendingStatisticsRows = null;
         StatisticsRows.Clear();
         StatisticsText = statisticsText;

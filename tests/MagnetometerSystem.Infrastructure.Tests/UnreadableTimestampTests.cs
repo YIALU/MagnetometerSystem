@@ -170,6 +170,52 @@ public sealed class UnreadableTimestampTests : IAsyncLifetime
         Assert.Equal([2, 3], (await _storage.GetReadingsPageAsync(_session, T, T.AddDays(1), first.Next, 2)).Readings.Select(r => (int)r.ChannelValues[0]));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheReadingLimitCoversAllPagesAndCancellationIsHonoured(bool offsets)
+    {
+        for (int i = 0; i < 4; i++) Insert(i, offsets ? new DateTimeOffset(T.AddSeconds(i)).ToOffset(TimeSpan.FromHours(-5)).ToString("O") : T.AddSeconds(i).ToString("O"));
+        async Task<int> CountAsync(long max)
+        {
+            int count = 0;
+            ReadingPageCursor? cursor = null;
+            do
+            {
+                var page = await _storage.GetReadingsPageAsync(_session, Min, Max, cursor, 2, max);
+                count += page.Readings.Count;
+                cursor = page.Next;
+            } while (cursor != null);
+            return count;
+        }
+        Assert.Equal(4, await CountAsync(4));
+        await Assert.ThrowsAsync<ReadingLimitExceededException>(() => CountAsync(3));
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _storage.GetReadingsPageAsync(_session, Min, Max, null, 2, ct: cancelled.Token));
+        Assert.Equal(4, await CountAsync(long.MaxValue)); // 连接照常可用
+    }
+
+    /// <summary>有接收记录的会话不检查时间格式：写入的时间不论原来是哪种 Kind，都存成当前格式。</summary>
+    [Fact]
+    public async Task ASessionWithAReceiptOnlyHoldsTheCurrentFormat()
+    {
+        await _storage.SaveReadingsAsync(new[] { DateTimeKind.Utc, DateTimeKind.Local, DateTimeKind.Unspecified }.Select(kind => new MagnetometerReading
+        {
+            SessionId = _session, Timestamp = DateTime.SpecifyKind(T, kind), SensorType = SensorType.Generic, ChannelValues = [1]
+        }));
+        using var connection = new SqliteConnection(_database.ConnectionString);
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT (SELECT COUNT(*) FROM session_receipts WHERE session_id = $s) || ',' || COUNT(*) FROM readings
+            WHERE session_id = $s AND timestamp GLOB '????-??-??T??:??:??.???????Z'
+            """;
+        command.Parameters.AddWithValue("$s", _session);
+        Assert.Equal("1,3", command.ExecuteScalar());
+    }
+
     [Fact]
     public async Task ExportRefusesReadingsOfAnotherSession()
     {
