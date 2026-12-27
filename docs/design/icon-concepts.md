@@ -1,6 +1,6 @@
 # 软件图标「地磁双弧」
 
-2026 年 12 月 27 日选定 A1「地磁双弧」。圆球代表地球，两条弧线表示环绕地球的磁力线。两端的缺口沿倾斜的磁轴排列，缩小时仍能看清球体与弧线之间的留白。
+2026 年 12 月 27 日选定 A1「地磁双弧」。金色圆球代表地球，红蓝两弧表示环绕地球的磁力线。两端的缺口沿倾斜 20° 的磁轴排列。白色圆角底板外沿有一圈淡灰蓝细边，在浅色背景上也能看清轮廓。
 
 <img src="../../src/MagnetometerSystem.App/Assets/Magnetometer.png" alt="地磁双弧" width="160" height="160">
 
@@ -9,7 +9,9 @@
 | 矢量源文件 | 输出尺寸（像素） |
 | --- | --- |
 | [主稿](../../src/MagnetometerSystem.App/Assets/Magnetometer.svg) | 40、48、64、96、128、256 及 1024 |
-| [小尺寸稿](../../src/MagnetometerSystem.App/Assets/Magnetometer-small.svg) | 16、20、24、32。加大缺口，略微缩小圆球 |
+| [小尺寸稿](../../src/MagnetometerSystem.App/Assets/Magnetometer-small.svg) | 16、20、24、32 |
+
+主稿中双弧与圆球整体缩放系数为 0.66。小尺寸稿保留加宽的缺口，整体放大至 0.75，图形约占底板宽度的 78%。16 像素时使用 0.70，给弧线与边框之间多留一点空隙。渲染时将底板直边对齐到整像素，边框在 16 至 128 像素时宽 1 像素，256 像素时宽 2 像素。
 
 两份 SVG 使用相同的 `0 0 1024 1024` 视图框，根元素不指定宽高。[生成脚本](../../tools/convert-app-icon.cjs) 为每个目标尺寸单独设置宽高并直接渲染，输出一张 [1024 像素透明 PNG](../../src/MagnetometerSystem.App/Assets/Magnetometer.png)，将其余十张 RGBA PNG 封装为[多尺寸 ICO](../../src/MagnetometerSystem.App/Assets/Magnetometer.ico)。
 

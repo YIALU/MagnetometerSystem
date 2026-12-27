@@ -8,11 +8,36 @@ const sharp = require(require.resolve('sharp', {
 const assets = path.join(__dirname, '../src/MagnetometerSystem.App/Assets');
 const sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 
+// Keep both edges of the plate outline on whole pixels. The SVG stroke
+// straddles the rectangle, so an odd pixel width needs a half-pixel inset.
+function alignPlate(svg, size) {
+    const unit = 1024 / size;
+    const margin = Math.round(48 / unit) * unit;
+    const stroke = Math.max(1, Math.round(8 / unit)) * unit;
+    const inset = margin + stroke / 2;
+    const side = 1024 - 2 * inset;
+    const values = {
+        x: inset, y: inset, width: side, height: side,
+        rx: 208 - stroke / 2, 'stroke-width': stroke
+    };
+    const plate = svg.match(/<rect\b[^>]*\bid="plate"[^>]*>/)?.[0];
+    if (!plate) throw new Error('Missing SVG plate rectangle');
+    let aligned = plate;
+    for (const [key, value] of Object.entries(values)) {
+        const attribute = new RegExp(`\\s${key}="[^"]+"`);
+        if (!attribute.test(plate)) throw new Error(`Missing plate attribute: ${key}`);
+        aligned = aligned.replace(attribute, ` ${key}="${value}"`);
+    }
+    return svg.replace(plate, aligned);
+}
+
 async function render(size) {
     const name = size <= 32 ? 'Magnetometer-small.svg' : 'Magnetometer.svg';
-    const svg = fs.readFileSync(path.join(assets, name), 'utf8');
+    let svg = fs.readFileSync(path.join(assets, name), 'utf8');
+    // Leave a little more space inside the one-pixel outline at 16 px.
+    if (size === 16) svg = svg.replace('scale(0.75)', 'scale(0.70)');
     // Give librsvg a target viewport before rasterization. Never resize a PNG.
-    const source = svg.replace('<svg ', `<svg width="${size}" height="${size}" `);
+    const source = alignPlate(svg, size).replace(/<svg\s/, `<svg width="${size}" height="${size}" `);
     const { data, info } = await sharp(Buffer.from(source)).png().toBuffer({ resolveWithObject: true });
     if (info.width !== size || info.height !== size || info.channels !== 4) {
         throw new Error(`${name}: expected ${size} x ${size} RGBA`);
