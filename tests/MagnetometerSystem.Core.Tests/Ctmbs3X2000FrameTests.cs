@@ -131,16 +131,15 @@ public class Ctmbs3X2000FrameTests
         Assert.Contains("deviceId", ex.Message);
     }
 
-    // ---- 字段里不能有分段符和换行 ----
+    // ---- 字段里不能有换行，+ 照旧发送 ----
 
-    /// <summary>不论内容来自手填的值、默认值、下拉标签还是命令字，任何一段含 +、CR、LF 都会改变请求结构，不能构帧。</summary>
+    /// <summary>请求只有一行：不论内容来自手填的值、默认值还是命令字，含 CR、LF 时都不能构帧。</summary>
     [Theory]
-    [InlineData("password", "a+b", "口令", "“+”")]
     [InlineData("password", "ab\n", "口令", "换行")]
     [InlineData("username", "a\rb", "用户名", "回车")]
-    [InlineData("deviceId", "X122PWZK+000", "设备ID", "“+”")]
+    [InlineData("password", "a+b\n", "口令", "第 4 个字符换行")]
     [InlineData("deviceId", "X122PWZK0000\r\n", "设备ID", "回车")]
-    public void FieldWithASeparatorOrLineBreak_IsRejectedByName(string key, string value, string field, string character)
+    public void FieldWithALineBreak_IsRejectedByName(string key, string value, string field, string character)
     {
         var supplied = Record.Exception(() => Bytes("登录", new() { [key] = value }));
         var cmd = Find("登录");
@@ -155,10 +154,10 @@ public class Ctmbs3X2000FrameTests
     }
 
     [Theory]
-    [InlineData("dat+0")]
     [InlineData("stp\n")]
     [InlineData("stp\r")]
-    public void MnemonicWithASeparatorOrLineBreak_IsRejected(string template)
+    [InlineData("dat+5\r\n")]
+    public void MnemonicWithALineBreak_IsRejected(string template)
     {
         var cmd = Find("停止实时推送");
         cmd.Template = template;
@@ -166,16 +165,38 @@ public class Ctmbs3X2000FrameTests
     }
 
     [Fact]
-    public void ChoiceWithASeparator_IsRejected()
+    public void ChoiceWithALineBreak_IsRejected()
     {
         var cmd = Find("启动实时推送");
         var mode = cmd.Parameters.Single(p => p.Key == "mode");
         mode.Type = CommandParameterType.Enum;
-        mode.EnumOptions = ["0", "5+1"];
-        Assert.Throws<FormatException>(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["mode"] = "5+1" }));
-        var id = cmd.Parameters.Single(p => p.Key == "deviceId");
-        id.EnumMap = [new("X1+5", 1)];
-        Assert.Throws<FormatException>(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["deviceId"] = "X1+5" }));
+        mode.EnumOptions = ["0", "5\n"];
+        Assert.Throws<FormatException>(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["mode"] = "5\n" }));
+    }
+
+    /// <summary>用户把几段写在命令字里：与 v0.6.46 发出的字节相同。</summary>
+    [Theory]
+    [InlineData("dat+5", "GET /21+X122PWZK0000+dat+5 /http/1.1\n")]
+    [InlineData("pmr+n", "GET /21+X122PWZK0000+pmr+n /http/1.1\n")]
+    public void SeparatorWrittenInTheMnemonic_IsSentUnchanged(string template, string expected)
+    {
+        var cmd = Find("停止实时推送");
+        cmd.Template = template;
+        Assert.Equal(Encoding.UTF8.GetBytes(expected), Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, Empty));
+    }
+
+    /// <summary>参数里的 +，手填或从文字选项中选的：与 v0.6.46 发出的字节相同。</summary>
+    [Fact]
+    public void SeparatorInsideAParameter_IsSentUnchanged()
+    {
+        var cmd = Find("启动实时推送");
+        cmd.Template = "ctl+setTimeZone";
+        var zone = cmd.Parameters.Single(p => p.Key == "mode");
+        var expected = Encoding.UTF8.GetBytes("GET /37+X122PWZK0000+ctl+setTimeZone+UTC+8 /http/1.1\n");
+        Assert.Equal(expected, Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["mode"] = "UTC+8" }));
+        zone.Type = CommandParameterType.Enum;
+        zone.EnumOptions = ["UTC", "UTC+8"];
+        Assert.Equal(expected, Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["mode"] = "UTC+8" }));
     }
 
     /// <summary>协议允许参数内部用空格再分字段，其他字符也照旧发送。</summary>
