@@ -29,6 +29,24 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
 {
     private const int ReadingsPerStep = 40;
 
+    [Fact]
+    public Task ReadingTimesRelativeToDeliveryWithASlowObserver() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var app = await Workspace.OpenAsync();
+        await app.ConnectAsync();
+        // 同一块三帧。每次通知订阅者耗时 100 ms，接收、解析和存储都用同一可控时钟。
+        app.Bus.ReadingReceived += _ => app.Computer.Advance(TimeSpan.FromMilliseconds(100));
+        var delivered = app.Computer.UtcNow;
+        app.Transport.Send("1,2,3\n4,5,6\n7,8,9\n");
+        await app.Connection.StopAcquisitionAsync();
+        var session = Assert.Single(await app.Storage.GetSessionsAsync());
+        var rows = (await app.Storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).ToArray();
+        Assert.Equal([1d, 4, 7], rows.Select(r => r.ChannelValues[0]));
+        var offsets = rows.Select(r => (r.TimestampUtc - delivered).Ticks).ToArray();
+        output.WriteLine($"各条读数与整块送达时刻相差 {string.Join(", ", offsets)} ticks");
+        Assert.Equal([0L, 1_000_000L, 2_000_000L], offsets);
+    });
+
     [Theory]
     [InlineData(new int[0])]
     [InlineData(new[] { -1, 1, -1 })] // 小幅对时
