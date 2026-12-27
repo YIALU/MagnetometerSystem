@@ -221,6 +221,8 @@ public sealed class HeadlessAcquisitionTests : IAsyncLifetime
             var failure = Assert.IsType<AcquisitionFault>(Engine.DatabaseFault);
             Assert.Equal(AcquisitionFaultSource.Database, failure.Source);
             Assert.Contains("disk failure", failure.Reason);
+            Assert.Same(Engine.SaveState.Failure, Engine.StopError);
+            Assert.Contains("disk failure", Engine.StopError!.Message);
             Assert.Equal(Engine.SaveState.SessionId, failure.Location);
             Assert.Equal(2, failure.AcceptedReadings);
             Assert.Equal(1, failure.SavedReadings);

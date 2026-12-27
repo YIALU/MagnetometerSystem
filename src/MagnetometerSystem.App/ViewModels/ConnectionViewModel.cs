@@ -258,11 +258,22 @@ public partial class ConnectionViewModel : ObservableObject
         }
         catch (Exception ex) when (stopping)
         {
-            ReportError((_engine.IsStoppedUnsaved ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
-                + DatabaseErrorText.Describe(ex));
+            ShowStopError(ex);
         }
         catch (Exception ex) { ReportError("连接失败: " + DatabaseErrorText.Describe(ex)); }
         finally { IsConnecting = false; }
+    }
+
+    private void ShowStopError(Exception error)
+    {
+        if (!_engine.IsStoppedUnsaved)
+        {
+            ReportError("断开连接没有完成，可再次停止: " + DatabaseErrorText.Describe(error));
+            return;
+        }
+        var save = _engine.SaveState;
+        ReportError("停止时保存没有完成，数据仍保留，可点“重试写入”: "
+            + (save.WriteError ?? DatabaseErrorText.Describe(save.Failure ?? error)));
     }
 
     public async Task StopAcquisitionAsync()
@@ -301,8 +312,7 @@ public partial class ConnectionViewModel : ObservableObject
             StatusMessage = receiveError ?? "已断开 · 会话已保存";
         }
         else if (_engine.StopError is { } stop)
-            ReportError((IsStoppedUnsaved ? "停止时保存没有完成，数据仍保留，可点“重试写入”: " : "断开连接没有完成，可再次停止: ")
-                + DatabaseErrorText.Describe(stop));
+            ShowStopError(stop);
         else if (_engine.SaveState.Failure is { } fault)
             ReportError("保存失败，采集已停止接收；已接收数据保留待重试: " + DatabaseErrorText.Describe(fault));
         else if (receiveError != null) ReportError(receiveError);

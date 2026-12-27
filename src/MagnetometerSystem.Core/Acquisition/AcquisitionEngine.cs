@@ -166,10 +166,11 @@ public sealed class AcquisitionEngine
         }
         catch (Exception error)
         {
-            receiver.StopError = error;
+            var cause = endingSession ? _session.State.Failure ?? error : error;
+            receiver.StopError = cause;
             if (endingSession)
             {
-                receiver.DatabaseFailed(error);
+                receiver.DatabaseFailed(cause);
                 receiver.LogUnaccepted();
             }
             else receiver.ConnectionFailed(error.Message);

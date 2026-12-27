@@ -12,6 +12,7 @@ using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Export;
+using MagnetometerSystem.Tests;
 using Microsoft.Data.Sqlite;
 
 namespace MagnetometerSystem.App.Tests;
@@ -566,23 +567,54 @@ public class StorageFaultAcquisitionTests
     [Fact]
     public Task SessionStoppedByASaveFailure_EndsWhenItStoppedAccepting_NotWhenRetried() => WpfTestHost.RunAsync(async () =>
     {
-        await using var fixture = await Fixture.CreateAsync();
-        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        var clock = new ManualClock();
+        await using var fixture = await Fixture.CreateAsync(clock: clock);
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
         await fixture.ExecuteAsync("CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;");
-        var fault = new TaskCompletionSource<DateTime>(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Bus.AcquisitionFaulted += _ => fault.TrySetResult(DateTime.UtcNow); // 在会话停收之后订阅，最后收到
-        fixture.Transport.Feed("0,0,0\n");
-        var stopped = await fault.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        await Task.Delay(1500);
-        await WpfTestHost.PumpAsync();
-        Assert.Contains("disk failure", fixture.Sessions.StorageError); // 不是占用：保留原始错误
-        await fixture.ExecuteAsync("DROP TRIGGER refuse;");
+        var fault = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Bus.AcquisitionFaulted += error => fault.TrySetResult(error);
+        fixture.Engine.StateChanged += () =>
+        {
+            if (fixture.Engine.StopError is { } error) stopped.TrySetResult(error);
+        };
+        var stoppedAt = clock.UtcNow;
+        try
+        {
+            fixture.Transport.Feed("0,0,0\n");
+            var cause = await fault.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(fixture.Engine.SaveState.Recording);
+            Assert.Contains("disk failure", cause.Message);
+            clock.Advance(TimeSpan.FromMinutes(5));
+            fixture.Transport.ReleaseDisconnect.TrySetResult();
+
+            // 等自动收尾明确报错后再检查，避免只看见断开前的首次通知。
+            Assert.Same(cause, await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Same(cause, fixture.Engine.SaveState.Failure);
+            await WpfTestHost.PumpAsync();
+            Assert.Contains("disk failure", fixture.Sessions.StorageError);
+            Assert.Contains("disk failure", fixture.ConnectionVm.LastError);
+            Assert.DoesNotContain("读数尚未全部保存", fixture.ConnectionVm.LastError);
+
+            // 重试时底层写入状态会先清空，又可能遇到别的错误。最初的原因留到成功为止。
+            await fixture.ExecuteAsync("DROP TRIGGER refuse; CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'retry failure'); END;");
+            await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+            Assert.Same(cause, fixture.Engine.SaveState.Failure);
+            Assert.Contains("disk failure", fixture.Sessions.StorageError);
+        }
+        finally
+        {
+            fixture.Transport.ReleaseDisconnect.TrySetResult();
+            await fixture.ExecuteAsync("DROP TRIGGER IF EXISTS refuse;");
+        }
+        clock.Advance(TimeSpan.FromMinutes(10));
         await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
         await fixture.AssertSessionCompleteAsync(1);
-        var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
-        var last = (await fixture.Storage.GetReadingsAsync(session.Id)).Max(r => r.Timestamp).ToUniversalTime();
-        Assert.InRange(session.EndedAtUtc!.Value, last, stopped);
+        Assert.Null(fixture.Sessions.StorageError);
+        Assert.Empty(fixture.ConnectionVm.LastError);
+        Assert.Equal(stoppedAt, Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAtUtc);
     });
 
     private sealed class Fixture : IAsyncDisposable
@@ -597,17 +629,18 @@ public class StorageFaultAcquisitionTests
         public required DelayedDisconnectConnection Transport { get; init; }
         private string DatabasePath { get; init; } = "";
 
-        public static async Task<Fixture> CreateAsync(Func<SqliteStorageService, IDataStorageService>? decorateStorage = null)
+        public static async Task<Fixture> CreateAsync(Func<SqliteStorageService, IDataStorageService>? decorateStorage = null,
+            TimeProvider? clock = null)
         {
             string path = Path.Combine(Path.GetTempPath(), $"acquisition-fault-{Guid.NewGuid():N}.db");
             var database = new DatabaseInitializer(path);
             await database.InitializeAsync();
-            var bus = new DataBus();
+            var bus = new DataBus { Clock = new AcquisitionClock(clock) };
             var storage = new SqliteStorageService(database, bus);
             var profiles = new SqliteCalibrationRepository(database);
             var corrector = new OrthogonalityCorrector();
             var decorated = decorateStorage?.Invoke(storage) ?? storage;
-            var engine = new AcquisitionEngine(bus, decorated);
+            var engine = new AcquisitionEngine(bus, decorated, clock);
             var sessions = new SessionListViewModel(decorated, new CsvExporter(storage), engine, corrector, profiles);
             var transport = new DelayedDisconnectConnection();
             var connectionVm = new ConnectionViewModel(new Factory(transport), engine, profiles);

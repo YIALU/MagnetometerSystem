@@ -24,6 +24,7 @@ internal sealed class AcquisitionSession
     private long _accepted, _baseline;
     private DateTime? _stoppedAt;
     private Exception? _error;
+    private string? _writeError;
 
     public event Action? Changed;
 
@@ -47,7 +48,7 @@ internal sealed class AcquisitionSession
             {
                 long saved = Math.Max(0, status.SavedReadings - _baseline);
                 return new(_id, _accepting, _accepted, saved, Math.Max(0, _accepted - saved),
-                    status.IsDatabaseBusy, status.LastError, _error);
+                    status.IsDatabaseBusy, _writeError ?? status.LastError, _error);
             }
         }
     }
@@ -67,6 +68,7 @@ internal sealed class AcquisitionSession
                 _baseline = baseline;
                 _accepted = 0;
                 _error = null;
+                _writeError = null;
                 _lastFlush = null;
                 _stoppedAt = null;
                 _accepting = true;
@@ -170,16 +172,28 @@ internal sealed class AcquisitionSession
             if (_stoppedAt < atUtc) _stoppedAt = atUtc;
     }
 
+    // 调用方持有缓冲锁。写入通知与停止时的等待可能交错，优先保留第一次写入失败的原因。
+    private void RememberFailure(StorageWriteStatus status, Exception error)
+    {
+        if (_writeError == null && status.LastError != null)
+        {
+            _writeError = status.LastError;
+            _error = status.WriteFailure ?? _error ?? error;
+        }
+        _error ??= error;
+    }
+
     private void OnFault(Exception ex, long generation)
     {
         var now = _bus.Clock.UtcNow;
+        var status = _storage.WriteStatus;
         Timer? timer;
         lock (_buffer)
         {
             if (generation != _bus.AcceptanceGeneration || _id == null) return;
             _accepting = false;
             _stoppedAt ??= now;
-            _error ??= ex;
+            RememberFailure(status, ex);
             timer = _timer;
         }
         try { timer?.Change(Timeout.Infinite, Timeout.Infinite); }
@@ -210,11 +224,12 @@ internal sealed class AcquisitionSession
             if (timer != null) await timer.DisposeAsync().ConfigureAwait(false);
             await FlushAndWaitAsync(id).ConfigureAwait(false);
             await _storage.EndSessionAsync(id, _stoppedAt).ConfigureAwait(false);
-            lock (_buffer) { _id = null; _error = null; }
+            lock (_buffer) { _id = null; _error = null; _writeError = null; }
         }
         catch (Exception ex)
         {
-            lock (_buffer) _error ??= ex;
+            var status = _storage.WriteStatus;
+            lock (_buffer) RememberFailure(status, ex);
             throw;
         }
         finally { _lifecycle.Release(); Changed?.Invoke(); }
@@ -231,12 +246,13 @@ internal sealed class AcquisitionSession
             if (id == null || id != _id || _accepting) return null;
             await _storage.RetryPendingWritesAsync().ConfigureAwait(false);
             await FlushAndWaitAsync(id).ConfigureAwait(false);
-            lock (_buffer) _error = null;
+            lock (_buffer) { _error = null; _writeError = null; }
             return id;
         }
         catch (Exception ex)
         {
-            lock (_buffer) _error = ex;
+            var status = _storage.WriteStatus;
+            lock (_buffer) RememberFailure(status, ex);
             throw;
         }
         finally { _lifecycle.Release(); Changed?.Invoke(); }

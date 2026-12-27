@@ -48,7 +48,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public event Action<StorageWriteStatus>? WriteStatusChanged;
     public StorageWriteStatus WriteStatus
     {
-        get { lock (_writeLock) return new(_savedReadings, _pendingReadings, _writeError is null ? null : DatabaseErrorText.Text(_writeError), _databaseBusy); }
+        get { lock (_writeLock) return new(_savedReadings, _pendingReadings, _writeError is null ? null : DatabaseErrorText.Text(_writeError), _databaseBusy) { WriteFailure = _writeError }; }
     }
 
     // 仅用于等待失败队列转入保留列表；落库确认依据待保存读数计数。

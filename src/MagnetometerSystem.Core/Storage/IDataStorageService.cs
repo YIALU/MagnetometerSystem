@@ -163,7 +163,11 @@ public sealed record SessionDeletionProgress(bool CorrectedResults, long Deleted
 
 /// <summary>实时保存的状态。</summary>
 /// <param name="IsDatabaseBusy">数据库被其他程序占用，实时保存正在等待；采集继续，读数留在内存。</param>
-public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError, bool IsDatabaseBusy = false);
+public sealed record StorageWriteStatus(long SavedReadings, long PendingReadings, string? LastError, bool IsDatabaseBusy = false)
+{
+    /// <summary>与 LastError 对应的原始写入异常。等待尾批的异常可能只说明仍有待写数据。</summary>
+    public Exception? WriteFailure { get; init; }
+}
 
 /// <summary>分页读取的续读位置，只能用于同一会话、同一区间（UTC）的下一页。</summary>
 public sealed record ReadingPageCursor(string SessionId, DateTime StartUtc, DateTime EndUtc)
