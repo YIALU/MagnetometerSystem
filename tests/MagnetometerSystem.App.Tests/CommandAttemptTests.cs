@@ -171,6 +171,58 @@ public sealed class CommandAttemptTests
         Assert.Equal("ok", Received(vm)[^1].Level);
     });
 
+    /// <summary>半条应答跨过下一次发送：无论两条命令的应答是否相同，都算给原来那条，后面的命令仍能确认。</summary>
+    [Theory]
+    [InlineData("OK2\\n", "1\nOK2\n")]
+    [InlineData("OK1\\n", "1\nOK1\n")]
+    public Task LateReplySplitAcrossTheNextSend_IsAccountedFor(string secondReply, string rest) => RunAsync(async (vm, device, _) =>
+    {
+        await TimeOut(vm, Expecting("A", "OK1\\n"));
+        device.Receive("OK");
+        foreach (var (command, received) in new[] { (Expecting("B", secondReply), rest), (Expecting("C", "OK1\\n"), "OK1\n") })
+        {
+            var send = Send(vm, command);
+            device.Receive(received);
+            await send;
+            Assert.DoesNotContain("不能确定", vm.ResponseStatus);
+            Assert.Equal((command.Name, "ok"), (Received(vm)[^1].Command, Received(vm)[^1].Level));
+        }
+    });
+
+    [Fact]
+    public Task ReplySplitByItsOwnTimeout_IsAccountedFor() => RunAsync(async (vm, device, _) =>
+    {
+        vm.ResponseTimeoutMs = 200;
+        var first = Send(vm, Expecting("A", "OK1\\n"));
+        device.Receive("OK");
+        await first;
+        device.Receive("1\n");
+        Assert.Contains("迟到", Received(vm)[^1].Result);
+
+        vm.ResponseTimeoutMs = 20000;
+        var second = Send(vm, Expecting("B", "OK1\\n"));
+        device.Receive("OK1\n");
+        await second;
+        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
+    });
+
+    /// <summary>没有配置应答的命令也可能引起同样的应答：不能据此认定之前那条已经答复。</summary>
+    [Fact]
+    public Task ReplyDuringACommandWithoutAnExpectedReply_LeavesTheDoubt() => RunAsync(async (vm, device, _) =>
+    {
+        await TimeOut(vm, Expecting("A", "OK1\\n"));
+        vm.ResponseTimeoutMs = 200;
+        var free = Send(vm, Expecting("FREE", ""));
+        device.Receive("OK1\n");
+        await free;
+
+        vm.ResponseTimeoutMs = 20000;
+        var next = Send(vm, Expecting("B", "OK1\\n"));
+        device.Receive("OK1\n");
+        await next;
+        Assert.Contains("不能确定", vm.ResponseStatus);
+    });
+
     /// <summary>丢过一次应答后，不会让之后的命令永远不能确认。</summary>
     [Fact]
     public Task ReplyLongAfterATimeout_IsNoLongerInDoubt() => RunAsync(async (vm, device, _) =>
