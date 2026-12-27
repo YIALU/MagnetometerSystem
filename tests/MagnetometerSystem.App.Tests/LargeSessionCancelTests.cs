@@ -10,10 +10,14 @@ using Xunit.Abstractions;
 
 namespace MagnetometerSystem.App.Tests;
 
-/// <summary>大会话的首页要先扫描索引，早期版本的会话还要排好全部编号：这段时间里取消和点数上限也要及时生效。用时写入测试输出。</summary>
+/// <summary>
+/// 大会话的首页要先扫描索引，早期版本的会话还要排好全部编号：这段时间里取消和点数上限也要及时生效。用时写入测试输出。
+/// 日常用 60 万条；设置 MAGNETOMETER_TEST_PERF=1 时用 600 万条（每种会话的临时库约 2 GB）。
+/// </summary>
 public class LargeSessionCancelTests(ITestOutputHelper output)
 {
-    private const int Count = 6_000_000;
+    private static readonly bool Full = Environment.GetEnvironmentVariable("MAGNETOMETER_TEST_PERF") == "1";
+    private static readonly int Count = Full ? 6_000_000 : 600_000;
 
     public enum Stored { 早期版本两种偏移, 当前格式无接收记录, 当前格式有接收记录 }
 
@@ -52,7 +56,7 @@ public class LargeSessionCancelTests(ITestOutputHelper output)
             {
                 var vm = new AnalysisViewModel(storage);
                 await vm.EnsureLoadedAsync();
-                foreach (var delay in new[] { 80, 300, 1000, 2000, 3000 })
+                foreach (var delay in Full ? new[] { 80, 300, 1000, 2000, 3000 } : [0, 40, 80, 200])
                 {
                     var run = vm.RunCommand.ExecuteAsync(null);
                     await Task.Delay(delay);

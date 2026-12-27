@@ -54,7 +54,7 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 - 界面重设计后新增（见 [交接](ui-redesign/交接.md)）：`NativeWorkspace…` 打开真实主窗口，切换全部页面、校正页三个页签和向导四步并断言无绑定错误；`DisconnectKeepsLastCurveVisible…` 经真实 TCP 连接 → 收帧 → 断开，验证未启用校正时曲线也有数据、断开后空状态不遮住曲线；`RawFramesDockShowsPerFrameResults…` 经真实 TCP 发送噪声、正确帧和坏校验帧，验证“原始报文”逐帧记录（通过 / XOR 校验失败及两个值 / 重新同步丢弃字节）和“收发”行；`DraggingOnPlot…` 验证拖动选区间、区间统计使用原始值、十字准线读数；`CalibrationWizardTests` 用总线读数走完正交度向导采集 → 计算 → 保存 → 配置库，覆盖手动 48 点的记录 / 撤销 / 清空 / 链路条记录，并用一个确定性用例防止校正采集在接收锁内同步等待界面线程（该用例在旧写法下会超时）；`AnalysisViewModelTests` 用真实临时 SQLite 的 65 分钟会话验证分块边界去重、原始值优先、闭区间时间段、空段 / 非法段提示、CSV 转义与精度、按块取消；`DialogRenderTests` 逐个打开六个对话框并检查绑定。`ProtocolFlowTests` 的两个命令用例同时断言结构化收发记录。Core 的 `ParseRecordLogTests` 覆盖三类解析器的逐帧记录、合并与有界缓冲。
 - `ReadingOrderTests` / `LargeSessionPagingTests` / `SavedSessionConsistencyTests`：真实临时 SQLite 中同一毫秒、不同时区偏移和新旧格式混合的读数，查询、分页、改正结果和 CSV 顺序一致；60 万条会话分页期间，另一个会话的保存有提交、没有失败，回读条数和内容一致；用时只写入测试输出，不能说明保存延迟不受影响；读取途中会话被另一实例删除时各入口中止；会话仍在增长时改正与导出用同一批读数，三种结果分别提示。
 - `UnreadableTimestampTests`：时间文本无法识别时，查询、分页和导出都失败并指出会话和读数编号，恢复会话跳过它并记日志；续读位置和导出的读数不能用于别的会话；条数上限和取消。
-- `LargeSessionCancelTests`：大会话（早期版本两种偏移、当前格式有无接收记录）读取首页期间取消和点数上限及时生效，首页用时和取消用时写入测试输出。
+- `LargeSessionCancelTests`：大会话（早期版本两种偏移、当前格式有无接收记录）读取首页期间取消和点数上限及时生效，首页用时和取消用时写入测试输出。日常用 60 万条，设置 `MAGNETOMETER_TEST_PERF=1` 时用 600 万条。
 - `ChartSourceSwitchTests`：换数据源后首帧前不显示上一次的最新值和统计；`ChartIdleRefreshTests` 用真实多图控件验证曲线和十字准线同时清掉、停止采集后保留；`LiveChainContinuityTests` 验证自动重连时保留。
 - `SimulatorScriptTests`：运行 `tools/serial_simulator` 的 Python 测试（替身串口），核对正常结束和各种串口异常的退出码；没有 Python 时跳过。
 - `AnalysisPerformanceTests`：只在设置 `MAGNETOMETER_TEST_PERF=1` 时运行，生成约百万条读数的临时库并记录分析耗时与内存（结果见下方记录），默认跳过。
