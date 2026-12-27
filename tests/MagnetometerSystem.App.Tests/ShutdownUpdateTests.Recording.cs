@@ -333,6 +333,70 @@ public partial class ShutdownUpdateTests
         Assert.Equal("完整", new RawRecordingCatalog(fixture.Database).Lookup(ended.Id).State);
     });
 
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public Task RefusedFramesAreInTheRawFileEvenWhenTheFaultNotificationIsLate(int count) =>
+        WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(raw: true);
+        var vm = fixture.Main.ConnectionVM;
+        await vm.ConnectCommand.ExecuteAsync(null);
+        string input = "1,2,3\n4,5,6\n7,8,9\n"[..(6 * count)];
+        using var db = new SqliteConnection($"Data Source={fixture.DatabasePath}");
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'test fault'); END;";
+        command.ExecuteNonQuery();
+        using var allowParser = new ManualResetEventSlim();
+        using var allowNotification = new ManualResetEventSlim();
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var limit = TimeSpan.FromSeconds(10);
+        fixture.Bus.ReadingReceived += _ => { first.TrySetResult(); allowParser.Wait(limit); };
+        fixture.Engine.SaveChanged += () =>
+        {
+            if (fixture.Engine.SaveState.Failure != null && failure.TrySetResult()) allowNotification.Wait(limit);
+        };
+        fixture.Bus.ConnectionChanged += connection => { if (connection == null) drained.TrySetResult(); };
+        var turn = fixture.Database.WriteTurns.Turn;
+        try
+        {
+            Task stopping;
+            await turn.WaitAsync();
+            try
+            {
+                fixture.Connection.Feed(input);
+                await first.Task.WaitAsync(limit);
+                stopping = vm.StopAcquisitionAsync();
+                await WaitForAsync(() => fixture.Engine.IsStoppedUnsaved);
+            }
+            finally { turn.Release(); }
+            await failure.Task.WaitAsync(limit);
+            allowParser.Set();
+            await drained.Task.WaitAsync(limit);
+            Assert.Equal(input.Length - 6, fixture.Engine.UnacceptedBytes);
+            allowNotification.Set();
+            await Assert.ThrowsAsync<IOException>(() => stopping.WaitAsync(limit));
+            await WpfTestHost.PumpAsync();
+            Assert.Contains($"{input.Length - 6} 字节未接纳，已在原始报文里", vm.UnacceptedNotice);
+        }
+        finally
+        {
+            allowParser.Set();
+            allowNotification.Set();
+            command.CommandText = "DROP TRIGGER refuse;";
+            command.ExecuteNonQuery();
+        }
+        await fixture.Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Contains($"{input.Length - 6} 字节未接纳，已在原始报文里", vm.UnacceptedNotice);
+        Assert.Equal(0, fixture.Engine.ParseErrors);
+        Assert.Equal(input, File.ReadAllText(Path.Combine(vm.RawOpenLocation, "rx-0001.bin")));
+        Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+    });
+
     [Fact]
     public Task DisconnectTailIsReportedAsPreservedBeforeAndAfterDatabaseRetry() => WpfTestHost.RunAsync(async () =>
     {
@@ -348,7 +412,7 @@ public partial class ShutdownUpdateTests
         {
             fixture.Connection.DisconnectFrame = "4,5,6\n";
             fixture.Connection.Feed("1,2,3\n");
-            await WaitForAsync(() => fixture.Main.HasStorageError && vm.UnacceptedNotice?.Contains("已保存在原始报文里") == true, 10);
+            await WaitForAsync(() => fixture.Main.HasStorageError && vm.UnacceptedNotice?.Contains("已在原始报文里") == true, 10);
             Assert.Contains("6 字节", vm.UnacceptedNotice);
         }
         finally
@@ -358,7 +422,7 @@ public partial class ShutdownUpdateTests
         }
         await fixture.Main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
         await WpfTestHost.PumpAsync();
-        Assert.Contains("6 字节未接纳，已保存在原始报文里", vm.UnacceptedNotice);
+        Assert.Contains("6 字节未接纳，已在原始报文里", vm.UnacceptedNotice);
         Assert.Equal("1,2,3\n4,5,6\n"u8.ToArray(), File.ReadAllBytes(Path.Combine(vm.RawOpenLocation, "rx-0001.bin")));
         Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
     });
@@ -367,7 +431,7 @@ public partial class ShutdownUpdateTests
     public void MixedCoverageDoesNotClaimThatUnconfirmedBytesWereSaved()
     {
         var text = ConnectionViewModel.DescribeUnaccepted(12, 30, new RawProgress("raw", 28, 22));
-        Assert.Contains("4 字节已保存在原始报文里", text);
+        Assert.Contains("4 字节已在原始报文里", text);
         Assert.Contains("2 字节没有写入，已丢失", text);
         Assert.Contains("6 字节已写入，未确认刷盘", text);
     }

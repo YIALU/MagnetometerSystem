@@ -186,7 +186,6 @@ public sealed partial class AcquisitionEngine
             {
                 receiver.DatabaseFailed(cause);
                 await receiver.CloseRecordingAsync().ConfigureAwait(false);
-                receiver.LogUnaccepted();
             }
             else receiver.ConnectionFailed(error.Message);
             throw;
@@ -221,9 +220,10 @@ public sealed partial class AcquisitionEngine
     {
         var receiver = _current;
         if (generation != _bus.AcceptanceGeneration || receiver == null || receiver.Finished || receiver.Faulted) return;
-        receiver.Faulted = true;
+        bool stopInput = !receiver.InputCompleted;
+        if (stopInput) receiver.Faulted = true;
         receiver.DatabaseFailed(error);
-        ScheduleStop(receiver);
+        if (stopInput) ScheduleStop(receiver);
         Notify(StateChanged);
     }
 
@@ -250,18 +250,22 @@ public sealed partial class AcquisitionEngine
         private Task _worker = Task.CompletedTask;
         private long _segment, _sequence, _bytes, _lastAcceptedEnd, _errors, _rejected;
         private ReceivedBlock? _arrival;
+        // 解析任务独占，排空后交收尾读取。接纳开关可能先于 OnFault 关闭，不能抢先设置自动停收使用的 Faulted。
+        private bool _refusedFrame;
+        private bool ParsingStopped => Faulted || _refusedFrame;
         private bool _insideSegment;
         private bool _disposed;
-        private int _loggedBoundary;
+        private long _unaccepted;
         public IDeviceConnection Device => device;
         public volatile bool Connected, Disconnected, Finished, Faulted;
+        public bool InputCompleted => Disconnected && _worker.IsCompleted;
         public volatile AcquisitionFault? ReceiveFault, DatabaseFault, ConnectionFault;
         public volatile string? LastDiagnostic;
         public volatile Exception? StopError;
         public int StopScheduled;
         public long Bytes => Interlocked.Read(ref _bytes);
         public long Errors => Interlocked.Read(ref _errors);
-        public long Unaccepted => Faulted || DatabaseFault != null || ReceiveFault != null ? Math.Max(0, Bytes - Interlocked.Read(ref _lastAcceptedEnd)) : 0;
+        public long Unaccepted => Interlocked.Read(ref _unaccepted);
 
         public async Task ConnectAsync()
         {
@@ -304,6 +308,7 @@ public sealed partial class AcquisitionEngine
         public async Task DrainAsync()
         {
             await Task.WhenAll(_worker, _writer).ConfigureAwait(false);
+            UpdateUnaccepted();
             if (!_disposed)
             {
                 await device.DisposeAsync().ConfigureAwait(false);
@@ -457,7 +462,7 @@ public sealed partial class AcquisitionEngine
                         }
                     }
                     offset += block.Data.Length;
-                    if (!Faulted) Parse(block, segmentStart, ref latestHostReading);
+                    if (!ParsingStopped) Parse(block, segmentStart, ref latestHostReading);
                 }
                 if (!failed) FinishSegment();
             }
@@ -477,7 +482,6 @@ public sealed partial class AcquisitionEngine
             finally
             {
                 if (latestHostReading.HasValue) owner._session.IncludeReadingTime(latestHostReading.Value);
-                LogUnaccepted();
             }
 
             void FinishSegment()
@@ -485,7 +489,7 @@ public sealed partial class AcquisitionEngine
                 if (segment == 0) return;
                 long remaining = offset - segmentStart - _parser.ConsumedBytes;
                 // 数据库故障后没有交给解析器的字节单独计入未接纳量，不能误报为残帧。
-                if (!Faulted && remaining > 0)
+                if (!ParsingStopped && remaining > 0)
                 {
                     Recording?.IndexFrame(new(RawFrameKind.Partial, segment, _parser.ConsumedBytes,
                         checked((int)remaining), 0, "段尾残帧"));
@@ -508,12 +512,13 @@ public sealed partial class AcquisitionEngine
                 var raw = _adapter.Process(reading);
                 if (!owner._bus.TryPublishAcquisitionReading(raw))
                 {
+                    _refusedFrame = true;
                     IndexReading(block, accepted: false);
                     break;
                 }
                 if (_parser is not Ctmbs3X2000Parser && (latestHostReading == null || raw.TimestampUtc > latestHostReading))
                     latestHostReading = raw.TimestampUtc;
-                Interlocked.Exchange(ref _lastAcceptedEnd, segmentStart + _parser.ConsumedBytes);
+                _lastAcceptedEnd = segmentStart + _parser.ConsumedBytes;
                 IndexReading(block, accepted: true);
                 var display = raw;
                 try { display = owner._display.Apply(_corrector, raw, _units); }
@@ -533,10 +538,13 @@ public sealed partial class AcquisitionEngine
         }
 
         // 普通订阅者返回后才有准确的最后一帧位置。不要在刚断开、积压还未排空时估算。
-        public void LogUnaccepted()
+        private void UpdateUnaccepted()
         {
-            if ((DatabaseFault != null || ReceiveFault != null) && Interlocked.Exchange(ref _loggedBoundary, 1) == 0)
-                Trace.TraceError($"采集故障：收到 {Bytes} 字节，最后接纳帧之后有 {Unaccepted} 字节未接纳。");
+            if (!ParsingStopped && ReceiveFault == null) return;
+            long missing = Math.Max(0, Bytes - _lastAcceptedEnd);
+            if (Interlocked.Exchange(ref _unaccepted, missing) == missing) return;
+            Trace.TraceError($"采集故障：收到 {Bytes} 字节，最后接纳帧之后有 {missing} 字节未接纳。");
+            owner.UpdateState();
         }
     }
 }

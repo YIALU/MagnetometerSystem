@@ -487,6 +487,7 @@ public partial class ShutdownUpdateTests
     private sealed class Fixture : IAsyncDisposable
     {
         public required DatabaseInitializer Database { get; init; }
+        public required AcquisitionEngine Engine { get; init; }
         public required DataBus Bus { get; init; }
         public required MainViewModel Main { get; init; }
         public required MainWindow Window { get; init; }
@@ -539,7 +540,7 @@ public partial class ShutdownUpdateTests
             });
             return new Fixture
             {
-                Database = database, Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
+                Database = database, Engine = engine, Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
                 Connection = connection, Settings = settings, Updates = updates, DatabasePath = path,
                 PreviousMainWindow = previous,
             };

@@ -94,7 +94,7 @@ public sealed partial class AcquisitionEngine
                 await Recording.CloseAsync(new(Bytes, status.Accepted, status.Saved, _lastAcceptedEnd,
                     fault?.Reason ?? "正常停止", fault)).ConfigureAwait(false);
             }
-            catch (Exception ex) { FileFailed(ex); }
+            catch (Exception ex) { FileFailed(ex); UpdateUnaccepted(); }
         }
     }
 }

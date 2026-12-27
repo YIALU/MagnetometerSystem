@@ -134,8 +134,8 @@ public partial class ConnectionViewModel
     {
         if (raw == null) return $" 另有 {missing:N0} 字节未形成已接纳的读数，没有保存。";
         long confirmed = Math.Clamp(raw.Flushed - (received - missing), 0, missing);
-        if (confirmed == missing) return $" 另有 {missing:N0} 字节未接纳，已保存在原始报文里。";
-        string saved = confirmed > 0 ? $"其中 {confirmed:N0} 字节已保存在原始报文里。" : "";
+        if (confirmed == missing) return $" 另有 {missing:N0} 字节未接纳，已在原始报文里。";
+        string saved = confirmed > 0 ? $"其中 {confirmed:N0} 字节已在原始报文里。" : "";
         return $" 另有 {missing:N0} 字节未接纳。{saved}{ByteOutcome(received, raw, received - missing)}";
     }
 
