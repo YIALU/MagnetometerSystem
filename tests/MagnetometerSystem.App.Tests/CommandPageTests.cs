@@ -140,7 +140,7 @@ public sealed class CommandPageTests
     [InlineData("{broken")]
     [InlineData("{\"Groups\":null}")]
     [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":null}]}")]
-    [InlineData("{\"Groups\":[{\"Name\":\"Custom\",\"Commands\":[{\"Name\":\"A\",\"Parameters\":[null]}]}]}")]
+    [InlineData("{\"Groups\":[null]}")]
     public Task UnreadableCatalogTextIsKeptAsIs(string raw) => WpfTestHost.RunAsync(async () =>
     {
         using var files = new TempDatabase();
@@ -289,6 +289,9 @@ public sealed class CommandPageTests
     [Theory]
     [InlineData("\"Encoding\":1,\"FrameHeader\":\"AA 55\",\"Checksum\":99", "Checksum")]
     [InlineData("\"Encoding\":99", "Encoding")]
+    [InlineData("\"Parameters\":null", "Parameters")]
+    [InlineData("\"Parameters\":[null]", "Parameters")]
+    [InlineData("\"Parameters\":[{\"Key\":\"a\",\"EnumOptions\":null}]", "EnumOptions")]
     [InlineData("\"Parameters\":[{\"Key\":null}]", "Key")]
     [InlineData("\"Parameters\":[{\"Key\":\"a\",\"EnumMap\":[null]}]", "EnumMap")]
     [InlineData("\"Encoding\":1,\"Parameters\":[{\"Key\":\"a\",\"Type\":5,\"DefaultValue\":\"1\",\"Endian\":99}]", "Endian")]
@@ -322,6 +325,20 @@ public sealed class CommandPageTests
         await using var restarted = await files.StartAsync();
         Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
         Assert.Equal(["Bad", "Ping"], restarted.Commands.Groups[0].Commands.Select(c => c.Name));
+    });
+
+    /// <summary>写成 null 的命令没有内容可显示：不列出，其他命令照常使用，保存时也不删掉它。</summary>
+    [Fact]
+    public Task NullCommandInTheDatabase_DoesNotHideTheOthers() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog(), "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"Custom\",\"Commands\":[null,{\"Id\":\"p\",\"Name\":\"Ping\",\"Template\":\"PING\"}]}]}");
+        await using var app = await files.StartAsync();
+        Assert.True(app.Commands.IsCatalogLoaded);
+        app.Commands.SelectedGroup = app.Commands.Groups.Single();
+        Assert.Equal(["Ping"], app.Commands.CurrentCommands.Select(c => c.Name));
+        await app.Commands.AddUserGroupAsync("New");
+        Assert.Contains("[null,", await files.ReadRawCatalogAsync());
     });
 
     /// <summary>协议 JSON 是命令的另一个入口：命令缺内容时协议仍可使用，只拦住这条命令。</summary>

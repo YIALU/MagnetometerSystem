@@ -116,6 +116,24 @@ public sealed class CommandAttemptTests
         Assert.Equal("ok", Received(vm)[^1].Level);
     });
 
+    /// <summary>几条命令的迟到应答可能一次收到，也可能分开收到：核销的条数不取决于怎样分包。</summary>
+    [Theory]
+    [InlineData("$ack\n$ack\n")]
+    [InlineData("$ack\n$a", "ck\n")]
+    [InlineData("$ack\n", "$ack\n")]
+    public Task LateRepliesOfSeveralCommands_AreAllAccountedFor(params string[] received) => RunAsync(async (vm, device, _) =>
+    {
+        await TimeOut(vm, Stop);
+        await TimeOut(vm, Stop);
+        foreach (var text in received) device.Receive(text);
+
+        var next = Send(vm, Stop);
+        device.Receive("$ack\n");
+        await next;
+        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
+        Assert.Equal("ok", Received(vm)[^1].Level);
+    });
+
     [Fact]
     public Task DifferentExpectedReply_IsStillConfirmedAfterATimeout() => RunAsync(async (vm, device, _) =>
     {
