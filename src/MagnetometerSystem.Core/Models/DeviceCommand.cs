@@ -57,7 +57,13 @@ public enum CommandParameterType
 public class EnumChoice
 {
     public string Label { get; set; } = "";
-    public long Value { get; set; }
+
+    [JsonIgnore]
+    public long Value { get => DeclaredValue ?? 0; set => DeclaredValue = value; }
+
+    /// <summary>JSON 中写的 Value；没有写时为 null，与明确写的 0 不同，重新保存时也不补成 0。</summary>
+    [JsonPropertyName(nameof(Value)), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? DeclaredValue { get; set; }
 
     public EnumChoice() { }
 

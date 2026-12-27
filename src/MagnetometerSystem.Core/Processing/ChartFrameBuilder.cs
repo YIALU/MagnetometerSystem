@@ -15,7 +15,7 @@ public readonly record struct ChartDisplaySettings(bool MultiPlot, DisplayFilter
 /// <summary>
 /// 把一个时间窗口的显示数据按通道配置算成 <see cref="ChartFrame"/>。协议通道按 <see cref="ChannelDisplayConfig.ChannelIndex"/>
 /// 取数据，通道列表的顺序只决定多图的排列，不改变名称、单位与数值的对应。曲线经显示流水线（偏移 → 滤波 → 降采样）；
-/// 计算通道某点缺数据时按 0 求值，公式无法解析时不画。只在界面线程使用。
+/// 计算通道某点缺数据时按 0 求值，公式无法解析时不画曲线（多图仍保留这张图的位置）。只在界面线程使用。
 /// </summary>
 public sealed class ChartFrameBuilder(DisplaySeriesPipeline pipeline, ComputedChannelEvaluator evaluator)
 {
@@ -84,10 +84,15 @@ public sealed class ChartFrameBuilder(DisplaySeriesPipeline pipeline, ComputedCh
             panels.Add(new ChartPanel($"{config.Name} ({config.Unit})", curve, statistics, config));
         }
 
-        foreach (var (definition, series) in ComputedSeries(data, windowTimes, display, computed))
+        // 视图为每个启用的计算通道各建一张图：没有曲线的也要占位，否则后面的图会错位并留下旧内容。
+        var computedSeries = ComputedSeries(data, windowTimes, display, computed).ToDictionary(c => c.Definition, c => c.Series);
+        foreach (var definition in computed.Where(c => c.Enabled))
+        {
+            var drawn = computedSeries.TryGetValue(definition, out var series);
             panels.Add(new ChartPanel($"{definition.Name} ({definition.Unit})",
-                new ChartCurve(series.Xs, series.Ys, ParseColor(definition.ColorHex), definition.LineWidth, null, null),
-                display.PanelStatistics ? WindowStatistics(definition.Name, series) : null, null));
+                drawn ? new ChartCurve(series.Xs, series.Ys, ParseColor(definition.ColorHex), definition.LineWidth, null, null) : null,
+                drawn && display.PanelStatistics ? WindowStatistics(definition.Name, series) : null, null));
+        }
         return panels;
     }
 

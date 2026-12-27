@@ -817,6 +817,16 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
                 return;
             }
 
+            // 跳过的行较多时可能是文件格式不合：替换样本之前让用户决定。
+            int rows = imported.First.Count + imported.SkippedLines;
+            if (imported.SkippedLines * 10L > rows && !_dialogs.Confirm(
+                    $"文件共 {rows} 行数据，其中 {imported.SkippedLines} 行（{100.0 * imported.SkippedLines / rows:0.#}%）不能使用，只能导入 {imported.First.Count} 行。\n"
+                    + $"例如{imported.SkippedDetails[0]}。\n\n仍要用这 {imported.First.Count} 行替换当前样本吗？", "跳过的行较多"))
+            {
+                CollectionStatus = $"已取消导入，当前样本没有改变。跳过的行：{DescribeRows(imported.SkippedDetails, imported.SkippedLines)}";
+                return;
+            }
+
             ReplaceSamples(imported.First, imported.Second, importUnit, dual ? 6 : 3, null, FileSourceKey);
 
             string skipInfo = imported.SkippedLines > 0 ? $"（跳过 {imported.SkippedLines} 行）" : "";

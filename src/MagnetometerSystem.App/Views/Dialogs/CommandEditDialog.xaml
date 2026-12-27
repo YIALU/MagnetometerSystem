@@ -50,6 +50,9 @@
                 <RadioButton x:Name="BinaryRadio" Content="二进制帧"
                              GroupName="Mode"
                              Checked="Mode_Checked"/>
+                <RadioButton x:Name="CtmbsRadio" Content="CTMBS 请求" Visibility="Collapsed"
+                             GroupName="Mode"
+                             Checked="Mode_Checked"/>
                 <WrapPanel Margin="0,6,0,0">
                     <TextBlock Text="预期应答（可选）：" VerticalAlignment="Center"/>
                     <TextBox x:Name="ExpectedResponseBox" Width="250" ToolTip="留空时不判断设备执行成功；ASCII 支持转义，例如 OK\r\n"/>
@@ -67,12 +70,11 @@
                         <ColumnDefinition Width="80"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="模板:" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="TemplateLabel" Text="模板:" VerticalAlignment="Center"/>
                     <TextBox Grid.Column="1" x:Name="TemplateBox"
-                             Padding="4" FontFamily="Consolas"
-                             ToolTip="占位符 {key} 会被参数值替换。例：SET_RATE {rate}"/>
+                             Padding="4" FontFamily="Consolas"/>
                 </Grid>
-                <CheckBox x:Name="AppendNewlineCheckBox" Content="自动追加 \r\n"
+                <CheckBox x:Name="AppendNewlineCheckBox"
                           Margin="80,0,0,0"/>
             </StackPanel>
 
@@ -110,7 +112,7 @@
         </Grid>
 
         <!-- 参数列表 -->
-        <GroupBox Grid.Row="4" Header="参数（可添加任意个数；二进制帧按列出顺序拼接）" Padding="6" Margin="0,8,0,0">
+        <GroupBox Grid.Row="4" Header="参数（可添加任意个数；二进制帧和 CTMBS 请求按列出顺序拼接）" Padding="6" Margin="0,8,0,0">
             <DockPanel>
                 <Button DockPanel.Dock="Top" Content="+ 添加参数" HorizontalAlignment="Left"
                         Padding="10,4" Margin="0,0,0,6" Click="AddParameter_Click"/>

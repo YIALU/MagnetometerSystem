@@ -216,4 +216,92 @@ public class CommandParameterValidationTests
     [InlineData("停止实时推送", "GET /19+X122PWZK0000+stp /http/1.1\n")]
     public void CtmbsCommands_DefaultBytesUnchanged(string name, string expected) =>
         Assert.Equal(expected, Encoding.UTF8.GetString(Build(Find(ProtocolConfig.CreateCtmbs3X2000().Commands, name))));
+
+    // ---- 命令定义与枚举选项的范围（Issue #36 复核）----
+
+    /// <summary>全部内置命令的定义都合法；有可选项的参数，每个选项都能构帧。</summary>
+    [Fact]
+    public void BuiltInCommandsAreNotBlockedByTheDefinitionRules()
+    {
+        ProtocolConfig[] presets =
+        [
+            ProtocolConfig.CreateDefaultAsciiTriaxial(), ProtocolConfig.CreateDefaultAsciiDualTriaxial(), ProtocolConfig.CreateDefaultBinaryTriaxial(),
+            ProtocolConfig.CreateDefaultBinaryTriaxialSegments(), ProtocolConfig.CreateCct5Gradiometer(), ProtocolConfig.CreateZdzC08(),
+            ProtocolConfig.CreateZdzC08MagneticOnly(), ProtocolConfig.CreateCtmbs3X2000(),
+        ];
+        var commands = CommandCatalog.CreateDefault().Groups.Concat(presets.SelectMany(p => p.Commands)).SelectMany(g => g.Commands).ToArray();
+        Assert.True(commands.Length > 20);
+        foreach (var command in commands)
+        {
+            Assert.Null(CommandDefinition.FindProblem(command, complete: true));
+            // 必须由用户填写的 HEX 参数没有默认值，用等长的零代替。
+            var values = command.Parameters.Where(p => p.Type == CommandParameterType.HexBytes)
+                .Select(p => (p.Key, string.Concat(Enumerable.Repeat("00", p.ByteLength!.Value)))).ToArray();
+            Assert.NotEmpty(Build(command, values));
+            foreach (var parameter in command.Parameters)
+                foreach (var choice in parameter.EnumMap)
+                    Assert.NotEmpty(Build(command, [.. values, (parameter.Key, choice.Label)]));
+        }
+    }
+
+    [Theory]
+    [InlineData(CommandEncoding.BinaryFrame)]
+    [InlineData(CommandEncoding.AsciiTemplate)]
+    [InlineData(CommandEncoding.CtmbsRequest)]
+    public void UndefinedEnumsInACommand_AreRejectedByName(CommandEncoding encoding)
+    {
+        DeviceCommand Command()
+        {
+            var command = One(encoding, new() { Type = CommandParameterType.U16 });
+            command.Parameters.Insert(0, new() { Name = "设备ID", Key = "deviceId", DefaultValue = "1", Type = CommandParameterType.U8 });
+            return command;
+        }
+        Build(Command(), ("v", "4660")); // 对照：没有改动时可以构帧
+
+        var checksum = Command(); checksum.Checksum = (ChecksumKind)99;
+        Assert.Contains("Checksum", Rejected(checksum, ("v", "4660")));
+        var endian = Command(); endian.Parameters[1].Endian = (Endianness)99;
+        Assert.Contains("Endian", Rejected(endian, ("v", "4660")));
+        var type = Command(); type.Parameters[1].Type = (CommandParameterType)99;
+        Assert.Contains("参数甲", Rejected(type, ("v", "4660")));
+        var undefined = Command(); undefined.Encoding = (CommandEncoding)99;
+        Assert.Contains("Encoding", Rejected(undefined, ("v", "4660")));
+    }
+
+    [Fact]
+    public void EnumOptionsStillHaveToBeInsideTheDeclaredRange()
+    {
+        var cmd = One(CommandEncoding.AsciiTemplate, new() { Type = CommandParameterType.Enum, EnumOptions = ["1", "50", "AUTO"], Max = 10 });
+        Assert.Contains("不大于 10", Rejected(cmd, ("v", "50")));
+        Assert.Equal("SET 1", Encoding.UTF8.GetString(Build(cmd, ("v", "1"))));
+        Assert.Equal("SET AUTO", Encoding.UTF8.GetString(Build(cmd, ("v", "AUTO")))); // 定义里写明的文字选项没有大小可比
+
+        var map = One(CommandEncoding.BinaryFrame, new() { Type = CommandParameterType.U8, EnumMap = [new("低", 1), new("高", 50)], Max = 10 });
+        Assert.Contains("10", Rejected(map, ("v", "高")));
+        Assert.Equal([1], Build(map, ("v", "低")));
+    }
+
+    [Fact]
+    public void CtmbsRequestSendsTheMappedValueNotTheLabel()
+    {
+        var cmd = One(CommandEncoding.CtmbsRequest, new() { Type = CommandParameterType.String, EnumMap = [new("快速", 5)] });
+        cmd.Parameters.Insert(0, new() { Name = "设备ID", Key = "deviceId", DefaultValue = "X1" });
+        Assert.Equal("GET /11+X1+set+5 /http/1.1", Encoding.UTF8.GetString(Build(cmd, ("v", "快速"))));
+
+        // 设备 ID 是文本：下拉选项只供选择，不转换成数值。
+        cmd.Parameters[0].EnumMap = [new("X1", 7)];
+        Assert.Equal("GET /11+X1+set+5 /http/1.1", Encoding.UTF8.GetString(Build(cmd, ("v", "快速"))));
+    }
+
+    /// <summary>无穷大和非数字的上下限不能保存成 JSON，也不能当作范围。</summary>
+    [Theory]
+    [InlineData(double.PositiveInfinity, null)]
+    [InlineData(null, double.NegativeInfinity)]
+    [InlineData(double.NaN, null)]
+    public void NonFiniteRange_IsAProblemOfTheDefinition(double? min, double? max)
+    {
+        var command = One(CommandEncoding.AsciiTemplate, new() { Key = "a", Name = "电流", Min = min, Max = max });
+        Assert.Contains("电流", CommandDefinition.FindProblem(command, complete: false));
+        Assert.Contains("有限", CommandDefinition.FindProblem(command, complete: true));
+    }
 }
