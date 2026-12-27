@@ -986,4 +986,162 @@ public sealed class CommandPageTests
         public Task SendAsync(byte[] data, CancellationToken ct = default) { Sent.Add([.. data]); return Task.CompletedTask; }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    // ---- 下拉参数的默认值与数字标签（PR #62 第三次复审）----
+
+    private const string Dat5 = "GET /21+X122PWZK0000+dat+5 /http/1.1\n";
+    private const string Dat05 = "GET /22+X122PWZK0000+dat+05 /http/1.1\n";
+    private const string Dat0 = "GET /21+X122PWZK0000+dat+0 /http/1.1\n";
+
+    /// <summary>只有一条命令的目录，从旧数据库载入或从文件导入。</summary>
+    private static async Task<RunningApp> LoadSingleCommandAsync(TempDatabase files, bool import, string command)
+    {
+        var json = "{\"Groups\":[{\"Id\":\"g\",\"Name\":\"G\",\"Commands\":[{\"Id\":\"c\",\"Name\":\"Set\"," + command + "}]}]}";
+        if (import) await files.CreateLegacyAsync(CustomCatalog());
+        else await files.CreateLegacyAsync(CustomCatalog(), json);
+        var app = await files.StartAsync();
+        if (import) await app.Commands.ImportCatalogFileAsync(files.WriteFile("import.json", json));
+        app.Commands.ResponseTimeoutMs = 1;
+        app.Commands.SelectedCommand = app.Commands.Groups.Single().Commands.Single();
+        return app;
+    }
+
+    private static string DatCommand(string mode) =>
+        "\"Encoding\":2,\"Template\":\"dat\",\"Parameters\":[{\"Key\":\"deviceId\",\"DefaultValue\":\"X122PWZK0000\"},{\"Name\":\"模式\",\"Key\":\"mode\"," + mode + "}]";
+
+    /// <summary>发送一次；reasons 为空时应写出 expected，否则不能写出任何字节，并说明原因。</summary>
+    private static async Task SendAndCheckAsync(DeviceCommandViewModel vm, RecordingConnection device, string? expected, params string[] reasons)
+    {
+        device.Sent.Clear();
+        await vm.SendSelectedCommandCommand.ExecuteAsync(null);
+        if (expected is not null)
+        {
+            Assert.Equal(expected, System.Text.Encoding.UTF8.GetString(Assert.Single(device.Sent)));
+            return;
+        }
+        Assert.Empty(device.Sent);
+        Assert.StartsWith("未发送", vm.WriteStatus);
+        foreach (var reason in reasons)
+        {
+            Assert.Contains(reason, vm.WriteStatus);
+            Assert.Contains(reason, vm.PreviewText);
+        }
+    }
+
+    /// <summary>载入或导入后不碰下拉框直接发送：默认值按标签、再按唯一的数值找选项，找不到时不发送，不能换成第一项。</summary>
+    [Theory]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"5\",\"Value\":5}]", "5", Dat5)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"0\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5}]", "历史", Dat5)]
+    [InlineData("\"Type\":0,\"DefaultValue\":\"5.0\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"05\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"5\",\"Value\":5},{\"Label\":\"05\",\"Value\":5}]", "05", Dat05)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "实时", Dat0)]
+    [InlineData("\"Type\":1,\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", "实时", Dat0)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"7\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", null, null)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"5\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"历史\",\"Value\":5},{\"Label\":\"05\",\"Value\":5}]", null, null)]
+    [InlineData("\"Type\":1,\"DefaultValue\":\"历史\",\"EnumMap\":[{\"Label\":\"实时\",\"Value\":0},{\"Label\":\"05\",\"Value\":5}]", null, null)]
+    [InlineData("\"Type\":3,\"DefaultValue\":\"5\",\"EnumOptions\":[\"0\",\"05\"]", null, null)]
+    public Task DropdownDefault_IsNeverReplacedByTheFirstChoice(string mode, string? selected, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, DatCommand(mode));
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            var parameter = app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode");
+            Assert.Equal(selected, parameter.Value);
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", "重新选择");
+            // 选了之后可以正常发送。
+            parameter.Value = parameter.Choices[0];
+            await SendAndCheckAsync(app.Commands, device, Dat0);
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
+
+    /// <summary>ASCII 模板和二进制帧用同一条规则。</summary>
+    [Theory]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"DefaultValue\":\"2\",\"EnumMap\":[{\"Label\":\"A\",\"Value\":1},{\"Label\":\"B\",\"Value\":2}]}]", "SET 2")]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"DefaultValue\":\"9\",\"EnumMap\":[{\"Label\":\"A\",\"Value\":1},{\"Label\":\"B\",\"Value\":2}]}]", null)]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":3,\"DefaultValue\":\"\",\"EnumOptions\":[\"ON\",\"OFF\"]}]", "SET ON")]
+    [InlineData("\"Encoding\":0,\"Template\":\"SET {v}\",\"AppendNewline\":false,\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":3,\"DefaultValue\":\"AUTO\",\"EnumOptions\":[\"ON\",\"OFF\"]}]", null)]
+    [InlineData("\"Encoding\":1,\"FrameHeader\":\"41\",\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"66\",\"EnumMap\":[{\"Label\":\"甲\",\"Value\":65},{\"Label\":\"乙\",\"Value\":66}]}]", "AB")]
+    [InlineData("\"Encoding\":1,\"FrameHeader\":\"41\",\"Parameters\":[{\"Name\":\"模式\",\"Key\":\"v\",\"Type\":4,\"DefaultValue\":\"67\",\"EnumMap\":[{\"Label\":\"甲\",\"Value\":65},{\"Label\":\"乙\",\"Value\":66}]}]", null)]
+    public Task DropdownDefault_FollowsTheSameRuleInEveryEncoding(string command, string? expected) => WpfTestHost.RunAsync(async () =>
+    {
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, command);
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", "重新选择");
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
+
+    /// <summary>旧库里的空白选项：选中它时不发送，不能换成默认值，也不能发它对应的数值。</summary>
+    [Theory]
+    [InlineData("", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"\",\"Value\":5}")]
+    [InlineData("", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\"\"}")]
+    [InlineData(" ", "{\"Label\":\"0\",\"Value\":0},{\"Label\":\" \",\"Value\":5}")]
+    public Task BlankChoice_IsNotSentAsTheDefault(string label, string choices) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await using var app = await LoadSingleCommandAsync(files, false, DatCommand("\"Type\":1,\"DefaultValue\":\"0\",\"EnumMap\":[" + choices + "]"));
+        await using var device = new RecordingConnection();
+        app.Bus.PublishConnectionChanged(device);
+        var parameter = app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode");
+        await SendAndCheckAsync(app.Commands, device, Dat0);
+        parameter.Value = label;
+        await SendAndCheckAsync(app.Commands, device, null, "模式", "空白");
+        parameter.Value = "0";
+        await SendAndCheckAsync(app.Commands, device, Dat0);
+        app.Bus.PublishConnectionChanged(null);
+    });
+
+    /// <summary>内置命令的下拉参数都写明了默认标签，不依赖“找不到就选第一项”。</summary>
+    [Fact]
+    public void BuiltInDropdowns_StartWithTheirDeclaredDefault()
+    {
+        var parameters = CommandCatalog.CreateDefault().Groups
+            .Concat(ProtocolConfig.CreateZdzC08().Commands).Concat(ProtocolConfig.CreateZdzC08MagneticOnly().Commands)
+            .Concat(ProtocolConfig.CreateCct5Gradiometer().Commands).Concat(ProtocolConfig.CreateCtmbs3X2000().Commands)
+            .SelectMany(g => g.Commands).SelectMany(c => c.Parameters).Select(p => new CommandParameterBinding(p)).Where(b => b.IsChoice).ToArray();
+        Assert.NotEmpty(parameters);
+        Assert.All(parameters, b =>
+        {
+            Assert.Contains(b.Definition.DefaultValue, b.Choices);
+            Assert.Equal(b.Definition.DefaultValue, b.Value);
+        });
+    }
+
+    /// <summary>按原文发送的数字标签只接受普通写法；其他写法会多出一段或提前换行，不发送并说明是哪个字符。</summary>
+    [Theory]
+    [InlineData(1, "05", 5, Dat05, null)]
+    [InlineData(0, "5.0", 5, "GET /23+X122PWZK0000+dat+5.0 /http/1.1\n", null)]
+    [InlineData(1, "-3", -3, "GET /22+X122PWZK0000+dat+-3 /http/1.1\n", null)]
+    [InlineData(1, "+5", 5, null, "第 1 个字符“+”")]
+    [InlineData(2, "5e+0", 5, null, "第 2 个字符“e”")]
+    [InlineData(0, "5\n", 5, null, "第 2 个字符换行（LF）")]
+    [InlineData(0, "5\r\n", 5, null, "第 2 个字符回车（CR）")]
+    [InlineData(0, " 5", 5, null, "第 1 个字符空格")]
+    [InlineData(0, "5\t", 5, null, "第 2 个字符制表符")]
+    [InlineData(0, "5.", 5, null, "第 2 个字符“.”")]
+    public Task NumericLabel_IsSentAsWrittenOnlyInPlainNotation(int type, string label, long value, string? expected, string? reason) => WpfTestHost.RunAsync(async () =>
+    {
+        var choices = "{\"Label\":\"实时\",\"Value\":0},{\"Label\":" + System.Text.Json.JsonSerializer.Serialize(label) + ",\"Value\":" + value + "}";
+        foreach (var import in new[] { false, true })
+        {
+            using var files = new TempDatabase();
+            await using var app = await LoadSingleCommandAsync(files, import, DatCommand("\"Type\":" + type + ",\"DefaultValue\":\"实时\",\"EnumMap\":[" + choices + "]"));
+            await using var device = new RecordingConnection();
+            app.Bus.PublishConnectionChanged(device);
+            await SendAndCheckAsync(app.Commands, device, Dat0);
+            app.Commands.CurrentParameters.Single(p => p.Definition.Key == "mode").Value = label;
+            await SendAndCheckAsync(app.Commands, device, expected, "模式", reason ?? "");
+            app.Bus.PublishConnectionChanged(null);
+        }
+    });
 }

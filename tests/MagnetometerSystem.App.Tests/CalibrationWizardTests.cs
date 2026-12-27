@@ -885,4 +885,24 @@ public class CalibrationWizardTests
         Assert.Contains("1 个样本含 NaN 或无穷大", f.Ortho.ValidationStatusText);
         f.Ortho.StopCollectingCommand.Execute(null);
     });
+
+    /// <summary>混合表头末尾有空列，时间的毫秒逗号没有加引号：整份拒绝，原样本不变。</summary>
+    [Theory]
+    [InlineData(';')]
+    [InlineData('\t')]
+    public Task CsvImport_KeepsTheSamplesWhenAMixedHeaderIsShiftedByOneColumn(char separator) => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync(new FakeDialogService { ConfirmAnswer = true });
+        var vm = f.Ortho;
+        vm.CurrentStep = 2;
+        vm.DataSource = CalibrationDataSource.File;
+        vm.FittingUnit = "nT";
+        var header = $"Date{separator}Time,X [nT],Y [nT],Z [nT],";
+        vm.ImportCsvFile(WriteCsv(f, "good.csv", header, $"2026-12-27{separator}12:00:00.123,4,5,6,", $"2026-12-27{separator}12:00:00.124,7,8,9,"));
+        AssertSamples(vm.CollectedData, [4, 5, 6], [7, 8, 9]);
+
+        vm.ImportCsvFile(WriteCsv(f, "shifted.csv", [header, .. Enumerable.Range(123, 100).Select(ms => $"2026-12-27{separator}12:00:00,{ms},1,2,3")]));
+        Assert.StartsWith("导入失败", vm.CollectionStatus);
+        AssertSamples(vm.CollectedData, [4, 5, 6], [7, 8, 9]);
+    });
 }

@@ -130,4 +130,57 @@ public class Ctmbs3X2000FrameTests
             () => Ctmbs3X2000FrameBuilder.RenderRequest(cmd, Empty));
         Assert.Contains("deviceId", ex.Message);
     }
+
+    // ---- 字段里不能有分段符和换行 ----
+
+    /// <summary>不论内容来自手填的值、默认值、下拉标签还是命令字，任何一段含 +、CR、LF 都会改变请求结构，不能构帧。</summary>
+    [Theory]
+    [InlineData("password", "a+b", "口令", "“+”")]
+    [InlineData("password", "ab\n", "口令", "换行")]
+    [InlineData("username", "a\rb", "用户名", "回车")]
+    [InlineData("deviceId", "X122PWZK+000", "设备ID", "“+”")]
+    [InlineData("deviceId", "X122PWZK0000\r\n", "设备ID", "回车")]
+    public void FieldWithASeparatorOrLineBreak_IsRejectedByName(string key, string value, string field, string character)
+    {
+        var supplied = Record.Exception(() => Bytes("登录", new() { [key] = value }));
+        var cmd = Find("登录");
+        cmd.Parameters.Single(p => p.Key == key).DefaultValue = value;
+        var byDefault = Record.Exception(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, Empty));
+        foreach (var error in new[] { supplied, byDefault })
+        {
+            Assert.IsType<FormatException>(error);
+            Assert.Contains(field, error.Message);
+            Assert.Contains(character, error.Message);
+        }
+    }
+
+    [Theory]
+    [InlineData("dat+0")]
+    [InlineData("stp\n")]
+    [InlineData("stp\r")]
+    public void MnemonicWithASeparatorOrLineBreak_IsRejected(string template)
+    {
+        var cmd = Find("停止实时推送");
+        cmd.Template = template;
+        Assert.Contains("命令字", Assert.Throws<FormatException>(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, Empty)).Message);
+    }
+
+    [Fact]
+    public void ChoiceWithASeparator_IsRejected()
+    {
+        var cmd = Find("启动实时推送");
+        var mode = cmd.Parameters.Single(p => p.Key == "mode");
+        mode.Type = CommandParameterType.Enum;
+        mode.EnumOptions = ["0", "5+1"];
+        Assert.Throws<FormatException>(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["mode"] = "5+1" }));
+        var id = cmd.Parameters.Single(p => p.Key == "deviceId");
+        id.EnumMap = [new("X1+5", 1)];
+        Assert.Throws<FormatException>(() => Ctmbs3X2000FrameBuilder.BuildRequestBytes(cmd, new Dictionary<string, string> { ["deviceId"] = "X1+5" }));
+    }
+
+    /// <summary>协议允许参数内部用空格再分字段，其他字符也照旧发送。</summary>
+    [Fact]
+    public void OtherCharactersInAField_AreSentUnchanged() =>
+        Assert.Equal("GET /33+X122PWZK0000+lin+a b+-1.5e-3_/ /http/1.1\n",
+            Encoding.UTF8.GetString(Bytes("登录", new() { ["username"] = "a b", ["password"] = "-1.5e-3_/" })));
 }

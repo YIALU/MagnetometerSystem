@@ -590,4 +590,42 @@ public class CalibrationCsvImporterTests
         AssertSamples(result.First, [1, 2, 3], [7, 8, 9]);
         Assert.Contains("分隔符", Assert.Single(result.SkippedDetails));
     }
+
+    // ---- 混合表头末尾有空列（PR #62 第三次复审）----
+
+    /// <summary>时间的毫秒逗号没有加引号，数值整体右移一列，占用了末尾的空列：不能把 123,1,2 当成 X,Y,Z。</summary>
+    [Theory]
+    [InlineData("Date;Time,X [nT],Y [nT],Z [nT],", "2026-12-27;12:00:00,123,1,2,3|2026-12-27;12:00:00,124,1,2,3")]
+    [InlineData("Date\tTime,X [nT],Y [nT],Z [nT],", "2026-12-27\t12:00:00,123,1,2,3|2026-12-27\t12:00:00,124,1,2,3")]
+    [InlineData("Time;X,Y,Z,", "t;1,5,2,3")]
+    [InlineData("Time\tX,Y,Z,", "t\t1,5,2,3")]
+    public void ValuesInTheUnnamedLastColumnOfAMixedHeader_AreRejected(string header, string rows)
+    {
+        var result = CalibrationCsvImporter.Parse([header, .. rows.Split('|')], dual: false);
+        Assert.Empty(result.First);
+        Assert.Contains("没有名称", result.Error);
+    }
+
+    /// <summary>对照：时间用小数点或加了引号，末尾的空列确实为空时，照常取值。</summary>
+    [Theory]
+    [InlineData("Date;Time,X [nT],Y [nT],Z [nT],", "2026-12-27;12:00:00.123,1,2,3,")]
+    [InlineData("Date\tTime,X [nT],Y [nT],Z [nT],", "2026-12-27\t12:00:00.123,1,2,3,")]
+    [InlineData("Date;Time,X [nT],Y [nT],Z [nT],", "2026-12-27;\"12:00:00,123\",1,2,3,")]
+    [InlineData("Date\tTime,X [nT],Y [nT],Z [nT],", "2026-12-27\t\"12:00:00,123\",1,2,3,")]
+    [InlineData("Time;X [nT],Y [nT],Z [nT],", "t;1,2,3,")]
+    public void EmptyLastColumnOfAMixedHeader_DoesNotMatter(string header, string row)
+    {
+        var result = CalibrationCsvImporter.Parse([header, row, row], dual: false);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [1, 2, 3], [1, 2, 3]);
+        Assert.Equal("nT", result.Unit);
+    }
+
+    [Fact]
+    public void RowWithAValueInTheUnnamedLastColumnOfAMixedHeader_IsSkippedWithAReason()
+    {
+        var result = CalibrationCsvImporter.Parse(["Time;X,Y,Z,", "t;1,2,3,", "t;1,5,2,3", "t;7,8,9,"], dual: false);
+        AssertSamples(result.First, [1, 2, 3], [7, 8, 9]);
+        Assert.Contains("有 5 列，表头有 4 列", Assert.Single(result.SkippedDetails));
+    }
 }
