@@ -372,7 +372,7 @@ public class StorageFaultAcquisitionTests
         public Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();
         public Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => inner.GetSessionsAsync();
         public Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string id, DateTime? startTime = null, DateTime? endTime = null) => inner.GetReadingsAsync(id, startTime, endTime);
-        public Task<ReadingPage> GetReadingsPageAsync(string id, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit) => inner.GetReadingsPageAsync(id, startTime, endTime, after, limit);
+        public Task<ReadingPage> GetReadingsPageAsync(string id, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default) => inner.GetReadingsPageAsync(id, startTime, endTime, after, limit, maxReadings, ct);
         public Task DeleteSessionAsync(string id, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null) => inner.DeleteSessionAsync(id, expectedReadings, progress);
         public Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string id) => inner.GetSessionDeletionInfoAsync(id);
         public Task<SessionDeletionInfo> RecoverSessionAsync(string id) => inner.RecoverSessionAsync(id);
@@ -406,7 +406,7 @@ public class StorageFaultAcquisitionTests
         public Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();
         public Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => inner.GetSessionsAsync();
         public Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string id, DateTime? startTime = null, DateTime? endTime = null) => inner.GetReadingsAsync(id, startTime, endTime);
-        public Task<ReadingPage> GetReadingsPageAsync(string id, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit) => inner.GetReadingsPageAsync(id, startTime, endTime, after, limit);
+        public Task<ReadingPage> GetReadingsPageAsync(string id, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default) => inner.GetReadingsPageAsync(id, startTime, endTime, after, limit, maxReadings, ct);
         public Task DeleteSessionAsync(string id, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null) => inner.DeleteSessionAsync(id, expectedReadings, progress);
         public Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string id) => inner.GetSessionDeletionInfoAsync(id);
         public Task<SessionDeletionInfo> RecoverSessionAsync(string id) => inner.RecoverSessionAsync(id);

@@ -134,11 +134,11 @@ public class HistoryReadTests(ITestOutputHelper output)
         public TaskCompletionSource SecondPage { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private void Observe() { if (Application.Current!.Dispatcher.CheckAccess()) Interlocked.Increment(ref ReadsOnUiThread); }
 
-        public override Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit)
+        public override Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default)
         {
             Observe();
             if (Interlocked.Increment(ref Pages) == 2) SecondPage.TrySetResult();
-            return base.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit);
+            return base.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit, maxReadings, ct);
         }
 
         public override Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string sessionId, DateTime? startTime = null, DateTime? endTime = null)

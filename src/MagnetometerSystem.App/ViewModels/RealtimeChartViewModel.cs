@@ -79,7 +79,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     }
 
     [ObservableProperty]
-    private string _statisticsText = "";
+    private string _statisticsText = "采集开始后显示。";
 
     /// <summary>
     /// 滚动统计表（原始值）；最多每 0.5 s 更新一次。通道不变时原地更新各行的数值，不重建行控件
@@ -312,9 +312,9 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
             // 关闭向导面板
             Wizard.Close();
 
-            _pendingStatisticsRows = null;
+            ClearLatestValues("等待读数，收到后显示。");
             ChartStarted?.Invoke();
-            RequestRedraw(); // 上面清空了单图；在此之前到达并画过的读数要重新画出
+            RequestRedraw(); // 上面清空了各张图；在此之前到达并画过的读数要重新画出
             _renderTimer.Start();
 
             // 恢复图表顺序
@@ -328,6 +328,7 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
         Application.Current?.Dispatcher.BeginInvoke(() =>
         {
             RefreshPlot();
+            if (StatisticsRows.Count == 0) StatisticsText = "暂无数据"; // 没收到读数就停止，不再是等待
             _renderTimer.Stop();
         });
     }
@@ -534,17 +535,23 @@ public partial class RealtimeChartViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ClearChart()
     {
-        _lastFrame = null;
-        _hoverTime = null;
         _samples.Clear();
         DataPointCount = 0;
-        StatisticsText = "暂无数据";
-        StatisticsRows.Clear();
-        _pendingStatisticsRows = null;
+        ClearLatestValues("暂无数据");
         Interval.ClearIntervalSelection();
         _pausedData = IsPaused ? CapturePlotData(includeAll: true) : null;
-        foreach (var config in ChannelConfigs) config.LatestValue = "—";
         ChartCleared?.Invoke();
+    }
+
+    /// <summary>清掉最新值、滚动统计和十字准线；<paramref name="statisticsText"/> 在下一条读数之前代替统计显示。</summary>
+    private void ClearLatestValues(string statisticsText)
+    {
+        _lastFrame = null;
+        _hoverTime = null;
+        _pendingStatisticsRows = null;
+        StatisticsRows.Clear();
+        StatisticsText = statisticsText;
+        foreach (var config in ChannelConfigs) config.LatestValue = "—";
     }
 
     public void ZoomTimeWindow(double factor)

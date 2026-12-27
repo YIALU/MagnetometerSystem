@@ -191,10 +191,42 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     }
 
     /// <summary>会话最后一条读数的时间（UTC）；没有读数时为 null。</summary>
-    private static async Task<DateTime?> LastReadingAsync(SqliteConnection conn, string sessionId, SqliteTransaction? tx = null) =>
+    private static async Task<DateTime?> LastReadingAsync(SqliteConnection conn, string sessionId) =>
         await conn.ExecuteScalarAsync<string?>(
-            "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId }, tx)
+            "SELECT timestamp FROM readings WHERE session_id = @sessionId ORDER BY timestamp DESC LIMIT 1", new { sessionId })
             is { } last ? ParseUtc(last) : null;
+
+    /// <summary>
+    /// 与 <see cref="LastReadingAsync"/> 相同，但适用于早期版本创建的会话：带不同时区偏移的文本，最大的不一定是最晚的。
+    /// 本次运行采集的会话只有当前格式，不需要这样扫描。
+    /// </summary>
+    private DateTime? LatestInstant(string sessionId)
+    {
+        using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
+        using var tx = conn.BeginTransaction(deferred: true);
+        DateTime? latest = null;
+        long skipped = 0, firstSkipped = 0;
+        void Skip(long id) { if (skipped++ == 0) firstSkipped = id; }
+        foreach (var (id, text) in conn.Query<(long, string)>(
+                     "SELECT id, timestamp FROM readings WHERE session_id = @sessionId AND timestamp GLOB @UtcTextFormat ORDER BY timestamp DESC",
+                     new { sessionId, UtcTextFormat }, tx, buffered: false))
+        {
+            latest = TryParseUtc(text);
+            if (latest != null) break;
+            Skip(id);
+        }
+        foreach (var (id, text) in conn.Query<(long, string)>(
+                     "SELECT id, timestamp FROM readings WHERE session_id = @sessionId AND timestamp NOT GLOB @UtcTextFormat",
+                     new { sessionId, UtcTextFormat }, tx, buffered: false))
+        {
+            if (TryParseUtc(text) is not { } utc) Skip(id);
+            else if (latest == null || utc > latest) latest = utc;
+        }
+        // 不能因为个别读数让整个会话无法恢复；读数本身保留不变，之后读取时仍会明确报出。
+        if (skipped > 0)
+            Trace.TraceWarning($"恢复会话 {sessionId}：{skipped} 条读数的时间无法识别，没有用来确定结束时间；第一条是第 {firstSkipped} 号读数");
+        return latest;
+    }
 
     private static async Task<DateTime?> StartedAtAsync(SqliteConnection conn, string sessionId, SqliteTransaction? tx = null) =>
         await conn.ExecuteScalarAsync<string?>("SELECT started_at FROM sessions WHERE id = @sessionId", new { sessionId }, tx)
@@ -354,7 +386,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             sessions.Add(session);
         }
 
-        return sessions;
+        // 早期版本写入的开始时间可能带不同的时区偏移，文本顺序不等于先后。
+        return sessions.OrderByDescending(s => s.StartedAtUtc).ToList();
     }
 
     /// <inheritdoc />
@@ -366,7 +399,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
 
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
             "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
-        if (sensorTypeName == null) return [];
+        if (sensorTypeName == null) throw SessionGone();
         await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         var legacyTable = await conn.ExecuteScalarAsync<string?>(
             "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
@@ -383,7 +416,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         if (startTime.HasValue || endTime.HasValue)
             sql += TimeRangeCondition(conn, parameters, startTime, endTime);
 
-        sql += " ORDER BY julianday(timestamp), id";
+        sql += " ORDER BY timestamp, id"; // 沿索引读取；当前格式的文本顺序就是时间先后
 
         var rows = await conn.QueryAsync(sql, parameters, tx);
         var readings = new List<MagnetometerReading>();
@@ -393,20 +426,36 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             readings.Add(MapRowToReading(row, channelNames, sensorType));
         }
 
+        // 早期版本写入的文本可能带不同的时区偏移，与分页读取一样按 UTC 时刻和 ID 排列。
+        readings.Sort((a, b) => a.TimestampUtc != b.TimestampUtc ? a.TimestampUtc.CompareTo(b.TimestampUtc) : a.Id.CompareTo(b.Id));
         return readings;
     }
 
     /// <inheritdoc />
     public async Task<ReadingPage> GetReadingsPageAsync(
-        string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit)
+        string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit,
+        long maxReadings = long.MaxValue, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        DateTime startUtc = startTime.ToUniversalTime(), endUtc = endTime.ToUniversalTime();
+        if (after != null && (after.SessionId != sessionId || after.StartUtc != startUtc || after.EndUtc != endUtc))
+            throw new ArgumentException("续读位置属于另一个会话或时间区间，不能用于这次读取。", nameof(after));
+        try { return await ReadPageAsync(sessionId, startUtc, endUtc, after, limit, maxReadings, ct); }
+        catch (SqliteException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
+    }
+
+    private async Task<ReadingPage> ReadPageAsync(
+        string sessionId, DateTime startUtc, DateTime endUtc, ReadingPageCursor? after, int limit, long maxReadings, CancellationToken ct)
+    {
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
         using var tx = conn.BeginTransaction(deferred: true); // 删除标记与数据取自同一快照
+        // 确认大会话的格式要扫描整段索引，一条语句就可能要一秒以上：取消时让 SQLite 立即停下。
+        using var interrupt = ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(conn.Handle!));
+        ct.ThrowIfCancellationRequested();
 
         var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
             "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
-        if (sensorTypeName == null) return new ReadingPage([], [], null);
+        if (sensorTypeName == null) throw SessionGone(); // 返回空页会被当成已读完
         await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
         var legacyTable = await conn.ExecuteScalarAsync<string?>(
             "SELECT legacy_data_table FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
@@ -415,12 +464,22 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         var channelNames = await GetChannelNamesAsync(conn, sessionId, tx);
         Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
 
+        // 首页确认会话里有没有当前格式以外的时间文本；没有时文本顺序就是 UTC 顺序。
+        after ??= new ReadingPageCursor(sessionId, startUtc, endUtc)
+        {
+            OrderedIds = await HasOldFormatAsync(conn, tx, sessionId)
+                ? OrderIdsByUtc(conn, tx, sessionId, startUtc, endUtc, maxReadings, ct) : null
+        };
+        ct.ThrowIfCancellationRequested();
+        if (after.OrderedIds != null)
+            return await ReadOrderedPageAsync(conn, tx, after, limit, channelNames, sensorType);
+
         // 键集分页：沿 (session_id, timestamp) 索引及隐含的 id 前进，每页只取 limit 行，不重复、不遗漏。
         var parameters = new DynamicParameters();
         parameters.Add("SessionId", sessionId);
         var sql = "SELECT id, session_id, timestamp, data FROM readings WHERE session_id = @SessionId"
-            + TimeRangeCondition(conn, parameters, startTime, endTime);
-        if (after != null)
+            + TimeRangeCondition(conn, parameters, startUtc, endUtc);
+        if (after.Position > 0)
         {
             sql += " AND (timestamp, id) > (@AfterTimestamp, @AfterId)";
             parameters.Add("AfterTimestamp", after.Timestamp);
@@ -430,16 +489,79 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         parameters.Add("Limit", limit);
 
         var readings = new List<MagnetometerReading>();
-        var utcTimestamps = new List<DateTime>();
-        ReadingPageCursor? last = null;
+        string lastTimestamp = "";
         foreach (var row in await conn.QueryAsync(sql, parameters, tx))
         {
             readings.Add(MapRowToReading(row, channelNames, sensorType));
-            utcTimestamps.Add(ParseUtc((string)row.timestamp));
-            last = new ReadingPageCursor((string)row.timestamp, (long)row.id);
+            lastTimestamp = (string)row.timestamp;
         }
-        return new ReadingPage(readings, utcTimestamps, readings.Count == limit ? last : null);
+        int position = after.Position + readings.Count;
+        if (position > maxReadings) throw new ReadingLimitExceededException(maxReadings);
+        return new ReadingPage(readings, readings.Select(r => r.TimestampUtc).ToArray(), readings.Count == limit
+            ? after with { Timestamp = lastTimestamp, Id = readings[^1].Id, Position = position } : null);
     }
+
+    /// <summary>
+    /// 会话里有没有带偏移或无时区标记的时间文本，只有早期版本会写入。
+    /// 有接收记录的会话由 v0.6.42 或以后的版本创建并写入：会话只由创建它的程序写入，时间一律写成当前格式，不必检查。
+    /// 其他会话要扫描整段索引才能确认没有。
+    /// </summary>
+    private static async Task<bool> HasOldFormatAsync(SqliteConnection conn, SqliteTransaction tx, string sessionId) =>
+        await conn.ExecuteScalarAsync<long>("SELECT EXISTS(SELECT 1 FROM session_receipts WHERE session_id = @sessionId)", new { sessionId }, tx) == 0
+        && await conn.ExecuteScalarAsync<long>(
+            "SELECT EXISTS(SELECT 1 FROM readings WHERE session_id = @sessionId AND timestamp NOT GLOB @UtcTextFormat)",
+            new { sessionId, UtcTextFormat }, tx) != 0;
+
+    /// <summary>
+    /// 区间内全部读数的编号，按 UTC 时刻和编号排列。早期格式的文本无法沿索引按 UTC 前进，每页重排一次又会让用时随条数的平方增长，
+    /// 因此只在首页排一次，由续读位置带着走。随时可以取消；超过条数上限时立即停止。
+    /// </summary>
+    private static long[] OrderIdsByUtc(SqliteConnection conn, SqliteTransaction tx, string sessionId,
+        DateTime startUtc, DateTime endUtc, long maxReadings, CancellationToken ct)
+    {
+        var (startText, endText) = TextRange(startUtc, endUtc);
+        var order = new UtcOrder();
+        using var command = conn.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = "SELECT id, timestamp FROM readings WHERE session_id = $session ORDER BY timestamp, id"; // 只读覆盖索引
+        command.Parameters.AddWithValue("$session", sessionId);
+        using (var reader = command.ExecuteReader())
+        {
+            for (int row = 0; reader.Read(); row++)
+            {
+                if (row % 1024 == 0) ct.ThrowIfCancellationRequested();
+                var (id, text) = (reader.GetInt64(0), reader.GetString(1));
+                if (TryParseUtc(text) is not { } utc)
+                {
+                    // 与 TimeRangeCondition 一致：格式与当前相同的按文本判断是否在区间内，其他的无法判断。
+                    if (IsUtcTextFormat(text) && (string.CompareOrdinal(text, startText) < 0 || string.CompareOrdinal(text, endText) > 0)) continue;
+                    throw UnreadableTimestamp(sessionId, id, text);
+                }
+                if (utc < startUtc || utc > endUtc) continue;
+                order.Add(utc.Ticks, id);
+                if (order.Count > maxReadings) throw new ReadingLimitExceededException(maxReadings);
+            }
+        }
+        return order.TakeIds(ct);
+    }
+
+    private static async Task<ReadingPage> ReadOrderedPageAsync(SqliteConnection conn, SqliteTransaction tx,
+        ReadingPageCursor after, int limit, string[] channelNames, SensorType sensorType)
+    {
+        var ids = after.OrderedIds!.Skip(after.Position).Take(limit).ToArray();
+        // “+”让 SQLite 按主键逐条取，不改走会话索引。
+        var rows = (await conn.QueryAsync(
+            "SELECT id, session_id, timestamp, data FROM readings WHERE id IN (SELECT value FROM json_each(@ids)) AND +session_id = @SessionId",
+            new { ids = JsonSerializer.Serialize(ids), after.SessionId }, tx)).ToDictionary(row => (long)row.id);
+        if (rows.Count != ids.Length) throw new InvalidOperationException("读取期间会话中的部分读数已被删除，读到的数据不完整，不能使用。");
+        var readings = new List<MagnetometerReading>(ids.Length);
+        foreach (var id in ids) readings.Add(MapRowToReading(rows[id], channelNames, sensorType));
+        int position = after.Position + ids.Length;
+        return new ReadingPage(readings, readings.Select(r => r.TimestampUtc).ToArray(),
+            position == after.OrderedIds!.Count ? null : after with { Position = position });
+    }
+
+    private static InvalidOperationException SessionGone() => new("该会话已不存在，可能已在另一个窗口中删除。");
 
     /// <inheritdoc />
     public Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string sessionId) => Task.Run(async () =>
@@ -461,6 +583,8 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     public Task<SessionDeletionInfo> RecoverSessionAsync(string sessionId) => Task.Run(async () =>
     {
         using var hold = HoldIdleSession(sessionId);
+        // 会话锁已持有，不会再有新读数；大会话要扫描整段索引，在取得写入轮次之前完成。
+        var last = LatestInstant(sessionId);
         await _writeTurn.WaitAsync();
         try
         {
@@ -473,7 +597,7 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             {
                 var startedAt = (await StartedAtAsync(conn, sessionId, tx))!.Value;
                 // 真实结束时刻已不可知，取最后一条读数；设备时间可能超前，不晚于采集时记下的接收时间，与现在的电脑时间无关。
-                var ended = await LastReadingAsync(conn, sessionId, tx) ?? startedAt;
+                var ended = last ?? startedAt;
                 if (await LastReceiptAsync(conn, tx, sessionId) is { } received)
                 {
                     if (ended > received) ended = received;
@@ -660,15 +784,15 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
         string sessionId, string? correctionProfileId = null)
     {
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
-
-        var channelNames = await GetChannelNamesAsync(conn, sessionId);
-        var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
-            "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId });
-        Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
-
-        // 同一快照内先解析可见版本再读取，避免读取途中版本切换。
+        // 同一快照内先解析可见版本再读取，避免读取途中版本切换或会话被删除。
         using var tx = conn.BeginTransaction(deferred: true);
+
+        var sensorTypeName = await conn.ExecuteScalarAsync<string?>(
+            "SELECT sensor_type FROM sessions WHERE id = @Id", new { Id = sessionId }, tx);
+        if (sensorTypeName == null) throw SessionGone();
         await ThrowIfDeletionPendingAsync(conn, tx, sessionId);
+        var channelNames = await GetChannelNamesAsync(conn, sessionId, tx);
+        Enum.TryParse<SensorType>(sensorTypeName, out var sensorType);
         var generations = (await GetVisibleGenerationsAsync(conn, tx, sessionId, correctionProfileId))
             .ToDictionary(g => g.StorageId, g => g.VersionId);
         if (generations.Count == 0) return [];
@@ -677,16 +801,17 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
             SELECT id, original_reading_id, session_id, timestamp, correction_profile_id,
                    data, corrected_at
             FROM corrected_readings WHERE session_id = @SessionId AND correction_profile_id IN @StorageIds
-            ORDER BY timestamp ASC
             """;
 
         var rows = await conn.QueryAsync(sql, new { SessionId = sessionId, StorageIds = generations.Keys }, tx);
-        var result = new List<CorrectedReading>();
+        var result = new List<(DateTime Utc, CorrectedReading Reading)>();
         foreach (var row in rows)
         {
-            result.Add(MapRowToCorrectedReading(row, generations[(string)row.correction_profile_id], channelNames, sensorType));
+            CorrectedReading reading = MapRowToCorrectedReading(row, generations[(string)row.correction_profile_id], channelNames, sensorType);
+            result.Add((ParseUtc((string)row.timestamp), reading));
         }
-        return result;
+        // 与原始读数的顺序相同：UTC 时刻，再按原始读数的 ID。
+        return result.OrderBy(r => r.Utc).ThenBy(r => r.Reading.OriginalReadingId).Select(r => r.Reading).ToList();
     }
 
     /// <inheritdoc />
@@ -976,13 +1101,14 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     {
         var dataJson = (string)row.data;
         var (values, original, isCal, isOrtho) = ParseDataJson(dataJson, channelNames);
+        DateTime utc = TryParseUtc((string)row.timestamp) ?? throw UnreadableTimestamp((string)row.session_id, (long)row.id, (string)row.timestamp);
 
         return new MagnetometerReading
         {
             Id = (long)row.id,
             SessionId = (string)row.session_id,
-            Timestamp = ParseUtcAsLocal((string)row.timestamp),
-            TimestampUtc = ParseUtc((string)row.timestamp),
+            Timestamp = utc.ToLocalTime(),
+            TimestampUtc = utc,
             ChannelValues = values,
             SensorType = sensorType,
             OriginalChannelValues = original,
@@ -1087,16 +1213,31 @@ public partial class SqliteStorageService : IDataStorageService, IDisposable
     {
         var start = startTime?.ToUniversalTime() ?? DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
         var end = endTime?.ToUniversalTime() ?? DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
-        parameters.Add("StartTime", start.ToString("O"));
-        parameters.Add("EndTime", end.ToString("O"));
+        var (startText, endText) = TextRange(start, end);
+        parameters.Add("StartTime", startText);
+        parameters.Add("EndTime", endText);
         parameters.Add("StartTicks", start.Ticks);
         parameters.Add("EndTicks", end.Ticks);
         // 作为参数传入：写在 SQL 里时 Dapper 会把 ?T? 当成位置参数。
-        parameters.Add("UtcFormat", "????-??-??T??:??:??.???????Z");
+        parameters.Add("UtcFormat", UtcTextFormat);
         conn.CreateFunction("utc_ticks", (string? text) => TryParseUtc(text)?.Ticks, isDeterministic: true);
         return " AND CASE WHEN timestamp GLOB @UtcFormat THEN timestamp BETWEEN @StartTime AND @EndTime"
-            + " ELSE utc_ticks(timestamp) BETWEEN @StartTicks AND @EndTicks END";
+            // 无法识别的算在区间内：读到这一条时明确失败，不能静默略过。
+            + " ELSE COALESCE(utc_ticks(timestamp), @StartTicks) BETWEEN @StartTicks AND @EndTicks END";
     }
+
+    /// <summary>当前格式文本的区间边界。不限的一端连日期无效的文本（如 0000 年）也包括在内，读到时明确失败。</summary>
+    private static (string Start, string End) TextRange(DateTime startUtc, DateTime endUtc) =>
+        (startUtc.Ticks == DateTime.MinValue.Ticks ? "" : startUtc.ToString("O"), endUtc.Ticks == DateTime.MaxValue.Ticks ? "\uFFFF" : endUtc.ToString("O"));
+
+    /// <summary>与 <see cref="UtcTextFormat"/> 相同的判断。</summary>
+    private static bool IsUtcTextFormat(string text) => text is [_, _, _, _, '-', _, _, '-', _, _, 'T', _, _, ':', _, _, ':', _, _, '.', _, _, _, _, _, _, _, 'Z'];
+
+    private static FormatException UnreadableTimestamp(string sessionId, long readingId, string text) =>
+        new($"会话 {sessionId} 的第 {readingId} 号读数的时间“{text}”无法识别，不能确定先后，没有读取。");
+
+    /// <summary>当前写入的时间格式（GLOB）：固定宽度的 UTC 文本，文本顺序就是时间先后。</summary>
+    private const string UtcTextFormat = "????-??-??T??:??:??.???????Z";
 
     private static DateTime? TryParseUtc(string? iso)
     {

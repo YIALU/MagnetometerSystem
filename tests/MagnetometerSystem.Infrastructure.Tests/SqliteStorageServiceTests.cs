@@ -238,8 +238,8 @@ public class SqliteStorageServiceTests : IAsyncLifetime
         var sessions = await _service.GetSessionsAsync();
         Assert.DoesNotContain(sessions, s => s.Id == sessionId);
 
-        var remainingReadings = await _service.GetReadingsAsync(sessionId);
-        Assert.Empty(remainingReadings);
+        // 已删除的会话要说明原因，不能当成没有数据。
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _service.GetReadingsAsync(sessionId));
     }
 
     [Fact]

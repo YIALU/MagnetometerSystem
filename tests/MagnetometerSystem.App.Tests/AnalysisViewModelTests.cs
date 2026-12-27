@@ -285,14 +285,14 @@ public class AnalysisViewModelTests
         public int ChunkCalls { get; private set; }
         public Func<ReadingPage, ReadingPage>? Transform { get; init; }
 
-        public async Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit)
+        public async Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default)
         {
             if (++ChunkCalls == 1)
             {
                 FirstChunkRequested.TrySetResult();
                 await Release.Task;
             }
-            var page = await inner.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit);
+            var page = await inner.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit, maxReadings, ct);
             return Transform?.Invoke(page) ?? page;
         }
 

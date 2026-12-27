@@ -1546,17 +1546,24 @@ def run_headless(args, protocol: Protocol):
     deadline = time.monotonic() + args.seconds if args.seconds > 0 else None
     next_report = time.monotonic() + 1
     failed = False
+
+    def drain() -> bool:
+        """打印已有事件；发送停止或串口出错时返回 True。"""
+        bad = False
+        while not engine.events.empty():
+            kind, payload = engine.events.get_nowait()
+            if kind == "rx":
+                print("← " + describe_rx(payload))
+            elif kind in ("warn", "error", "info", "stopped"):
+                print(payload)
+            bad = bad or kind in ("stopped", "error")
+        return bad
+
     try:
-        while engine.alive and (deadline is None or time.monotonic() < deadline):
+        while deadline is None or time.monotonic() < deadline:
             time.sleep(0.05)
-            while not engine.events.empty():
-                kind, payload = engine.events.get_nowait()
-                if kind == "rx":
-                    print("← " + describe_rx(payload))
-                elif kind in ("warn", "error", "info", "stopped"):
-                    print(payload)
-                if kind == "stopped":
-                    failed = True
+            alive = engine.alive   # 先看线程再取事件：线程结束前发出的错误不会漏掉
+            failed = drain() or not alive   # 发送线程不会自己结束，除非出错
             if failed:
                 break   # 无窗口时不能手动重新开始：发送已停止就结束，以失败退出
             if time.monotonic() >= next_report:
@@ -1567,6 +1574,7 @@ def run_headless(args, protocol: Protocol):
         pass
     finally:
         engine.close()
+    failed = drain() or failed
     s = engine.stats
     print(f"结束：正常 {s.good} 帧，坏校验 {s.bad}，截断 {s.truncated}，噪声 {s.noise}，"
           f"共 {s.bytes_sent} B，收到 {s.rx_bytes} B，写超时 {s.write_timeouts}，不确定 {s.uncertain} 帧，未发出 {s.unsent} 帧")

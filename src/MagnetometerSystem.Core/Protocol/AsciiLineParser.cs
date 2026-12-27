@@ -12,7 +12,7 @@ namespace MagnetometerSystem.Core.Protocol;
 /// </summary>
 public class AsciiLineParser : IDataParser
 {
-    // 上限与 ConfigurableAsciiParser 相同：单行（不含行尾），以及调用方一直不取数时未处理的数据。
+    // 上限与 ConfigurableAsciiParser 相同：单行正文（不含 LF 或 CRLF 行尾），以及调用方一直不取数时未处理的数据。
     private const int MaxLineLength = 131072;
     private const int MaxPendingBytes = 32 * MaxLineLength;
     private readonly ParserBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
@@ -62,7 +62,9 @@ public class AsciiLineParser : IDataParser
             // 查找行尾 \n
             int newlinePos = _ringBuffer.IndexOf((byte)'\n');
             int length = newlinePos < 0 ? _ringBuffer.Count : newlinePos;
-            if (_discardingLine || length > MaxLineLength)
+            // 末尾的 CR 是 CRLF 的一半，不算正文；LF 可能在下一包。
+            int body = length > 0 && _ringBuffer.Peek(length - 1) == '\r' ? length - 1 : length;
+            if (_discardingLine || body > MaxLineLength)
             {
                 _ringBuffer.Skip(newlinePos < 0 ? length : newlinePos + 1);
                 _discardingLine = newlinePos < 0;

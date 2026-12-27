@@ -15,7 +15,7 @@ internal class StorageDecorator(IDataStorageService inner) : IDataStorageService
     public virtual Task RetryPendingWritesAsync() => inner.RetryPendingWritesAsync();
     public virtual Task<IReadOnlyList<SessionInfo>> GetSessionsAsync() => inner.GetSessionsAsync();
     public virtual Task<IReadOnlyList<MagnetometerReading>> GetReadingsAsync(string sessionId, DateTime? startTime = null, DateTime? endTime = null) => inner.GetReadingsAsync(sessionId, startTime, endTime);
-    public virtual Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit) => inner.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit);
+    public virtual Task<ReadingPage> GetReadingsPageAsync(string sessionId, DateTime startTime, DateTime endTime, ReadingPageCursor? after, int limit, long maxReadings = long.MaxValue, CancellationToken ct = default) => inner.GetReadingsPageAsync(sessionId, startTime, endTime, after, limit, maxReadings, ct);
     public virtual Task<SessionDeletionInfo> GetSessionDeletionInfoAsync(string sessionId) => inner.GetSessionDeletionInfoAsync(sessionId);
     public virtual Task<SessionDeletionInfo> RecoverSessionAsync(string sessionId) => inner.RecoverSessionAsync(sessionId);
     public virtual Task DeleteSessionAsync(string sessionId, long? expectedReadings = null, IProgress<SessionDeletionProgress>? progress = null) => inner.DeleteSessionAsync(sessionId, expectedReadings, progress);
