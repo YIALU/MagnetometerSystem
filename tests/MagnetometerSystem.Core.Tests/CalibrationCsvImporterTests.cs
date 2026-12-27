@@ -347,10 +347,10 @@ public class CalibrationCsvImporterTests
         Assert.Null(result.Error);
         AssertSamples(result.First, [1.5, 2.5, 3.5]);
 
-        // 没有引号时表头本身分不清列。
-        var unclear = CalibrationCsvImporter.Parse(["X;Y;Z;Temp, board", "1,5;2,5;3,5;25,1"], dual: false);
-        Assert.Empty(unclear.First);
-        Assert.Contains("逗号", unclear.Error);
+        // 没有引号时，只有按分号才能找到三轴，数据的列数也与之相符，列名里的逗号不影响读取。
+        var unquoted = CalibrationCsvImporter.Parse(["X;Y;Z;Temp, board", "1,5;2,5;3,5;25,1"], dual: false);
+        Assert.Null(unquoted.Error);
+        AssertSamples(unquoted.First, [1.5, 2.5, 3.5]);
     }
 
     [Fact]

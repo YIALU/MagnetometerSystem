@@ -19,16 +19,17 @@ public static class Ctmbs3X2000FrameBuilder
     /// </summary>
     public static string RenderRequest(DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
+        CommandDefinition.ThrowIfInvalid(cmd);
         var deviceId = ResolveDeviceId(cmd, paramValues);
         foreach (var p in cmd.Parameters)
         {
             var value = ResolveValue(p, paramValues);
-            CommandParameterValidator.Validate(p, value, value, asText: true);
+            CommandParameterValidator.Validate(p, value, CommandFrameBuilder.ResolveEnumValue(p, value), asText: true);
         }
         var mnemonic = cmd.Template ?? "";
         var trailing = cmd.Parameters
             .Where(p => p.Key != "deviceId")
-            .Select(p => ResolveValue(p, paramValues));
+            .Select(p => CommandFrameBuilder.ResolveEnumValue(p, ResolveValue(p, paramValues)));
 
         var inner = deviceId + "+" + mnemonic;
         foreach (var t in trailing)
@@ -62,7 +63,7 @@ public static class Ctmbs3X2000FrameBuilder
         if (string.IsNullOrEmpty(raw))
             throw new InvalidOperationException(
                 $"CTMBS 请求的 deviceId 为空（命令 '{cmd.Name}'）");
-        return raw;
+        return CommandFrameBuilder.ResolveEnumValue(def, raw);
     }
 
     /// <summary>取参数运行时值，缺失时回落到默认值（与 CommandFrameBuilder 一致）。</summary>

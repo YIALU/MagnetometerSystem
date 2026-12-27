@@ -4,6 +4,7 @@ namespace MagnetometerSystem.Core.Helpers;
 /// 简易公式求值器（Shunting-yard 算法）
 /// 支持变量：CH0~CH7、Total
 /// 支持运算：+ - * / sqrt abs pow；一元负号可用于数字、变量、括号和函数，优先级高于乘除（2*-CH0、-CH0*CH1）。
+/// 从文档复制来的数学负号（U+2212）按减号处理；其他无法识别的内容不跳过，以 <see cref="FormatException"/> 说明位置。
 /// 不支持 ^，乘方用 pow：-pow(CH0,2) 先乘方再取负，pow(-CH0,2) 先取负再乘方。
 /// 示例公式：CH0 / CH1、sqrt(CH0*CH0 + CH1*CH1 + CH2*CH2)
 /// </summary>
@@ -123,6 +124,14 @@ public class FormulaEvaluator
         }
     }
 
+    /// <summary>公式中无法识别的内容及其位置；没有时为 null。空公式、变量是否存在不在这里检查。</summary>
+    public static string? FindUnrecognizedText(string? formula)
+    {
+        if (string.IsNullOrWhiteSpace(formula)) return null;
+        try { Tokenize(formula); return null; }
+        catch (FormatException ex) { return ex.Message; }
+    }
+
     #region Tokenizer & Parser
 
     private enum TokenType { Number, Variable, Operator, Negate, Function, LeftParen, RightParen, Comma }
@@ -136,6 +145,7 @@ public class FormulaEvaluator
         while (i < formula.Length)
         {
             char c = formula[i];
+            if (c == '\u2212') c = '-'; // 数学负号
 
             if (char.IsWhiteSpace(c)) { i++; continue; }
 
@@ -151,14 +161,8 @@ public class FormulaEvaluator
                 {
                     // 后面紧跟数字时直接读成负数，否则作为取负运算
                     i++;
-                    int start = i;
-                    while (i < formula.Length && (char.IsDigit(formula[i]) || formula[i] == '.'))
-                        i++;
-                    if (i > start && double.TryParse(formula[start..i], System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out double negVal))
-                    {
-                        tokens.Add(new Token(TokenType.Number, Value: -negVal));
-                    }
+                    if (i < formula.Length && (char.IsDigit(formula[i]) || formula[i] == '.'))
+                        tokens.Add(new Token(TokenType.Number, Value: -ReadNumber(formula, ref i)));
                     else tokens.Add(new Token(TokenType.Negate));
                     continue;
                 }
@@ -170,14 +174,7 @@ public class FormulaEvaluator
 
             if (char.IsDigit(c) || c == '.')
             {
-                int start = i;
-                while (i < formula.Length && (char.IsDigit(formula[i]) || formula[i] == '.'))
-                    i++;
-                if (double.TryParse(formula[start..i], System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out double val))
-                {
-                    tokens.Add(new Token(TokenType.Number, Value: val));
-                }
+                tokens.Add(new Token(TokenType.Number, Value: ReadNumber(formula, ref i)));
                 continue;
             }
 
@@ -201,9 +198,23 @@ public class FormulaEvaluator
                 continue;
             }
 
-            i++; // 跳过未识别字符
+            // 跳过会改变公式的含义（例如丢掉负号或括号）。不可见字符也能凭编码找到。
+            var rune = System.Text.Rune.TryGetRuneAt(formula, i, out var r) ? r : System.Text.Rune.ReplacementChar;
+            throw new FormatException($"第 {i + 1} 个字符“{rune}”（U+{rune.Value:X4}）无法识别，请改正或删除");
         }
         return tokens;
+    }
+
+    /// <summary>从 <paramref name="i"/> 读一个数字并移到它后面；读不成数字时说明位置，不丢掉这一段。</summary>
+    private static double ReadNumber(string formula, ref int i)
+    {
+        int start = i;
+        while (i < formula.Length && (char.IsDigit(formula[i]) || formula[i] == '.'))
+            i++;
+        return double.TryParse(formula[start..i], System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out double value)
+            ? value
+            : throw new FormatException($"第 {start + 1} 个字符起的“{formula[start..i]}”不是有效的数字");
     }
 
     private static int Precedence(string op) => op switch

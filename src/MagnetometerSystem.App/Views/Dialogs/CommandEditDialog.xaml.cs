@@ -22,7 +22,7 @@ public partial class CommandEditDialog : Window
     {
         _command = command;
         Title = title;
-        Parameters = new ObservableCollection<CommandParameter>(command.Parameters.Select(Clone));
+        Parameters = new ObservableCollection<CommandParameter>((command.Parameters ?? []).Where(p => p is not null).Select(Clone));
 
         InitializeComponent();
         DataContext = this;
@@ -34,8 +34,8 @@ public partial class CommandEditDialog : Window
 
         if (command.Encoding == CommandEncoding.AsciiTemplate)
             AsciiRadio.IsChecked = true;
-        else
-            BinaryRadio.IsChecked = true;
+        else if (Enum.IsDefined(command.Encoding))
+            BinaryRadio.IsChecked = true; // 编码方式无法识别时两个都不选，由用户决定
 
         TemplateBox.Text = command.Template;
         AppendNewlineCheckBox.IsChecked = command.AppendNewline;
@@ -47,6 +47,7 @@ public partial class CommandEditDialog : Window
         UpdateModeVisibility();
     }
 
+    // 已保存的命令可能带有写成 null 的选项：去掉后仍可打开编辑，改好再保存。
     private static CommandParameter Clone(CommandParameter p) => new()
     {
         Name = p.Name,
@@ -56,8 +57,8 @@ public partial class CommandEditDialog : Window
         Unit = p.Unit,
         Min = p.Min,
         Max = p.Max,
-        EnumOptions = new List<string>(p.EnumOptions),
-        EnumMap = p.EnumMap.Select(c => new EnumChoice(c.Label, c.Value)).ToList(),
+        EnumOptions = (p.EnumOptions ?? []).Where(o => o is not null).ToList(),
+        EnumMap = (p.EnumMap ?? []).Where(c => c is not null).Select(c => new EnumChoice(c.Label ?? "", c.Value)).ToList(),
         Endian = p.Endian,
         ByteLength = p.ByteLength,
     };
@@ -95,6 +96,19 @@ public partial class CommandEditDialog : Window
         if (string.IsNullOrWhiteSpace(NameBox.Text))
         {
             MessageBox.Show("命令名不能为空", "校验");
+            return;
+        }
+
+        if (AsciiRadio.IsChecked != true && BinaryRadio.IsChecked != true)
+        {
+            MessageBox.Show("请选择编码方式", "校验");
+            return;
+        }
+
+        if (BinaryRadio.IsChecked == true && ChecksumBox.SelectedItem is null)
+        {
+            // 原来的值无法识别时下拉框是空的，不能替用户改成“无校验”。
+            MessageBox.Show("请选择校验方式", "校验");
             return;
         }
 

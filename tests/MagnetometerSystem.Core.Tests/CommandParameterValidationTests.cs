@@ -219,6 +219,31 @@ public class CommandParameterValidationTests
 
     // ---- 命令定义与枚举选项的范围（Issue #36 复核）----
 
+    /// <summary>全部内置命令的定义都合法；有可选项的参数，每个选项都能构帧。</summary>
+    [Fact]
+    public void BuiltInCommandsAreNotBlockedByTheDefinitionRules()
+    {
+        ProtocolConfig[] presets =
+        [
+            ProtocolConfig.CreateDefaultAsciiTriaxial(), ProtocolConfig.CreateDefaultAsciiDualTriaxial(), ProtocolConfig.CreateDefaultBinaryTriaxial(),
+            ProtocolConfig.CreateDefaultBinaryTriaxialSegments(), ProtocolConfig.CreateCct5Gradiometer(), ProtocolConfig.CreateZdzC08(),
+            ProtocolConfig.CreateZdzC08MagneticOnly(), ProtocolConfig.CreateCtmbs3X2000(),
+        ];
+        var commands = CommandCatalog.CreateDefault().Groups.Concat(presets.SelectMany(p => p.Commands)).SelectMany(g => g.Commands).ToArray();
+        Assert.True(commands.Length > 20);
+        foreach (var command in commands)
+        {
+            Assert.Null(CommandDefinition.FindProblem(command, complete: true));
+            // 必须由用户填写的 HEX 参数没有默认值，用等长的零代替。
+            var values = command.Parameters.Where(p => p.Type == CommandParameterType.HexBytes)
+                .Select(p => (p.Key, string.Concat(Enumerable.Repeat("00", p.ByteLength!.Value)))).ToArray();
+            Assert.NotEmpty(Build(command, values));
+            foreach (var parameter in command.Parameters)
+                foreach (var choice in parameter.EnumMap)
+                    Assert.NotEmpty(Build(command, [.. values, (parameter.Key, choice.Label)]));
+        }
+    }
+
     [Theory]
     [InlineData(CommandEncoding.BinaryFrame)]
     [InlineData(CommandEncoding.AsciiTemplate)]

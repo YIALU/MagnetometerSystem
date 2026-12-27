@@ -127,6 +127,19 @@ public sealed class CommandAttemptTests
         Assert.Equal("ok", Received(vm)[^1].Level);
     });
 
+    /// <summary>丢过一次应答后，不会让之后的命令永远不能确认。</summary>
+    [Fact]
+    public Task ReplyLongAfterATimeout_IsNoLongerInDoubt() => RunAsync(async (vm, device, _) =>
+    {
+        vm.LateReplyWindow = TimeSpan.Zero;
+        await TimeOut(vm, Stop);
+        await Task.Delay(5);
+        var second = Send(vm, Stop);
+        device.Receive("$ack\n");
+        await second;
+        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
+    });
+
     [Fact]
     public Task NewConnection_StartsWithoutThePreviousResult() => RunAsync(async (vm, device, bus) =>
     {

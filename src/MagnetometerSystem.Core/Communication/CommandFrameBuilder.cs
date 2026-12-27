@@ -36,6 +36,7 @@ public static class CommandFrameBuilder
     public static string RenderAsciiTemplate(
         DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
+        CommandDefinition.ThrowIfInvalid(cmd);
         foreach (var p in cmd.Parameters)
         {
             // 缺值会把 {key} 占位符原样发给设备。
@@ -67,6 +68,7 @@ public static class CommandFrameBuilder
     public static FramePreview BuildBinaryFrame(
         DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
+        CommandDefinition.ThrowIfInvalid(cmd);
         var header = ParseHexBytes(cmd.FrameHeader);
         var tail = ParseHexBytes(cmd.FrameTail);
 
@@ -87,7 +89,7 @@ public static class CommandFrameBuilder
             ChecksumKind.Sum8 => new[] { Sum8(data) },
             ChecksumKind.Xor8 => new[] { Xor8(data) },
             ChecksumKind.Crc16 => Crc16Modbus(data),
-            _ => Array.Empty<byte>(),
+            _ => throw new FormatException($"校验方式 {cmd.Checksum} 无法识别"),
         };
 
         return new FramePreview(header, data, checksum, tail);
@@ -162,7 +164,7 @@ public static class CommandFrameBuilder
                 }
 
             default:
-                return Array.Empty<byte>();
+                throw new FormatException($"参数类型 {p.Type} 无法识别");
         }
     }
 

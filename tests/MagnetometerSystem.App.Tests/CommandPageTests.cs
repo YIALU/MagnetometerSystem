@@ -226,6 +226,65 @@ public sealed class CommandPageTests
         Assert.Equal(["Custom", "New"], restarted.Commands.Groups.Select(g => g.Name));
     });
 
+    /// <summary>导入正在保存时不能编辑：完成后整份替换，期间的修改会丢失。</summary>
+    [Fact]
+    public Task CatalogCannotBeEditedWhileAnImportIsBeingSaved() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        var import = files.WriteFile("import.json", "{\"Groups\":[{\"Name\":\"Imported\",\"Commands\":[{\"Name\":\"A\",\"Template\":\"A\"}]}]}");
+        var save = new TaskCompletionSource();
+        app.Config.BeforeCatalogSave = save.Task;
+        var importing = app.Commands.ImportCatalogFileAsync(import);
+
+        Assert.False(app.Commands.AddGroupCommand.CanExecute(null));
+        Assert.False(app.Commands.CanEditSelectedGroup);
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+        save.SetResult();
+        await importing;
+        Assert.True(app.Commands.AddGroupCommand.CanExecute(null));
+        Assert.Equal(["Imported"], app.Commands.Groups.Select(g => g.Name));
+    });
+
+    /// <summary>显式的空目录要先确认；取消时什么都不变。</summary>
+    [Theory]
+    [InlineData("{\"Groups\":[]}", true)]
+    [InlineData("{\"Groups\":[]}", false)]
+    [InlineData("{\"Groups\":[{\"Name\":\"空\",\"Commands\":[]}]}", false)]
+    public Task ImportWithoutAnyCommand_AsksBeforeClearing(string json, bool confirmed) => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        app.Dialogs.OpenFilePath = files.WriteFile("import.json", json);
+        app.Dialogs.ConfirmAnswer = confirmed;
+        await app.Commands.ImportCatalogCommand.ExecuteAsync(null);
+
+        Assert.Contains("1 条命令", Assert.Single(app.Dialogs.Confirmations).Message);
+        Assert.Empty(app.Dialogs.Notifications);
+        Assert.True(app.Commands.AddGroupCommand.CanExecute(null));
+        string[] expected = confirmed ? [] : ["Custom"];
+        Assert.Equal(expected, app.Commands.Groups.Select(g => g.Name));
+        await using var restarted = await files.StartAsync();
+        Assert.Equal(expected, restarted.Commands.Groups.Select(g => g.Name));
+    });
+
+    [Fact]
+    public Task WrongFile_IsReportedWithoutAskingToClear() => WpfTestHost.RunAsync(async () =>
+    {
+        using var files = new TempDatabase();
+        await files.CreateLegacyAsync(CustomCatalog());
+        await using var app = await files.StartAsync();
+        app.Dialogs.OpenFilePath = files.WriteFile("import.json", ProtocolConfig.CreateZdzC08().ToJson());
+        await app.Commands.ImportCatalogCommand.ExecuteAsync(null);
+        Assert.Empty(app.Dialogs.Confirmations);
+        var message = Assert.Single(app.Dialogs.Notifications).Message;
+        Assert.Contains("原有命令未改变", message);
+        Assert.Contains("不是命令目录", message);
+        Assert.Equal(["Custom"], app.Commands.Groups.Select(g => g.Name));
+    });
+
     /// <summary>旧版本可能已把不合法的命令存进数据库：目录照常读入、不改写，只有这条命令不能发送。</summary>
     [Theory]
     [InlineData("\"Encoding\":1,\"FrameHeader\":\"AA 55\",\"Checksum\":99", "Checksum")]
@@ -594,6 +653,7 @@ public sealed class CommandPageTests
         public DatabaseInitializer Database { get; }
         public FaultableConfig Config { get; }
         public DataBus Bus { get; } = new();
+        public FakeDialogService Dialogs { get; } = new();
         public MainViewModel Main { get; }
         public DeviceCommandViewModel Commands => Main.DeviceCommandVM;
 
@@ -610,7 +670,7 @@ public sealed class CommandPageTests
             Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), Bus, corrector, repo), _chart,
                 new SessionListViewModel(_storage, new CsvExporter(_storage), Bus, corrector, repo), _history,
                 new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, Bus, _storage), new SensorCalibrationViewModel(repo),
-                new SettingsViewModel(Config, updates), new DeviceCommandViewModel(Bus, Config), Bus);
+                new SettingsViewModel(Config, updates), new DeviceCommandViewModel(Bus, Config, Dialogs), Bus);
         }
 
         public ValueTask DisposeAsync()

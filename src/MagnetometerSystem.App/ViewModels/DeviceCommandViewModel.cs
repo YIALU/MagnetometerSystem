@@ -10,6 +10,7 @@ using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MagnetometerSystem.App.Helpers;
+using MagnetometerSystem.App.Services;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Protocol;
@@ -78,6 +79,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 {
     private readonly DataBus _dataBus;
     private readonly IAppConfigService _configService;
+    private readonly IDialogService _dialogs;
     private IDeviceConnection? _connection;
     private volatile bool _disposed;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
@@ -89,6 +91,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private Ctmbs3X2000Parser? _pendingRealtimeParser;
     private readonly List<byte> _responseBuffer = [];
     private long _responseVersion;
+    private long _attempt;          // 最近一次发送尝试的编号
+    private long _shownAttempt;     // 界面上的写出结果、字节数和应答属于哪次尝试
+    private long _responseAttempt;  // 正在等待（或刚结束等待）应答的是哪次尝试
+    private readonly List<UnansweredCommand> _unanswered = [];
+    private readonly List<byte> _lateBuffer = [];
     private long _connectionVersion;
     private long _pendingSentTicks;
     private string? _pendingCommandName;
@@ -192,8 +199,9 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private readonly object _logBufferLock = new();
     private readonly DispatcherTimer _logFlushTimer;
 
-    public DeviceCommandViewModel(DataBus dataBus, IAppConfigService configService)
+    public DeviceCommandViewModel(DataBus dataBus, IAppConfigService configService, IDialogService? dialogs = null)
     {
+        _dialogs = dialogs ?? new WpfDialogService();
         _dataBus = dataBus;
         _configService = configService;
         _connection = dataBus.CurrentConnection;
@@ -222,6 +230,14 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(AddGroupCommand), nameof(ImportCatalogCommand), nameof(ExportCatalogCommand))]
     private bool _isCatalogLoaded;
+
+    /// <summary>正在保存导入的目录：完成后会整份替换，期间不能编辑，否则刚做的修改会丢失。</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(AddGroupCommand), nameof(ImportCatalogCommand), nameof(ExportCatalogCommand))]
+    [NotifyPropertyChangedFor(nameof(CanEditSelectedGroup))]
+    private bool _isImportingCatalog;
+
+    private bool CanChangeCatalog => IsCatalogLoaded && !IsImportingCatalog;
 
     /// <summary>读取失败、与另一个窗口的修改合并或没有保存时的说明；读取成功、正常保存后为 null。</summary>
     [ObservableProperty]
@@ -268,12 +284,48 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         IsCatalogLoaded = true;
     }
 
-    /// <summary>读取和导入共用：组、命令或参数缺失（null）的目录不能使用，须在替换现有命令之前核对。</summary>
+    /// <summary>
+    /// 读取数据库中的目录时核对：组、命令或参数缺失（null）的目录不能使用。单条命令的其他问题不影响读取，
+    /// 只在发送时拦住那一条（见 <see cref="CommandDefinition"/>）。
+    /// </summary>
     private static CommandCatalog RequireComplete(CommandCatalog? catalog)
     {
         var complete = catalog?.Groups?.All(g => g?.Commands?.All(c =>
             c?.Parameters?.All(p => p is { EnumMap: not null, EnumOptions: not null }) == true) == true) == true;
         return complete ? catalog! : throw new InvalidDataException("命令目录内容不完整");
+    }
+
+    /// <summary>
+    /// 核对要导入的文件并建好候选目录。根属性 Groups 或组的 Commands 缺失说明它不是命令目录（例如误选了协议配置），
+    /// 与显式的空目录不同；组、命令、参数和枚举项有任何不完整或无法识别的内容都不接受。
+    /// </summary>
+    private static List<CommandGroup> ParseImport(string json)
+    {
+        using (var document = JsonDocument.Parse(json))
+        {
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty(nameof(CommandCatalog.Groups), out var groups) || groups.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("文件中没有命令组列表（Groups），它不是命令目录");
+            var index = 0;
+            foreach (var group in groups.EnumerateArray())
+            {
+                index++;
+                if (group.ValueKind != JsonValueKind.Object
+                    || !group.TryGetProperty(nameof(CommandGroup.Commands), out var commands) || commands.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException($"第 {index} 个命令组没有命令列表（Commands）");
+            }
+        }
+
+        var candidate = JsonSerializer.Deserialize<CommandCatalog>(json)!.Groups;
+        for (int i = 0; i < candidate.Count; i++)
+        {
+            var group = candidate[i];
+            if (group.Id is null || group.Name is null) throw new InvalidDataException($"第 {i + 1} 个命令组的名称或 Id 为空（null）");
+            foreach (var command in group.Commands)
+                if (CommandDefinition.FindProblem(command, complete: true) is { } problem)
+                    throw new InvalidDataException($"命令组“{group.Name}”中，{problem}");
+        }
+        return candidate;
     }
 
     private void ReplaceUserGroups(CommandCatalog catalog)
@@ -308,7 +360,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     /// </summary>
     public void SetProtocolCommands(IEnumerable<CommandGroup>? groups)
     {
-        _protocolGroups = groups?.ToList() ?? [];
+        _protocolGroups = groups?.Where(g => g is not null).ToList() ?? []; // 协议 JSON 里可能写成 null
         foreach (var g in _protocolGroups)
             g.IsBuiltIn = true;
 
@@ -368,11 +420,22 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     /// </summary>
     private bool MergeSavedCatalog(string? raw)
     {
+        var ourJson = SerializeGroups(_userGroups);
+        (var result, _savedGroups) = MergeGroups(raw, _userGroups, _savedGroups);
+        _savedCatalogJson = raw;
+        if (SerializeGroups(result).SequenceEqual(ourJson)) return false;
+        ReplaceUserGroups(new CommandCatalog { Groups = result });
+        return true;
+    }
+
+    /// <summary>合并的计算部分，不改动界面和已保存的记录：返回合并结果，以及库中各组的内容（下一次比较的基准）。</summary>
+    private static (List<CommandGroup> Result, List<string> TheirGroups) MergeGroups(string? raw, List<CommandGroup> edited, List<string> savedGroups)
+    {
         var theirs = raw is null ? [] : RequireComplete(JsonSerializer.Deserialize<CommandCatalog>(raw)).Groups;
         var theirJson = SerializeGroups(theirs);
-        var ourJson = SerializeGroups(_userGroups);
-        var ours = _userGroups.Where((_, i) => !_savedGroups.Contains(ourJson[i]) && !theirJson.Contains(ourJson[i])).ToList();
-        var result = theirs.Where((_, i) => !_savedGroups.Contains(theirJson[i]) || ourJson.Contains(theirJson[i])).ToList();
+        var ourJson = SerializeGroups(edited);
+        var ours = edited.Where((_, i) => !savedGroups.Contains(ourJson[i]) && !theirJson.Contains(ourJson[i])).ToList();
+        var result = theirs.Where((_, i) => !savedGroups.Contains(theirJson[i]) || ourJson.Contains(theirJson[i])).ToList();
         foreach (var group in ours)
         {
             if (result.Any(g => g.Id == group.Id))
@@ -382,11 +445,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             }
             result.Add(group);
         }
-
-        (_savedCatalogJson, _savedGroups) = (raw, theirJson);
-        if (SerializeGroups(result).SequenceEqual(ourJson)) return false;
-        ReplaceUserGroups(new CommandCatalog { Groups = result });
-        return true;
+        return (result, theirJson);
     }
 
     /// <summary>内置组只读，拦下所有会被下次加载覆盖掉的编辑操作</summary>
@@ -405,7 +464,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         CurrentCommands.Clear();
         if (value != null)
         {
-            foreach (var c in value.Commands) CurrentCommands.Add(c);
+            foreach (var c in value.Commands ?? []) if (c is not null) CurrentCommands.Add(c); // 协议 JSON 里可能写成 null
         }
         SelectedCommand = CurrentCommands.FirstOrDefault();
         OnPropertyChanged(nameof(CanEditSelectedGroup));
@@ -413,7 +472,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>选中组是否可编辑（内置组只读；未选中时按钮也应禁用）</summary>
-    public bool CanEditSelectedGroup => SelectedGroup is { IsBuiltIn: false };
+    public bool CanEditSelectedGroup => SelectedGroup is { IsBuiltIn: false } && !IsImportingCatalog;
 
     /// <summary>选中组是否为协议自带的内置组（用于显示只读提示）</summary>
     public bool SelectedGroupIsBuiltIn => SelectedGroup?.IsBuiltIn == true;
@@ -422,7 +481,8 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     {
         DetachParameterListeners();
         CurrentParameters.Clear();
-        if (value != null)
+        // 定义有问题的命令不能发送，也不列出参数（其中的键或选项可能是 null）；预览说明原因。
+        if (value != null && CommandDefinition.FindProblem(value, complete: false) is null)
         {
             foreach (var p in value.Parameters)
             {
@@ -505,10 +565,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         if (SelectedCommand == null) return;
         if (_connection == null)
         {
-            WriteStatus = "写出失败: 未连接设备";
-            AddNote("未连接设备，命令未发送", "err", SelectedCommand.Name);
+            ReportNotWritten("写出失败: 未连接设备", "未连接设备，命令未发送", SelectedCommand.Name);
             return;
         }
+
+        var command = SelectedCommand;
 
         try
         {
@@ -536,17 +597,30 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
             await SendFrameAsync(data, display, SelectedCommand, IsCtmbsRealtimeRequest(SelectedCommand, values));
         }
-        catch (FormatException ex)
-        {
-            // 参数在构帧时被拒绝，没有任何字节写到设备。
-            WriteStatus = "未发送: " + ex.Message;
-            AddNote($"命令未发送：{ex.Message}", "err", SelectedCommand?.Name);
-        }
-        catch (Exception ex)
-        {
-            WriteStatus = "写出失败: " + ex.Message;
-            AddNote($"发送失败：{ex.Message}", "err", SelectedCommand?.Name);
-        }
+        catch (Exception ex) { ReportNotWritten(ex, command.Name); }
+    }
+
+    /// <summary>构帧、排队或核对连接时失败，没有任何字节写到设备：按新的一次尝试显示，不留下上一条的字节数和应答。</summary>
+    private void ReportNotWritten(Exception ex, string? command)
+    {
+        // 连接不可用属于写出失败，其余是命令或参数本身的问题。
+        if (ex is InvalidOperationException) ReportNotWritten("写出失败: " + ex.Message, $"发送失败：{ex.Message}", command);
+        else ReportNotWritten("未发送: " + ex.Message, $"命令未发送：{ex.Message}", command);
+    }
+
+    private void ReportNotWritten(string status, string note, string? command)
+    {
+        ShowAttempt(++_attempt, status, "本次没有发送，不等待应答");
+        AddNote(note, "err", command);
+    }
+
+    /// <summary>界面线程：写出结果、字节数和应答改为显示这次尝试；更早的尝试之后收到的应答只进收发记录。</summary>
+    private void ShowAttempt(long attempt, string writeStatus, string responseStatus)
+    {
+        lock (_responseGate) _shownAttempt = attempt;
+        LastSendByteCount = 0;
+        WriteStatus = writeStatus;
+        ResponseStatus = responseStatus;
     }
 
     [RelayCommand]
@@ -554,14 +628,13 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     {
         if (_connection == null)
         {
-            WriteStatus = "写出失败: 未连接设备";
-            AddNote("未连接设备，命令未发送", "err", FreeSendName);
+            ReportNotWritten("写出失败: 未连接设备", "未连接设备，命令未发送", FreeSendName);
             return;
         }
         if (string.IsNullOrEmpty(FreeCommandText)) return;
 
         try { await SendRawAsync(FreeCommandText, FreeIsHexMode, FreeAppendNewline); }
-        catch (Exception ex) { WriteStatus = "写出失败: " + ex.Message; AddNote($"发送失败：{ex.Message}", "err", FreeSendName); }
+        catch (Exception ex) { ReportNotWritten(ex, FreeSendName); }
     }
 
     private async Task SendRawAsync(string text, bool isHex, bool appendNewline)
@@ -623,9 +696,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         if (command?.RequiresIsolatedTransfer == true)
         {
             const string reason = "此命令需要独立传输，当前尚未实现设备存储下载隔离，暂不可用。";
-            WriteStatus = "未发送: " + reason;
-            LastSendByteCount = 0;
-            AddNote(reason, "err", command.Name);
+            ReportNotWritten("未发送: " + reason, reason, command.Name);
             return;
         }
         if (data.Length == 0) throw new ArgumentException("命令不能为空");
@@ -637,8 +708,10 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             : Encoding.UTF8.GetBytes(Regex.Unescape(command.ExpectedResponse));
         var requestedConnection = _connection;
         var requestedVersion = Interlocked.Read(ref _connectionVersion);
+        var name = command?.Name ?? FreeSendName;
         await _sendGate.WaitAsync();
         IsSending = true;
+        long attempt = 0;
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -648,9 +721,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 throw new InvalidOperationException("设备未连接或连接已改变，命令未发送");
             CancellationToken token;
             long version;
+            attempt = ++_attempt;
             lock (_responseGate)
             {
                 version = ++_responseVersion;
+                _responseAttempt = attempt;
                 _responseCts?.Cancel();
                 _responseCts?.Dispose();
                 _responseCts = new CancellationTokenSource();
@@ -660,28 +735,33 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 _pendingCtmbs = isCtmbs;
                 _pendingRealtimeParser = awaitCtmbsRealtime
                     ? new Ctmbs3X2000Parser(ProtocolConfig.CreateCtmbs3X2000()) : null;
-                _pendingCommandName = command?.Name ?? FreeSendName;
+                _pendingCommandName = name;
                 _pendingSentTicks = Stopwatch.GetTimestamp();
                 _responseBuffer.Clear();
+                _lateBuffer.Clear();
             }
-            WriteStatus = "正在写出...";
-            ResponseStatus = expected is null && !_pendingCtmbs
-                ? "等待接收（未配置响应匹配，不能确认执行结果）" : "等待协议响应";
+            ShowAttempt(attempt, "正在写出...", expected is null && !isCtmbs
+                ? "等待接收（未配置响应匹配，不能确认执行结果）" : "等待协议响应");
             // 先登记响应，再写出，避免本机/高速设备应答早于 SendAsync continuation。
             var writeStarted = DateTime.Now;
             await connection.SendAsync(data);
-            LastSendByteCount = data.Length;
-            WriteStatus = $"已写出 {data.Length} 字节；不代表设备执行成功";
-            EnqueueEntry(new TrafficEntry(writeStarted, TrafficKind.Tx, data.Length, display, $"已写出 {data.Length} 字节", "",
-                command?.Name ?? FreeSendName));
+            if (attempt == _shownAttempt)
+            {
+                LastSendByteCount = data.Length;
+                WriteStatus = $"已写出 {data.Length} 字节；不代表设备执行成功";
+            }
+            EnqueueEntry(new TrafficEntry(writeStarted, TrafficKind.Tx, data.Length, display, $"已写出 {data.Length} 字节", "", name));
             // A response without a request ID cannot belong to two outstanding commands.
             // Hold the send gate asynchronously until this wait completes or is canceled.
             await WaitForResponseAsync(token, responseTimeoutMs, version);
         }
-        catch
+        catch (Exception ex) when (attempt != 0)
         {
+            // 已经开始写出：可能有部分字节到了设备，之后仍可能收到应答。
+            lock (_responseGate) RememberUnanswered();
             CancelResponse("写出未完成，设备执行结果未知");
-            throw;
+            if (attempt == _shownAttempt) WriteStatus = "写出失败: " + ex.Message;
+            AddNote($"发送失败：{ex.Message}", "err", name);
         }
         finally { IsSending = false; _sendGate.Release(); }
     }
@@ -697,6 +777,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             lock (_responseGate)
             {
                 if (token.IsCancellationRequested || _pendingConnection is null || version != _responseVersion) return;
+                RememberUnanswered();
                 _pendingConnection = null;
                 _pendingRealtimeParser = null;
                 name = _pendingCommandName;
@@ -711,25 +792,81 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException) { }
     }
 
+    /// <summary>
+    /// 等不到应答的命令。协议没有请求编号：它的应答迟到时，与后一条命令的应答分不开。
+    /// </summary>
+    private sealed record UnansweredCommand(string Name, byte[] Reply, long Deadline);
+
+    /// <summary>超时后多久之内仍当作可能迟到。没有期限时，丢过一次应答的连接上，之后的应答就再也不能确认了。</summary>
+    internal TimeSpan LateReplyWindow { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>在 _responseGate 内调用：正在等待的命令没有等到应答，记下它的应答内容。没有配置应答的命令无从识别，不记。</summary>
+    private void RememberUnanswered()
+    {
+        if (_pendingConnection is null) return;
+        var reply = _pendingCtmbs ? CtmbsAck : _expectedResponse;
+        if (reply is { Length: > 0 })
+            _unanswered.Add(new(_pendingCommandName ?? "", reply, Stopwatch.GetTimestamp() + (long)(LateReplyWindow.TotalSeconds * Stopwatch.Frequency)));
+        _lateBuffer.Clear();
+    }
+
+    /// <summary>
+    /// 在 _responseGate 内调用：收到的 <paramref name="reply"/> 可能属于之前超时的命令、因而不能算给当前命令时，返回那条命令的名称。
+    /// 应答的个数足够两边各一个时没有疑问。应答用掉之后仍欠一个，由当前命令接着等，期限不延长。
+    /// </summary>
+    private string? TakeEarlierClaim(ReadOnlySpan<byte> received, byte[] reply)
+    {
+        _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
+        var claims = _unanswered.Where(u => u.Reply.AsSpan().IndexOf(reply) >= 0 || reply.AsSpan().IndexOf(u.Reply) >= 0).ToArray();
+        if (claims.Length == 0) return null;
+        foreach (var claim in claims) _unanswered.Remove(claim);
+        int count = 0;
+        for (int at; (at = received.IndexOf(reply)) >= 0; received = received[(at + reply.Length)..]) count++;
+        if (count > claims.Length) return null;
+        _unanswered.AddRange(claims.Skip(count));
+        _unanswered.Add(new(_pendingCommandName ?? "", reply, claims[^1].Deadline));
+        return claims[0].Name;
+    }
+
+    /// <summary>在 _responseGate 内调用：没有命令在等待时收到的数据，是否为之前超时的命令迟到的应答；是则返回命令名称。</summary>
+    private string? TakeLateReply(byte[] data)
+    {
+        _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
+        if (_unanswered.Count == 0) return null;
+        _lateBuffer.AddRange(data);
+        if (_lateBuffer.Count > 65536) _lateBuffer.RemoveRange(0, _lateBuffer.Count - 65536);
+        var late = _lateBuffer.ToArray();
+        if (_unanswered.FirstOrDefault(u => late.AsSpan().IndexOf(u.Reply) >= 0) is not { } command) return null;
+        _unanswered.Remove(command);
+        _lateBuffer.RemoveRange(0, late.AsSpan().IndexOf(command.Reply) + command.Reply.Length);
+        return command.Name;
+    }
+
+    private static readonly byte[] CtmbsAck = "$ack\n"u8.ToArray();
+    private static readonly byte[] CtmbsErr = "$err\n"u8.ToArray();
+
+    /// <summary>停止等待。没有命令在等待时不改动应答状态：已有的结果仍属于原来那次尝试。</summary>
     private void CancelResponse(string message)
     {
         long version;
+        bool wasPending;
         lock (_responseGate)
         {
+            wasPending = _pendingConnection is not null;
             version = ++_responseVersion;
             _responseCts?.Cancel();
             _pendingConnection = null;
             _pendingRealtimeParser = null;
             _responseBuffer.Clear();
         }
-        SetResponseStatus(version, message);
+        if (wasPending) SetResponseStatus(version, message);
     }
 
     private void SetResponseStatus(long version, string message) => OnUi(() =>
     {
         lock (_responseGate)
         {
-            if (version == _responseVersion) ResponseStatus = message;
+            if (version == _responseVersion && _responseAttempt == _shownAttempt) ResponseStatus = message;
         }
     });
 
@@ -742,7 +879,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     // ---- 目录管理 ----
 
-    [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]
+    [RelayCommand(CanExecute = nameof(CanChangeCatalog))]
     private async Task AddGroupAsync()
     {
         var name = PromptInput("新建命令组", "组名:", "新命令组");
@@ -752,7 +889,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     internal async Task AddUserGroupAsync(string name)
     {
-        if (!IsCatalogLoaded) return;
+        if (!CanChangeCatalog) return;
         var group = new CommandGroup { Name = name };
         _userGroups.Add(group);
         RebuildGroups();
@@ -858,39 +995,68 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         await SaveCatalogAsync();
     }
 
-    [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]
+    [RelayCommand(CanExecute = nameof(CanChangeCatalog))]
     private async Task ImportCatalogAsync()
     {
-        var dlg = new Microsoft.Win32.OpenFileDialog
-        {
-            Title = "导入命令目录",
-            Filter = "JSON 文件 (*.json)|*.json",
-            DefaultExt = ".json"
-        };
-        if (dlg.ShowDialog() != true) return;
-
+        if (_dialogs.PickOpenFile("导入命令目录", "JSON 文件 (*.json)|*.json", ".json") is not { } path) return;
         try
         {
-            await ImportCatalogFileAsync(dlg.FileName);
+            await ImportCatalogFileAsync(path);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"导入失败，原有命令未改变: {ex.Message}", "错误");
+            Serilog.Log.Warning(ex, "导入命令目录失败");
+            _dialogs.Notify($"导入失败，原有命令未改变：{DatabaseErrorText.Describe(ex)}", "错误");
         }
     }
 
+    /// <summary>
+    /// 用文件中的目录替换用户组（协议自带的内置组不受影响）。先核对文件并建好候选目录，写入数据库成功后才替换内存；
+    /// 任何一步失败都抛出异常，内存和数据库保持原样。
+    /// </summary>
     internal async Task ImportCatalogFileAsync(string fileName)
     {
-        if (!IsCatalogLoaded) return;
-        // 先核对完再替换：文件不完整时内存和数据库里的命令都不变。
-        var catalog = RequireComplete(System.Text.Json.JsonSerializer.Deserialize<CommandCatalog>(await File.ReadAllTextAsync(fileName)));
+        if (!CanChangeCatalog) return;
+        IsImportingCatalog = true;
+        try
+        {
+            var candidate = ParseImport(await File.ReadAllTextAsync(fileName));
+            if (candidate.All(g => g.Commands.Count == 0) && _userGroups.Count > 0
+                && !_dialogs.Confirm($"文件里没有任何命令。导入后会删除现有的 {_userGroups.Count} 个命令组，共 {_userGroups.Sum(g => g.Commands.Count)} 条命令，不能撤销。\n\n"
+                    + "确定要清空吗？", "导入空的命令目录"))
+                return;
 
-        // 导入只替换用户组；协议自带的内置组不受影响
-        ReplaceUserGroups(catalog);
-        await SaveCatalogAsync();
+            await _catalogSaveGate.WaitAsync();
+            try { await ReplaceSavedCatalogAsync(candidate); }
+            finally { _catalogSaveGate.Release(); }
+        }
+        finally { IsImportingCatalog = false; }
     }
 
-    [RelayCommand(CanExecute = nameof(IsCatalogLoaded))]
+    private async Task ReplaceSavedCatalogAsync(List<CommandGroup> groups)
+    {
+        var (savedJson, savedGroups, merged) = (_savedCatalogJson, _savedGroups, false);
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            var catalog = new CommandCatalog { Groups = groups };
+            var json = JsonSerializer.Serialize(catalog);
+            if (await _configService.TrySetRawAsync(CatalogKey, savedJson, json))
+            {
+                (_savedCatalogJson, _savedGroups) = (json, SerializeGroups(groups));
+                CatalogNotice = merged ? CatalogMergedNotice : null;
+                ReplaceUserGroups(catalog);
+                return;
+            }
+            // 另一个窗口在此期间改过目录：保留它新增、修改的组，再加上导入的组。
+            savedJson = await _configService.GetRawAsync(CatalogKey);
+            var before = SerializeGroups(groups);
+            (groups, savedGroups) = MergeGroups(savedJson, groups, savedGroups);
+            merged |= !SerializeGroups(groups).SequenceEqual(before);
+        }
+        throw new IOException("另一个窗口正在不断修改自定义命令");
+    }
+
+    [RelayCommand(CanExecute = nameof(CanChangeCatalog))]
     private async Task ExportCatalogAsync()
     {
         var dlg = new Microsoft.Win32.SaveFileDialog
@@ -938,8 +1104,14 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         }
 
         _connection = connection;
-        OnUi(() => { if (ReferenceEquals(connection, _connection)) IsConnected = connection?.IsConnected == true; });
-        CancelResponse(connection is null ? "连接已结束；未确认的命令执行结果未知" : "等待发送命令");
+        CancelResponse("连接已结束；未确认的命令执行结果未知");
+        lock (_responseGate) _unanswered.Clear(); // 旧连接上的应答不会到新连接
+        OnUi(() =>
+        {
+            if (!ReferenceEquals(connection, _connection)) return;
+            IsConnected = connection?.IsConnected == true;
+            if (connection is not null) ShowAttempt(++_attempt, "尚未发送", "等待发送命令");
+        });
 
         if (_connection != null)
         {
@@ -953,7 +1125,9 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         if (!ReferenceEquals(sender, _connection)) return;
         Interlocked.Increment(ref _connectionVersion);
         OnUi(() => { if (ReferenceEquals(sender, _connection)) IsConnected = _connection?.IsConnected == true; });
-        if (!connected) CancelResponse("连接中断；设备执行结果未知");
+        if (connected) return;
+        CancelResponse("连接中断；设备执行结果未知");
+        lock (_responseGate) _unanswered.Clear();
     }
 
     private void OnDataReceived(object? sender, byte[] data)
@@ -977,8 +1151,10 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 var received = _responseBuffer.ToArray().AsSpan();
                 // CTMBS also pushes $err when no realtime data is available. Without
                 // a request identifier it cannot be evidence that this command failed.
-                var ambiguousError = _pendingCtmbs && received.IndexOf("$err\n"u8) >= 0;
-                var acknowledged = _pendingCtmbs && received.IndexOf("$ack\n"u8) >= 0;
+                // 只看这次才收全的 $err：已经记过的仍在缓冲里，不能让之后的普通数据也标成 ERR。
+                var newlyReceived = received[Math.Max(0, received.Length - data.Length - (CtmbsErr.Length - 1))..];
+                var ambiguousError = _pendingCtmbs && newlyReceived.IndexOf(CtmbsErr) >= 0;
+                var acknowledged = _pendingCtmbs && received.IndexOf(CtmbsAck) >= 0;
                 var matched = _expectedResponse is { Length: > 0 } && received.IndexOf(_expectedResponse) >= 0;
                 bool realtimeReceived = false;
                 if (_pendingRealtimeParser is { } realtimeParser)
@@ -992,12 +1168,16 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     _pendingConnection = null;
                     _pendingRealtimeParser = null;
                     _responseCts?.Cancel();
+                    var reply = acknowledged ? "设备 ACK" : "匹配响应";
+                    var earlier = realtimeReceived ? null : TakeEarlierClaim(received, acknowledged ? CtmbsAck : _expectedResponse!);
                     var message = realtimeReceived ? "已收到实时帧；推送已到达，不能据此归因于本次命令"
+                        : earlier is not null ? $"收到{reply}，但之前的“{earlier}”超时后仍可能应答，不能确定属于哪一条；执行结果未确认"
                         : acknowledged ? "收到设备 ACK；执行结果以设备协议为准"
                         : "收到匹配响应；执行结果以设备协议为准";
                     SetResponseStatus(_responseVersion, message);
                     var ms = Stopwatch.GetElapsedTime(_pendingSentTicks).TotalMilliseconds;
                     (result, level) = realtimeReceived ? ($"收到实时帧，{ms:0} ms（不能归因于本次命令）", "")
+                        : earlier is not null ? ($"收到{reply}，{ms:0} ms，但也可能是之前“{earlier}”的迟到应答，不能确定", "warn")
                         : acknowledged ? ($"设备返回 ACK，{ms:0} ms", "ok")
                         : ($"应答匹配，{ms:0} ms", "ok");
                 }
@@ -1011,6 +1191,10 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     SetResponseStatus(_responseVersion, "已收到数据，尚未匹配命令响应；执行结果未确认");
                     result = _expectedResponse is { Length: > 0 } || _pendingCtmbs ? "尚未匹配应答" : "未配置预期应答";
                 }
+            }
+            else if (_pendingConnection is null && TakeLateReply(data) is { } late)
+            {
+                (command, result, level) = (late, "迟到的应答：这条命令先前没有等到应答，执行结果以设备协议为准", "warn");
             }
         }
         // 直接进缓冲区（线程安全），UI 由 _logFlushTimer 节拍刷新

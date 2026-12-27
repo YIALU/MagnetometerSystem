@@ -25,7 +25,8 @@ internal static class CommandParameterValidator
         {
             if (!p.EnumOptions.Contains(input))
                 throw Error(p, input, "不在可选项中", "可选：" + string.Join("、", p.EnumOptions));
-            return;
+            // 定义里写明的文字选项（如 AUTO）没有大小可比；数字选项仍按下面的声明范围核对。
+            if (!double.TryParse(sent, NumberStyles.Float, CultureInfo.InvariantCulture, out _)) return;
         }
 
         switch (p.Type)

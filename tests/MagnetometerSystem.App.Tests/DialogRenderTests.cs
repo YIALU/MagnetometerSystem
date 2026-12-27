@@ -37,6 +37,12 @@ public class DialogRenderTests
             {
                 ("about", new AboutDialog()),
                 ("command-edit", new CommandEditDialog(command, "编辑命令")),
+                // 旧目录里不合法的命令也要能打开编辑，才能改正。
+                ("command-edit-invalid", new CommandEditDialog(new DeviceCommand
+                {
+                    Encoding = (CommandEncoding)9, Checksum = (ChecksumKind)99,
+                    Parameters = [null!, new CommandParameter { Key = "p", EnumOptions = [null!], EnumMap = [null!] }],
+                }, "编辑命令")),
                 ("csv-help", new CsvFormatHelpDialog()),
                 ("profile-help", new ProfileUsageHelpDialog()),
                 ("session-picker", new SessionPickerDialog(storage)),
