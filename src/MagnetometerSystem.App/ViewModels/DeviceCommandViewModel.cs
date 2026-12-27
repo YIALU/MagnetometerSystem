@@ -94,8 +94,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private long _attempt;          // 最近一次发送尝试的编号
     private long _shownAttempt;     // 界面上的写出结果、字节数和应答属于哪次尝试
     private long _responseAttempt;  // 正在等待（或刚结束等待）应答的是哪次尝试
-    private readonly List<UnansweredCommand> _unanswered = [];
-    private readonly List<byte> _lateBuffer = []; // 收到但还没有算给任何命令的数据；跨过发送和超时保留，归属不取决于怎样分包
+    private UnansweredCommand? _unanswered; // 最近一条没有等到应答的命令
     private long _connectionVersion;
     private long _pendingSentTicks;
     private string? _pendingCommandName;
@@ -253,6 +252,9 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     private readonly SemaphoreSlim _catalogSaveGate = new(1, 1);
 
+    /// <summary>正在进行的导入，从读文件开始到写库结束（无论成败）；没有时为已完成。</summary>
+    private Task _catalogImport = Task.CompletedTask;
+
     /// <summary>
     /// 读取已保存的命令目录，须在数据库初始化（含迁移）完成后调用。
     /// 没有保存过时使用默认目录；读取失败时保留数据库原内容，可再次调用重试。只在界面线程调用。
@@ -321,8 +323,14 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             var group = candidate[i];
             if (group.Id is null || group.Name is null) throw new InvalidDataException($"第 {i + 1} 个命令组的名称或 Id 为空（null）");
             foreach (var command in group.Commands)
+            {
                 if (CommandDefinition.FindProblem(command, complete: true) is { } problem)
                     throw new InvalidDataException($"命令组“{group.Name}”中，{problem}");
+                // 说明类文字写成 null 不影响发送，按空文本处理。
+                command.Description ??= "";
+                command.ExpectedResponse ??= "";
+                foreach (var parameter in command.Parameters) parameter.Name ??= "";
+            }
         }
         return candidate;
     }
@@ -400,9 +408,10 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         finally { _catalogSaveGate.Release(); }
     }
 
-    /// <summary>退出前等已提交的目录修改写完：后一次修改在等前一次时，还没有进入数据库的写入队列。</summary>
+    /// <summary>退出前等已提交的目录修改写完：后一次修改在等前一次时，还没有进入数据库的写入队列。导入从开始读文件时算起。</summary>
     internal async Task WaitForCatalogSavesAsync()
     {
+        await _catalogImport;
         await _catalogSaveGate.WaitAsync();
         _catalogSaveGate.Release();
     }
@@ -419,22 +428,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     /// </summary>
     private bool MergeSavedCatalog(string? raw)
     {
-        var ourJson = SerializeGroups(_userGroups);
-        (var result, _savedGroups) = MergeGroups(raw, _userGroups, _savedGroups);
-        _savedCatalogJson = raw;
-        if (SerializeGroups(result).SequenceEqual(ourJson)) return false;
-        ReplaceUserGroups(new CommandCatalog { Groups = result });
-        return true;
-    }
-
-    /// <summary>合并的计算部分，不改动界面和已保存的记录：返回合并结果，以及库中各组的内容（下一次比较的基准）。</summary>
-    private static (List<CommandGroup> Result, List<string> TheirGroups) MergeGroups(string? raw, List<CommandGroup> edited, List<string> savedGroups)
-    {
         var theirs = raw is null ? [] : RequireComplete(JsonSerializer.Deserialize<CommandCatalog>(raw)).Groups;
         var theirJson = SerializeGroups(theirs);
-        var ourJson = SerializeGroups(edited);
-        var ours = edited.Where((_, i) => !savedGroups.Contains(ourJson[i]) && !theirJson.Contains(ourJson[i])).ToList();
-        var result = theirs.Where((_, i) => !savedGroups.Contains(theirJson[i]) || ourJson.Contains(theirJson[i])).ToList();
+        var ourJson = SerializeGroups(_userGroups);
+        var ours = _userGroups.Where((_, i) => !_savedGroups.Contains(ourJson[i]) && !theirJson.Contains(ourJson[i])).ToList();
+        var result = theirs.Where((_, i) => !_savedGroups.Contains(theirJson[i]) || ourJson.Contains(theirJson[i])).ToList();
         foreach (var group in ours)
         {
             if (result.Any(g => g.Id == group.Id))
@@ -444,7 +442,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             }
             result.Add(group);
         }
-        return (result, theirJson);
+
+        (_savedCatalogJson, _savedGroups) = (raw, theirJson);
+        if (SerializeGroups(result).SequenceEqual(ourJson)) return false;
+        ReplaceUserGroups(new CommandCatalog { Groups = result });
+        return true;
     }
 
     /// <summary>内置组只读，拦下所有会被下次加载覆盖掉的编辑操作</summary>
@@ -737,8 +739,6 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 _pendingCommandName = name;
                 _pendingSentTicks = Stopwatch.GetTimestamp();
                 _responseBuffer.Clear();
-                // 没有命令欠应答时不需要之前的数据；这次没有配置应答时，之后收到的也分不清是谁的。
-                if (_unanswered.Count == 0 || PendingReply is null) _lateBuffer.Clear();
             }
             ShowAttempt(attempt, "正在写出...", expected is null && !isCtmbs
                 ? "等待接收（未配置响应匹配，不能确认执行结果）" : "等待协议响应");
@@ -758,7 +758,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         catch (Exception ex) when (attempt != 0)
         {
             // 已经开始写出：可能有部分字节到了设备，之后仍可能收到应答。
-            lock (_responseGate) RememberUnanswered();
+            lock (_responseGate) RememberUnanswered("写出中断");
             CancelResponse("写出未完成，设备执行结果未知");
             if (attempt == _shownAttempt) WriteStatus = "写出失败: " + ex.Message;
             AddNote($"发送失败：{ex.Message}", "err", name);
@@ -777,7 +777,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             lock (_responseGate)
             {
                 if (token.IsCancellationRequested || _pendingConnection is null || version != _responseVersion) return;
-                RememberUnanswered();
+                RememberUnanswered("等待应答超时");
                 _pendingConnection = null;
                 _pendingRealtimeParser = null;
                 name = _pendingCommandName;
@@ -792,78 +792,22 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException) { }
     }
 
-    /// <summary>
-    /// 等不到应答的命令。协议没有请求编号：它的应答迟到时，与后一条命令的应答分不开。
-    /// </summary>
-    private sealed record UnansweredCommand(string Name, byte[] Reply, long Deadline);
+    /// <summary>没有等到应答的命令，以及原因。协议没有请求编号：它的应答迟到时，与后一条命令的应答分不开。</summary>
+    private sealed record UnansweredCommand(string Name, string Reason, long Deadline);
 
-    /// <summary>超时后多久之内仍当作可能迟到。没有期限时，丢过一次应答的连接上，之后的应答就再也不能确认了。</summary>
+    /// <summary>
+    /// 之后多久之内收到的应答都不能确定归属。只看时间，不按应答的内容或个数推断：猜错会把没有执行的命令显示成已确认。
+    /// 没有期限时，丢过一次应答的连接上，之后的应答就再也不能确认了。
+    /// </summary>
     internal TimeSpan LateReplyWindow { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>在 _responseGate 内调用：正在等待的命令没有等到应答，记下它的应答内容。没有配置应答的命令无从识别，不记。</summary>
-    private void RememberUnanswered()
+    /// <summary>在 _responseGate 内调用：正在等待的命令没有等到应答。只记最近一条，它的期限最晚。</summary>
+    private void RememberUnanswered(string reason)
     {
-        if (_pendingConnection is null) return;
-        if (PendingReply is not { } reply) return;
-        _unanswered.Add(new(_pendingCommandName ?? "", reply, Stopwatch.GetTimestamp() + (long)(LateReplyWindow.TotalSeconds * Stopwatch.Frequency)));
-        TakeLateReply(); // 等待期间可能已收全更早那条的应答
+        if (_pendingConnection is not null)
+            _unanswered = new(_pendingCommandName ?? "", reason, Stopwatch.GetTimestamp() + (long)(LateReplyWindow.TotalSeconds * Stopwatch.Frequency));
     }
 
-    /// <summary>在 _responseGate 内使用：当前命令期待的应答；没有配置时为 null。</summary>
-    private byte[]? PendingReply => _pendingCtmbs ? CtmbsAck : _expectedResponse is { Length: > 0 } ? _expectedResponse : null;
-
-    private void KeepReceived(byte[] data)
-    {
-        _lateBuffer.AddRange(data);
-        if (_lateBuffer.Count > 65536) _lateBuffer.RemoveRange(0, _lateBuffer.Count - 65536);
-    }
-
-    /// <summary>
-    /// 在 _responseGate 内调用：当前命令收到的 <paramref name="reply"/> 可能属于之前超时的命令、因而不能算给当前命令时，返回那条命令的名称。
-    /// 应答的个数足够两边各一个时没有疑问。应答用掉之后仍欠一个，由当前命令接着等，期限不延长。
-    /// </summary>
-    private string? TakeEarlierClaim(byte[] reply)
-    {
-        int count = 0, end = 0;
-        ReadOnlySpan<byte> received = _lateBuffer.ToArray();
-        for (int at; (at = received[end..].IndexOf(reply)) >= 0; count++) end += at + reply.Length;
-        _lateBuffer.RemoveRange(0, end); // 已算给当前命令，不能再算给别的命令
-        _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
-        var claims = _unanswered.Where(u => Alike(u.Reply, reply)).ToArray();
-        if (claims.Length == 0) return null;
-        foreach (var claim in claims) _unanswered.Remove(claim);
-        if (count > claims.Length) return null;
-        _unanswered.AddRange(claims.Skip(count));
-        _unanswered.Add(new(_pendingCommandName ?? "", reply, claims[^1].Deadline));
-        return claims[0].Name;
-    }
-
-    /// <summary>两种应答相同或一个包含另一个：收到时分不清是哪一种。</summary>
-    private static bool Alike(byte[] a, byte[] b) => a.AsSpan().IndexOf(b) >= 0 || b.AsSpan().IndexOf(a) >= 0;
-
-    /// <summary>
-    /// 在 _responseGate 内调用：还没有归属的数据里是否有之前超时的命令迟到的应答；有则返回命令名称。一次可能收到几条命令的应答，全部核销。
-    /// 正在等待的命令期待 <paramref name="pending"/>：与它分不清的应答留给 <see cref="TakeEarlierClaim"/> 判断。
-    /// </summary>
-    private string? TakeLateReply(byte[]? pending = null)
-    {
-        _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
-        if (_unanswered.Count == 0) return null;
-        var names = new List<string>();
-        while (true)
-        {
-            var late = _lateBuffer.ToArray();
-            var (command, at) = _unanswered.Where(u => pending is null || !Alike(u.Reply, pending)).Select(u => (Command: u, At: late.AsSpan().IndexOf(u.Reply)))
-                .Where(m => m.At >= 0).OrderBy(m => m.At).FirstOrDefault();
-            if (command is null) break;
-            _unanswered.Remove(command);
-            _lateBuffer.RemoveRange(at, command.Reply.Length); // 前面可能还有当前命令的应答，留着
-            names.Add(command.Name);
-        }
-        return names.Count == 0 ? null : string.Join("、", names.Distinct());
-    }
-
-    private const string LateReplyNote = "迟到的应答：这条命令先前没有等到应答，执行结果以设备协议为准";
     private static readonly byte[] CtmbsAck = "$ack\n"u8.ToArray();
     private static readonly byte[] CtmbsErr = "$err\n"u8.ToArray();
 
@@ -1028,7 +972,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "导入命令目录失败");
-            _dialogs.Notify($"导入失败，原有命令未改变：{DatabaseErrorText.Describe(ex)}", "错误");
+            if (!_disposed) _dialogs.Notify($"导入失败，原有命令未改变：{DatabaseErrorText.Describe(ex)}", "错误");
         }
     }
 
@@ -1039,41 +983,64 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     internal async Task ImportCatalogFileAsync(string fileName)
     {
         if (!CanChangeCatalog) return;
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _catalogImport = finished.Task;
         IsImportingCatalog = true;
+        // 导入替换的是用户此刻看到的组，包括还在保存的修改。之后才出现的组来自另一个窗口，必须保留。
+        CommandGroup[] seen = [.. _userGroups];
+        HashSet<string> replaced = [.. _savedGroups, .. SerializeGroups(seen)];
         try
         {
             var candidate = ParseImport(await File.ReadAllTextAsync(fileName));
-            if (candidate.All(g => g.Commands.Count == 0) && _userGroups.Count > 0
-                && !_dialogs.Confirm($"文件里没有任何命令。导入后会删除现有的 {_userGroups.Count} 个命令组，共 {_userGroups.Sum(g => g.Commands.Count)} 条命令，不能撤销。\n\n"
+            if (_disposed) throw new OperationCanceledException();
+            if (candidate.All(g => g.Commands.Count == 0) && seen.Length > 0
+                && !_dialogs.Confirm($"文件里没有任何命令。导入后会删除现有的 {seen.Length} 个命令组，共 {seen.Sum(g => g.Commands.Count)} 条命令，不能撤销。\n\n"
                     + "确定要清空吗？", "导入空的命令目录"))
                 return;
 
             await _catalogSaveGate.WaitAsync();
-            try { await ReplaceSavedCatalogAsync(candidate); }
+            try
+            {
+                replaced.UnionWith(SerializeGroups(seen)); // 排在前面的保存遇到同 Id 的组时，会给本窗口的组改名
+                await ReplaceSavedCatalogAsync(candidate, replaced);
+            }
             finally { _catalogSaveGate.Release(); }
         }
-        finally { IsImportingCatalog = false; }
+        finally
+        {
+            IsImportingCatalog = false;
+            finished.SetResult();
+        }
     }
 
-    private async Task ReplaceSavedCatalogAsync(List<CommandGroup> groups)
+    /// <summary>用导入的组替换 <paramref name="replaced"/> 中的组；库中其他的组是另一个窗口新增或改过的，保留。</summary>
+    private async Task ReplaceSavedCatalogAsync(List<CommandGroup> imported, HashSet<string> replaced)
     {
-        var (savedJson, savedGroups, merged) = (_savedCatalogJson, _savedGroups, false);
+        var savedJson = _savedCatalogJson;
         for (int attempt = 0; attempt < 5; attempt++)
         {
+            var saved = savedJson is null ? [] : RequireComplete(JsonSerializer.Deserialize<CommandCatalog>(savedJson)).Groups;
+            var importedJson = SerializeGroups(imported);
+            var savedGroups = SerializeGroups(saved);
+            var kept = saved.Where((_, i) => !replaced.Contains(savedGroups[i]) && !importedJson.Contains(savedGroups[i])).ToList();
+            foreach (var group in imported.Where(g => kept.Any(k => k.Id == g.Id)))
+            {
+                group.Id = Guid.NewGuid().ToString();
+                group.Name += "（本窗口）";
+            }
+            List<CommandGroup> groups = [.. kept, .. imported];
+            if (_disposed) throw new OperationCanceledException(); // 窗口已关闭，不再写库
             var catalog = new CommandCatalog { Groups = groups };
             var json = JsonSerializer.Serialize(catalog);
             if (await _configService.TrySetRawAsync(CatalogKey, savedJson, json))
             {
                 (_savedCatalogJson, _savedGroups) = (json, SerializeGroups(groups));
-                CatalogNotice = merged ? CatalogMergedNotice : null;
+                CatalogNotice = kept.Count > 0 ? CatalogMergedNotice : null;
                 ReplaceUserGroups(catalog);
                 return;
             }
-            // 另一个窗口在此期间改过目录：保留它新增、修改的组，再加上导入的组。
+            // 另一个窗口在此期间改过目录：按最新的内容重新比较。
             savedJson = await _configService.GetRawAsync(CatalogKey);
-            var before = SerializeGroups(groups);
-            (groups, savedGroups) = MergeGroups(savedJson, groups, savedGroups);
-            merged |= !SerializeGroups(groups).SequenceEqual(before);
         }
         throw new IOException("另一个窗口正在不断修改自定义命令");
     }
@@ -1127,7 +1094,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
         _connection = connection;
         CancelResponse("连接已结束；未确认的命令执行结果未知");
-        lock (_responseGate) _unanswered.Clear(); // 旧连接上的应答不会到新连接
+        lock (_responseGate) _unanswered = null; // 旧连接上的应答不会到新连接
         OnUi(() =>
         {
             if (!ReferenceEquals(connection, _connection)) return;
@@ -1149,7 +1116,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         OnUi(() => { if (ReferenceEquals(sender, _connection)) IsConnected = _connection?.IsConnected == true; });
         if (connected) return;
         CancelResponse("连接中断；设备执行结果未知");
-        lock (_responseGate) _unanswered.Clear();
+        lock (_responseGate) _unanswered = null;
     }
 
     private void OnDataReceived(object? sender, byte[] data)
@@ -1185,21 +1152,14 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     realtimeReceived = realtimeParser.TryParse(out _);
                 }
                 command = _pendingCommandName;
-                // 当前命令没有配置应答时，收到的内容也可能是它的，不核销。
-                string? lateReply = null;
-                if (PendingReply is { } pendingReply)
-                {
-                    KeepReceived(data);
-                    lateReply = TakeLateReply(pendingReply);
-                }
                 if (acknowledged || matched || realtimeReceived)
                 {
                     _pendingConnection = null;
                     _pendingRealtimeParser = null;
                     var reply = acknowledged ? "设备 ACK" : "匹配响应";
-                    var earlier = realtimeReceived ? null : TakeEarlierClaim(acknowledged ? CtmbsAck : _expectedResponse!);
+                    var earlier = !realtimeReceived && _unanswered is { } last && last.Deadline >= Stopwatch.GetTimestamp() ? last : null;
                     var message = realtimeReceived ? "已收到实时帧；推送已到达，不能据此归因于本次命令"
-                        : earlier is not null ? $"收到{reply}，但之前的“{earlier}”超时后仍可能应答，不能确定属于哪一条；执行结果未确认"
+                        : earlier is not null ? $"收到{reply}，但之前的“{earlier.Name}”{earlier.Reason}，它的应答可能现在才到，不能确定属于哪一条；执行结果未确认"
                         : acknowledged ? "收到设备 ACK；执行结果以设备协议为准"
                         : "收到匹配响应；执行结果以设备协议为准";
                     // 先更新状态再结束等待：发送完成时界面上已经是这次的结果。
@@ -1207,7 +1167,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     _responseCts?.Cancel();
                     var ms = Stopwatch.GetElapsedTime(_pendingSentTicks).TotalMilliseconds;
                     (result, level) = realtimeReceived ? ($"收到实时帧，{ms:0} ms（不能归因于本次命令）", "")
-                        : earlier is not null ? ($"收到{reply}，{ms:0} ms，但也可能是之前“{earlier}”的迟到应答，不能确定", "warn")
+                        : earlier is not null ? ($"收到{reply}，{ms:0} ms，但之前的“{earlier.Name}”{earlier.Reason}，不能确定属于哪一条", "warn")
                         : acknowledged ? ($"设备返回 ACK，{ms:0} ms", "ok")
                         : ($"应答匹配，{ms:0} ms", "ok");
                 }
@@ -1216,17 +1176,11 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     SetResponseStatus(_responseVersion, "收到 CTMBS ERR（也可能为无数据推送）；继续等待命令响应，执行结果未确认");
                     (result, level) = ("收到 ERR（也可能是无数据推送），继续等待", "warn");
                 }
-                else if (lateReply is not null) (command, result, level) = (lateReply, LateReplyNote, "warn");
                 else if (_responseBuffer.Count == data.Length)
                 {
                     SetResponseStatus(_responseVersion, "已收到数据，尚未匹配命令响应；执行结果未确认");
                     result = _expectedResponse is { Length: > 0 } || _pendingCtmbs ? "尚未匹配应答" : "未配置预期应答";
                 }
-            }
-            else if (_pendingConnection is null && _unanswered.Count > 0)
-            {
-                KeepReceived(data);
-                if (TakeLateReply() is { } late) (command, result, level) = (late, LateReplyNote, "warn");
             }
         }
         // 直接进缓冲区（线程安全），UI 由 _logFlushTimer 节拍刷新

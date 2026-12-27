@@ -11,6 +11,9 @@ namespace MagnetometerSystem.Core.Communication;
 /// </summary>
 public static class Ctmbs3X2000FrameBuilder
 {
+    /// <summary>设备 ID 参数的键。它是文本：有下拉选项时也按选项原文发送，不转换成数值。</summary>
+    internal const string DeviceIdKey = "deviceId";
+
     private const string EnvelopePrefix = "GET /";
     private const string EnvelopeSuffix = " /http/1.1";
 
@@ -24,11 +27,11 @@ public static class Ctmbs3X2000FrameBuilder
         foreach (var p in cmd.Parameters)
         {
             var value = ResolveValue(p, paramValues);
-            CommandParameterValidator.Validate(p, value, CommandFrameBuilder.ResolveEnumValue(p, value), asText: true);
+            CommandParameterValidator.Validate(p, value, p.Key == DeviceIdKey ? value : CommandFrameBuilder.ResolveEnumValue(p, value), asText: true);
         }
         var mnemonic = cmd.Template ?? "";
         var trailing = cmd.Parameters
-            .Where(p => p.Key != "deviceId")
+            .Where(p => p.Key != DeviceIdKey)
             .Select(p => CommandFrameBuilder.ResolveEnumValue(p, ResolveValue(p, paramValues)));
 
         var inner = deviceId + "+" + mnemonic;
@@ -55,7 +58,7 @@ public static class Ctmbs3X2000FrameBuilder
 
     private static string ResolveDeviceId(DeviceCommand cmd, IReadOnlyDictionary<string, string> paramValues)
     {
-        var def = cmd.Parameters.FirstOrDefault(p => p.Key == "deviceId")
+        var def = cmd.Parameters.FirstOrDefault(p => p.Key == DeviceIdKey)
             ?? throw new InvalidOperationException(
                 $"CTMBS 请求缺少 deviceId 参数（命令 '{cmd.Name}' 需定义 Key=deviceId 的参数）");
 
@@ -63,7 +66,7 @@ public static class Ctmbs3X2000FrameBuilder
         if (string.IsNullOrEmpty(raw))
             throw new InvalidOperationException(
                 $"CTMBS 请求的 deviceId 为空（命令 '{cmd.Name}'）");
-        return CommandFrameBuilder.ResolveEnumValue(def, raw);
+        return raw;
     }
 
     /// <summary>取参数运行时值，缺失时回落到默认值（与 CommandFrameBuilder 一致）。</summary>

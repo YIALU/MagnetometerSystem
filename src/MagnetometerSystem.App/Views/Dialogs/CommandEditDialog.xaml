@@ -50,6 +50,9 @@
                 <RadioButton x:Name="BinaryRadio" Content="二进制帧"
                              GroupName="Mode"
                              Checked="Mode_Checked"/>
+                <RadioButton x:Name="CtmbsRadio" Content="CTMBS 请求" Visibility="Collapsed"
+                             GroupName="Mode"
+                             Checked="Mode_Checked"/>
                 <WrapPanel Margin="0,6,0,0">
                     <TextBlock Text="预期应答（可选）：" VerticalAlignment="Center"/>
                     <TextBox x:Name="ExpectedResponseBox" Width="250" ToolTip="留空时不判断设备执行成功；ASCII 支持转义，例如 OK\r\n"/>

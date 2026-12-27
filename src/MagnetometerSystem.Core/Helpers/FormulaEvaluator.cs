@@ -4,7 +4,7 @@ namespace MagnetometerSystem.Core.Helpers;
 /// 简易公式求值器（Shunting-yard 算法）
 /// 支持变量：CH0~CH7、Total
 /// 支持运算：+ - * / sqrt abs pow；一元负号可用于数字、变量、括号和函数，优先级高于乘除（2*-CH0、-CH0*CH1）。
-/// 从文档复制来的数学负号（U+2212）按减号处理；其他无法识别的内容不跳过，以 <see cref="FormatException"/> 说明位置。
+/// 从文档复制来的数学负号（U+2212）、×、÷ 和全角的括号、加减号、逗号按对应的半角字符处理；其他无法识别的内容不跳过，以 <see cref="FormatException"/> 说明位置。
 /// 不支持 ^，乘方用 pow：-pow(CH0,2) 先乘方再取负，pow(-CH0,2) 先取负再乘方。
 /// 示例公式：CH0 / CH1、sqrt(CH0*CH0 + CH1*CH1 + CH2*CH2)
 /// </summary>
@@ -141,11 +141,11 @@ public class FormulaEvaluator
     private static List<Token> Tokenize(string formula)
     {
         var tokens = new List<Token>();
+        formula = string.Concat(formula.Select(ToAscii)); // 逐个替换，位置不变
         int i = 0;
         while (i < formula.Length)
         {
             char c = formula[i];
-            if (c == '\u2212') c = '-'; // 数学负号
 
             if (char.IsWhiteSpace(c)) { i++; continue; }
 
@@ -204,6 +204,19 @@ public class FormulaEvaluator
         }
         return tokens;
     }
+
+    /// <summary>含义确定的数学符号和全角标点换成对应的半角字符，其余原样返回。</summary>
+    private static char ToAscii(char c) => c switch
+    {
+        '\u2212' or '\uFF0D' => '-', // 数学负号、全角减号
+        '\uFF0B' => '+',
+        '\u00D7' => '*',
+        '\u00F7' => '/',
+        '\uFF08' => '(',
+        '\uFF09' => ')',
+        '\uFF0C' => ',',
+        _ => c,
+    };
 
     /// <summary>从 <paramref name="i"/> 读一个数字并移到它后面；读不成数字时说明位置，不丢掉这一段。</summary>
     private static double ReadNumber(string formula, ref int i)

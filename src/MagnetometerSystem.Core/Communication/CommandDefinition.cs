@@ -1,3 +1,4 @@
+using System.Globalization;
 using MagnetometerSystem.Core.Models;
 
 namespace MagnetometerSystem.Core.Communication;
@@ -13,14 +14,17 @@ public static class CommandDefinition
     /// </summary>
     /// <param name="command">要核对的命令。</param>
     /// <param name="complete">
-    /// 导入时为 true：任何内容写成 null 都不接受。发送时为 false：名称、说明等为 null 不影响发出的字节，不因此拦住已保存的命令。
+    /// 导入时为 true：空壳命令，以及名称、模板等写成 null 的都不接受（说明、预期应答和参数名称除外）。
+    /// 发送时为 false：名称等为 null 不影响发出的字节，不因此拦住已保存的命令。
     /// </param>
     public static string? FindProblem(DeviceCommand? command, bool complete)
     {
         if (command is null) return "命令内容为空（null）";
         var owner = $"命令“{command.Name}”的 ";
-        if (complete && MissingText((nameof(command.Id), command.Id), (nameof(command.Name), command.Name), (nameof(command.Description), command.Description),
-                (nameof(command.Template), command.Template), (nameof(command.ExpectedResponse), command.ExpectedResponse),
+        if (complete && string.IsNullOrWhiteSpace(command.Name) && string.IsNullOrWhiteSpace(command.Template)
+            && string.IsNullOrWhiteSpace(command.FrameHeader) && string.IsNullOrWhiteSpace(command.FrameTail) && command.Parameters is null or { Count: 0 })
+            return "有一条命令没有名称和内容";
+        if (complete && MissingText((nameof(command.Id), command.Id), (nameof(command.Name), command.Name), (nameof(command.Template), command.Template),
                 (nameof(command.FrameHeader), command.FrameHeader), (nameof(command.FrameTail), command.FrameTail)) is { } missing)
             return owner + missing;
         if ((Undefined(command.Encoding, nameof(command.Encoding)) ?? Undefined(command.Checksum, nameof(command.Checksum))) is { } undefined)
@@ -29,9 +33,13 @@ public static class CommandDefinition
         for (int i = 0; i < command.Parameters.Count; i++)
         {
             var parameter = command.Parameters[i];
-            if (FindProblem(parameter, complete) is { } problem)
-                return $"{owner}Parameters[{i}]{(string.IsNullOrEmpty(parameter?.Name) ? "" : $"（{parameter.Name}）")} 的 {problem}";
+            var name = string.IsNullOrWhiteSpace(parameter?.Name) ? parameter?.Key : parameter.Name;
+            if (FindProblem(parameter, command.Encoding, complete) is { } problem)
+                return $"{owner}Parameters[{i}]{(string.IsNullOrWhiteSpace(name) ? "" : $"（{name}）")} 的 {problem}";
         }
+        // 取值按键存放，键重复时后一个会盖掉前一个，发出的不是定义的内容。
+        if (command.Parameters.GroupBy(p => p.Key).FirstOrDefault(g => g.Count() > 1) is { } repeated)
+            return $"{owner}参数键“{repeated.Key}”重复";
         return null;
     }
 
@@ -41,18 +49,34 @@ public static class CommandDefinition
         if (FindProblem(command, complete: false) is { } problem) throw new FormatException(problem);
     }
 
-    private static string? FindProblem(CommandParameter? p, bool complete)
+    private static string? FindProblem(CommandParameter? p, CommandEncoding encoding, bool complete)
     {
         if (p is null) return "内容为空（null）";
         if (p.Key is null) return Missing(nameof(p.Key));
-        if (complete && MissingText((nameof(p.Name), p.Name), (nameof(p.DefaultValue), p.DefaultValue)) is { } missing) return missing;
+        if (complete && p.DefaultValue is null) return Missing(nameof(p.DefaultValue));
         if ((Undefined(p.Type, nameof(p.Type)) ?? Undefined(p.Endian, nameof(p.Endian))) is { } undefined) return undefined;
         if (p.EnumOptions is null) return Missing(nameof(p.EnumOptions));
         if (p.EnumMap is null) return Missing(nameof(p.EnumMap));
         for (int i = 0; i < p.EnumOptions.Count; i++)
             if (p.EnumOptions[i] is null) return Missing($"{nameof(p.EnumOptions)}[{i}]");
         for (int i = 0; i < p.EnumMap.Count; i++)
-            if (p.EnumMap[i]?.Label is null) return Missing($"{nameof(p.EnumMap)}[{i}]");
+            if (FindProblem(p, i, encoding) is { } problem) return $"{nameof(p.EnumMap)}[{i}]{problem}";
+        return null;
+    }
+
+    /// <summary>一个可选项：标签有效且唯一，数值明确写出。否则选中的内容会变成另一个合法的数值发出去。</summary>
+    private static string? FindProblem(CommandParameter p, int index, CommandEncoding encoding)
+    {
+        var choice = p.EnumMap[index];
+        if (choice?.Label is null) return " 为空（null）";
+        if (string.IsNullOrWhiteSpace(choice.Label)) return " 的 Label 为空白";
+        if (p.EnumMap.Take(index).Any(c => c.Label == choice.Label)) return $" 的标签“{choice.Label}”重复";
+        if (encoding == CommandEncoding.CtmbsRequest && p.Key == Ctmbs3X2000FrameBuilder.DeviceIdKey) return null; // 设备 ID 按标签原文发送
+        if (choice.DeclaredValue is not { } value) return $"（{choice.Label}）没有写 Value";
+        // v0.6.42 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0：标签是另一个数字时，分不清要发哪一个。
+        if (encoding == CommandEncoding.CtmbsRequest && value.ToString(CultureInfo.InvariantCulture) != choice.Label
+            && double.TryParse(choice.Label, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
+            return $" 的标签“{choice.Label}”是数字，却对应另一个数值 {value}，不能确定要发送哪一个";
         return null;
     }
 

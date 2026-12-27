@@ -34,6 +34,11 @@ public partial class CommandEditDialog : Window
 
         if (command.Encoding == CommandEncoding.AsciiTemplate)
             AsciiRadio.IsChecked = true;
+        else if (command.Encoding == CommandEncoding.CtmbsRequest)
+        {
+            CtmbsRadio.Visibility = Visibility.Visible; // 只有原来就是 CTMBS 的命令才提供，直接确定时保持不变
+            CtmbsRadio.IsChecked = true;
+        }
         else if (Enum.IsDefined(command.Encoding))
             BinaryRadio.IsChecked = true; // 编码方式无法识别时两个都不选，由用户决定
 
@@ -58,7 +63,7 @@ public partial class CommandEditDialog : Window
         Min = p.Min,
         Max = p.Max,
         EnumOptions = (p.EnumOptions ?? []).Where(o => o is not null).ToList(),
-        EnumMap = (p.EnumMap ?? []).Where(c => c is not null).Select(c => new EnumChoice(c.Label ?? "", c.Value)).ToList(),
+        EnumMap = (p.EnumMap ?? []).Where(c => c is not null).Select(c => new EnumChoice { Label = c.Label ?? "", DeclaredValue = c.DeclaredValue }).ToList(),
         Endian = p.Endian,
         ByteLength = p.ByteLength,
     };
@@ -68,7 +73,7 @@ public partial class CommandEditDialog : Window
     private void UpdateModeVisibility()
     {
         if (AsciiPanel == null || BinaryPanel == null) return;
-        bool isAscii = AsciiRadio.IsChecked == true;
+        bool isAscii = AsciiRadio.IsChecked == true || CtmbsRadio?.IsChecked == true; // CTMBS 同样只用模板
         AsciiPanel.Visibility = isAscii ? Visibility.Visible : Visibility.Collapsed;
         BinaryPanel.Visibility = isAscii ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -99,7 +104,7 @@ public partial class CommandEditDialog : Window
             return;
         }
 
-        if (AsciiRadio.IsChecked != true && BinaryRadio.IsChecked != true)
+        if (AsciiRadio.IsChecked != true && BinaryRadio.IsChecked != true && CtmbsRadio.IsChecked != true)
         {
             MessageBox.Show("请选择编码方式", "校验");
             return;
@@ -133,7 +138,7 @@ public partial class CommandEditDialog : Window
         _command.ExpectedResponseIsHex = ExpectedResponseHex.IsChecked == true;
         _command.Encoding = (AsciiRadio.IsChecked == true)
             ? CommandEncoding.AsciiTemplate
-            : CommandEncoding.BinaryFrame;
+            : CtmbsRadio.IsChecked == true ? CommandEncoding.CtmbsRequest : CommandEncoding.BinaryFrame;
         _command.Template = TemplateBox.Text ?? "";
         _command.AppendNewline = AppendNewlineCheckBox.IsChecked ?? true;
         _command.FrameHeader = FrameHeaderBox.Text ?? "";
