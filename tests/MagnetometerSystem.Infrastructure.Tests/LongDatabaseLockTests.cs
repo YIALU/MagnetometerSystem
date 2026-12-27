@@ -9,6 +9,8 @@ using Microsoft.Data.Sqlite;
 namespace MagnetometerSystem.Infrastructure.Tests;
 
 /// <summary>另一个程序长时间占着数据库写锁或写入跟不上采集时的实时保存。</summary>
+// 结束会话的总时限包含排队时间。保留本组并发写入和真实锁竞争，避免其他测试库的磁盘排队干扰计时。
+[Collection(ExclusiveTests.Name)]
 public sealed class LongDatabaseLockTests : IAsyncLifetime
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "long-lock-" + Guid.NewGuid().ToString("N"));
