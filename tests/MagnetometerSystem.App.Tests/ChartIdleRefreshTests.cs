@@ -339,6 +339,34 @@ public class ChartIdleRefreshTests(ITestOutputHelper output)
             && Math.Abs(chart.Plot.Axes.GetLimits().Right - 60) < 1e-6, "滚轮后仍显示时间窗口的范围");
     });
 
+    /// <summary>换源后首帧前，多图里不能还画着上一次的曲线、统计标注和十字准线；停止采集后保留最后的画面。</summary>
+    [Fact]
+    public Task MultiPlotsAreClearedWhenANewSourceStartsButKeptAfterStopping() => WpfTestHost.RunAsync(async () =>
+    {
+        using var chart = await ChartWindow.OpenAsync();
+        chart.Vm.IsMultiPlotMode = true;
+        for (int i = 0; i < 50; i++) chart.Publish(i * .1);
+        ScottPlot.Plot[] Plots() => chart.View.Renderer.MultiPlots.Select(p => p.Plot).ToArray();
+        await WaitUntilAsync(() => Plots() is { Length: 2 } plots && plots.All(p => p.GetPlottables().OfType<Scatter>().Any()), "两张图都有曲线");
+        chart.Vm.SetHoverTime(2);
+        await WaitUntilAsync(() => Plots().All(p => p.GetPlottables().OfType<VerticalLine>().Any()), "两张图都有十字准线");
+        var before = Plots();
+
+        chart.Bus.PublishAcquisitionStopped();
+        await WpfTestHost.PumpAsync();
+        Assert.All(Plots(), p => Assert.NotEmpty(p.GetPlottables().OfType<Scatter>()));
+
+        chart.Bus.PublishAcquisitionStarted(ChartWindow.Configuration());
+        await WpfTestHost.PumpAsync();
+        await Task.Delay(200); // 刷新定时器照常运行，没有读数
+        Assert.Equal(before, Plots()); // 布局没变，仍是原来的控件
+        Assert.All(Plots(), p => Assert.Empty(p.GetPlottables()));
+
+        chart.Publish(0);
+        await WaitUntilAsync(() => Plots().All(p => p.GetPlottables().OfType<Scatter>().Any()), "新数据画出");
+        Assert.All(Plots(), p => Assert.Empty(p.GetPlottables().OfType<VerticalLine>())); // 鼠标没有再移动
+    });
+
     private static async Task WaitUntilAsync(Func<bool> condition, string what)
     {
         var clock = Stopwatch.StartNew();

@@ -142,6 +142,36 @@ public class AsciiLineLimitTests
         }
     }
 
+    /// <summary>按 CR 分行时，只有紧跟在行尾 CR 后面的 LF 才是 CRLF 的一半；流开头和重置之后的 LF 属于正文。</summary>
+    [Fact]
+    public void LineFeedWithoutAPrecedingCarriageReturn_CountsAsBody()
+    {
+        byte[] LineFeedFirst(int length) => [(byte)'\n', .. LongLine(1, length, "\r"), .. Lines(2, 1, "\r")];
+        foreach (var (length, accepted) in new[] { (MaxLine - 1, true), (MaxLine, false) })
+        {
+            var stream = LineFeedFirst(length);
+            foreach (var chunks in Chunkings(stream.Length).Append([1, length, 1, 100]))
+            {
+                var (values, rejected, _) = Run(stream, chunks, "\r");
+                Assert.Equal(accepted ? [1d, 2d] : [2d], values);
+                Assert.Equal(accepted ? 0 : 1, rejected);
+            }
+        }
+
+        var parser = Create("\r");
+        parser.Feed(Lines(5, 1, "\r"), 0, Lines(5, 1, "\r").Length);
+        Assert.Equal([5d], Drain(parser));
+        parser.Reset();
+        var again = LineFeedFirst(MaxLine);
+        parser.Feed(again, 0, again.Length);
+        Assert.Equal([2d], Drain(parser));
+
+        // 超长行丢完后的行尾 CR 同样与后面的 LF 配对。
+        byte[] afterOversized = [.. LongLine(9, 2 * MaxLine, "\r\n"), .. LongLine(1, MaxLine, "\r\n"), .. Lines(2, 1, "\r\n")];
+        foreach (var chunks in Chunkings(afterOversized.Length))
+            Assert.Equal([1d, 2d], Run(afterOversized, chunks, "\r").Values);
+    }
+
     [Fact]
     public void CarriageReturnInsideAnOversizedLine_DoesNotBuyExtraLength()
     {

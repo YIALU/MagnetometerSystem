@@ -131,6 +131,8 @@ public class LiveChainContinuityTests
         var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
             new OrthogonalityCorrector(), fixture.Profiles);
         using var chart = new RealtimeChartViewModel(fixture.Bus);
+        int cleared = 0;
+        chart.ChartStarted += () => cleared++; // 各张图只在这时清空
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
@@ -171,6 +173,7 @@ public class LiveChainContinuityTests
                 chart.RefreshPlot();
                 Assert.Equal("1002 nT", chart.ChannelConfigs[0].LatestValue); // 仍是同一次采集，不清空最新值和统计。
                 Assert.Equal(3, chart.StatisticsRows[0].Count);
+                Assert.Equal(1, cleared);
                 await peer.GetStream().WriteAsync(Frames(3, 6));
                 await WaitForAsync(() => vm.ParsedReadingCount == 6);
             }

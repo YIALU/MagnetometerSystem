@@ -40,6 +40,19 @@ public class SavedSessionConsistencyTests
         public Task SaveAsync(string id, int from, int count) => Storage.SaveReadingsAsync(Enumerable.Range(from, count)
             .Select(i => new MagnetometerReading { SessionId = id, Timestamp = Start.AddSeconds(i), SensorType = SensorType.Generic, ChannelValues = [100 + i, 20, 30] }).ToArray());
 
+        /// <summary>直接写入一条指定时间文本的读数，返回编号。</summary>
+        public long Insert(string id, int value, string timestamp)
+        {
+            using var connection = new SqliteConnection(Database.ConnectionString);
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO readings (session_id, timestamp, data) VALUES ($s, $t, $d); SELECT last_insert_rowid();";
+            command.Parameters.AddWithValue("$s", id);
+            command.Parameters.AddWithValue("$t", timestamp);
+            command.Parameters.AddWithValue("$d", $$"""{"values":[{{value}},20,30],"original":null,"isCalibrated":0,"isOrthoCorrected":0}""");
+            return (long)command.ExecuteScalar()!;
+        }
+
         public async Task<SessionInfo> CreateSessionAsync(int count, bool ended = true)
         {
             var id = await StartAsync();
@@ -118,6 +131,57 @@ public class SavedSessionConsistencyTests
         Assert.Empty(vm.Results);
         Assert.Null(vm.FocusedResult);
         Assert.False(vm.ExportCommand.CanExecute(null));
+    });
+
+    /// <summary>分析成功过一次再失败：上一次的说明不能留在图底部，已删除的会话不能还选着。</summary>
+    [Fact]
+    public Task AFailedAnalysisLeavesNothingOfThePreviousOneAndDropsTheDeletedSession() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var kept = await f.CreateSessionAsync(5);
+        var deleted = await f.CreateSessionAsync(25);
+        var storage = new InterruptedStorage(f.Storage);
+        var vm = new AnalysisViewModel(storage) { ReadPageSize = 10 };
+        await vm.EnsureLoadedAsync();
+        vm.SelectedSession = vm.Sessions.Single(s => s.Id == deleted.Id);
+        await vm.RunCommand.ExecuteAsync(null);
+        Assert.False(vm.IsError, vm.StatusMessage);
+        Assert.NotEmpty(vm.AnalysisSettingsText);
+
+        storage.AfterPage = () => f.DeleteElsewhereAsync(deleted.Id);
+        await vm.RunCommand.ExecuteAsync(null);
+
+        Assert.True(vm.IsError, vm.StatusMessage);
+        Assert.Contains("删除", vm.StatusMessage); // 刷新列表不盖掉原因
+        Assert.Empty(vm.AnalysisSettingsText);
+        Assert.Equal(kept.Id, Assert.Single(vm.Sessions).Id);
+        Assert.Equal(kept.Id, vm.SelectedSession?.Id);
+    });
+
+    /// <summary>旧格式会话混入一条日期无效的读数：不能少一条还显示成功并允许导出。</summary>
+    [Fact]
+    public Task AnalysisFailsOnAnUnreadableTimestampInsteadOfSkippingIt() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var id = await f.StartAsync();
+        f.Insert(id, 1, "2025-02-28T05:00:00.0000000+00:00");
+        var good = f.Insert(id, 2, "2025-03-01T06:00:00.0000000Z");
+        await f.Storage.EndSessionAsync(id);
+        var vm = new AnalysisViewModel(f.Storage) { ReadPageSize = 2 };
+        await vm.EnsureLoadedAsync();
+        await vm.RunCommand.ExecuteAsync(null);
+        Assert.False(vm.IsError, vm.StatusMessage);
+
+        var bad = f.Insert(id, 999, "2025-02-30T06:00:00.0000000Z");
+        await vm.RunCommand.ExecuteAsync(null);
+
+        Assert.True(vm.IsError, vm.StatusMessage);
+        Assert.Contains($"第 {bad} 号", vm.StatusMessage);
+        Assert.NotEqual(good, bad);
+        Assert.Empty(vm.Results);
+        Assert.Empty(vm.AnalysisSettingsText);
+        Assert.False(vm.ExportCommand.CanExecute(null));
+        Assert.Equal(id, vm.SelectedSession?.Id); // 会话还在，不改选择
     });
 
     [Fact]
@@ -223,6 +287,31 @@ public class SavedSessionConsistencyTests
         Assert.Equal(outcome == "export", shown.Message.Contains("不必重新生成"));
         Assert.Equal(outcome == "success", File.Exists(path));
         Assert.Equal(outcome == "generate" ? 0 : 1, (await f.Storage.GetCorrectionVersionIdsAsync(session.Id)).Count);
+        Assert.False(vm.IsCorrecting);
+    });
+
+    /// <summary>改正结果已保存，导出前会话被另一个窗口删除：结果也随之删除，不能再让用户去重新导出。</summary>
+    [Fact]
+    public Task CorrectionCommandDoesNotSuggestExportingAgainWhenTheSessionIsGone() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var session = await f.CreateSessionAsync(3);
+        var path = f.File("gone.csv");
+        var dialogs = new FakeDialogService { ConfirmAnswer = true, SaveFilePath = path };
+        var storage = new InterruptedStorage(f.Storage) { AfterCorrections = () => f.DeleteElsewhereAsync(session.Id) };
+        var vm = f.Sessions(storage, dialogs: dialogs);
+        await vm.RefreshSessionsCommand.ExecuteAsync(null);
+        vm.SelectedCorrectionProfile = new OrthogonalityParams { Name = "参数", Unit = "nT", Offset = [1, 0, 0] };
+        vm.FirstCorrectionChannels = "0,1,2";
+
+        await vm.ApplyBatchCorrectionCommand.ExecuteAsync(session);
+
+        var shown = Assert.Single(dialogs.Notifications);
+        Assert.Contains("删除", shown.Message);
+        Assert.DoesNotContain("重新导出", shown.Message);
+        Assert.DoesNotContain("已保存", shown.Title);
+        Assert.False(File.Exists(path));
+        Assert.Empty(vm.Sessions);
         Assert.False(vm.IsCorrecting);
     });
 

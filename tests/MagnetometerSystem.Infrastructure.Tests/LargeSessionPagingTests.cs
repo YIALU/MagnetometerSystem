@@ -35,7 +35,7 @@ public sealed class LargeSessionPagingTests(ITestOutputHelper output)
             var live = await storage.StartSessionAsync("采集中", config, new ConnectionConfig());
             using var stop = new CancellationTokenSource();
             var slowest = TimeSpan.Zero;
-            var saved = 0;
+            int saved = 0, savedBefore, savedWhileReading;
             var saving = Task.Run(async () =>
             {
                 while (!stop.IsCancellationRequested)
@@ -43,7 +43,7 @@ public sealed class LargeSessionPagingTests(ITestOutputHelper output)
                     var save = Stopwatch.StartNew();
                     await storage.SaveReadingsAsync([new MagnetometerReading { SessionId = live, Timestamp = DateTime.UtcNow, SensorType = SensorType.Generic, ChannelValues = [saved, 0, 0] }]);
                     if (save.Elapsed > slowest) slowest = save.Elapsed;
-                    saved++;
+                    Interlocked.Increment(ref saved); // 上面返回时已提交
                     await Task.Delay(20);
                 }
             });
@@ -52,27 +52,39 @@ public sealed class LargeSessionPagingTests(ITestOutputHelper output)
             var values = new List<int>(count);
             var pageTimes = new List<double>();
             ReadingPageCursor? cursor = null;
-            var total = Stopwatch.StartNew();
-            do
+            var total = new Stopwatch();
+            try
             {
-                var clock = Stopwatch.StartNew();
-                var page = await storage.GetReadingsPageAsync(id, DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc),
-                    DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc), cursor, limit);
-                pageTimes.Add(clock.Elapsed.TotalMilliseconds);
-                times.AddRange(page.UtcTimestamps);
-                values.AddRange(page.Readings.Select(r => (int)r.ChannelValues[0]));
-                cursor = page.Next;
-            } while (cursor != null);
-            total.Stop();
-            stop.Cancel();
-            await saving;
+                savedBefore = Volatile.Read(ref saved);
+                total.Start();
+                do
+                {
+                    var clock = Stopwatch.StartNew();
+                    var page = await storage.GetReadingsPageAsync(id, DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc),
+                        DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc), cursor, limit);
+                    pageTimes.Add(clock.Elapsed.TotalMilliseconds);
+                    times.AddRange(page.UtcTimestamps);
+                    values.AddRange(page.Readings.Select(r => (int)r.ChannelValues[0]));
+                    cursor = page.Next;
+                } while (cursor != null);
+                total.Stop();
+                savedWhileReading = Volatile.Read(ref saved) - savedBefore;
+            }
+            finally
+            {
+                stop.Cancel(); // 读取或断言出错时后台保存也要停下
+                await saving;
+            }
             output.WriteLine($"{label}：{count:N0} 条、{pageTimes.Count} 页共 {total.Elapsed.TotalMilliseconds:F0} ms；首页 {pageTimes[0]:F0} ms，"
-                + $"其余每页中位 {pageTimes.Skip(1).Order().ElementAt(pageTimes.Count / 2):F0} ms、最长 {pageTimes.Skip(1).Max():F0} ms；期间保存 {saved} 次，最长 {slowest.TotalMilliseconds:F0} ms");
+                + $"其余每页中位 {pageTimes.Skip(1).Order().ElementAt(pageTimes.Count / 2):F0} ms、最长 {pageTimes.Skip(1).Max():F0} ms；期间保存 {savedWhileReading} 次，最长 {slowest.TotalMilliseconds:F0} ms");
 
             Assert.Equal(count, values.Count);
             Assert.True(values.Select((v, i) => v == i).All(ok => ok), "顺序或内容不对");
             Assert.True(times.Zip(times.Skip(1), (a, b) => a < b).All(ok => ok), "时间没有递增");
+            // 读取期间确实有提交，而且一条不少、内容正确。
+            Assert.True(savedWhileReading > 0, "读取期间没有保存提交");
             Assert.Equal(0, storage.WriteStatus.PendingReadings);
+            Assert.Equal(Enumerable.Range(0, saved).Select(i => (double)i), (await storage.GetReadingsAsync(live)).Select(r => r.ChannelValues[0]));
         }
         finally
         {
