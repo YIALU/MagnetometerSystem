@@ -119,7 +119,8 @@ public class RawRecordingFileTests
             file.BeforeIo = stage =>
             {
                 if (stage != "index") return;
-                File.WriteAllText(Path.Combine(root, "ready"), "");
+                File.WriteAllText(Path.Combine(root, "pid.tmp"), Environment.ProcessId.ToString());
+                File.Move(Path.Combine(root, "pid.tmp"), Path.Combine(root, "ready"));
                 Thread.Sleep(TimeSpan.FromSeconds(60));
             };
             await file.AppendAsync(new(2, 1, DateTime.UtcNow, "xyz"u8.ToArray()));
@@ -143,6 +144,13 @@ public class RawRecordingFileTests
                 Assert.False(child.HasExited, "写入器未进入第二块的索引写入阶段");
                 await Task.Delay(50, deadline.Token);
             }
+            // dotnet vstest 是启动器，写文件的是它的子进程 testhost。
+            // 等启动器退出不足以证明后者的文件句柄已释放。先取得写入进程句柄，再终止自己的测试树。
+            int id = int.Parse(File.ReadAllText(Path.Combine(directory.Root, "ready")));
+            using var writer = Process.GetProcessById(id);
+            var exit = writer.WaitForExitAsync(deadline.Token);
+            child.Kill(entireProcessTree: true);
+            await exit;
         }
         finally
         {
