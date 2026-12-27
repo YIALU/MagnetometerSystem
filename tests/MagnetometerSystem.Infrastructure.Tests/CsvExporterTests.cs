@@ -317,4 +317,31 @@ public class CsvExporterTests : IAsyncLifetime
         Assert.Equal(0, imported.SkippedLines);
         Assert.Equal("nT", imported.Unit);
     }
+
+    /// <summary>PR #62 复审：双三轴会话的第一个通道叫“Aux;X2”，第二组缺 X2。导出再导入不能把温度当成 Z2。</summary>
+    [Theory]
+    [InlineData("Aux;X2", "Flag")]
+    [InlineData("Aux\tX2", "Flag")]
+    [InlineData("Aux;X2", "")]
+    [InlineData("Aux\tX2", "")]
+    public async Task DualExportWithAnAxisInsideAnotherName_NeverShiftsTheAxes(string first, string last)
+    {
+        var sessionId = await _storageService.StartSessionAsync("dual", new SensorConfig
+        {
+            Type = SensorType.Generic, SampleRate = 10, ChannelCountOverride = 8,
+            ChannelNamesOverride = [first, "X1", "Y1", "Z1", "Y2", "Z2", "Temp", last], ChannelUnitsOverride = ["uT", "uT", "uT", "uT", "uT", "uT", "°C", ""],
+        }, new ConnectionConfig());
+        await _storageService.SaveReadingsAsync(Enumerable.Range(0, 100).Select(i =>
+            new MagnetometerReading { SessionId = sessionId, Timestamp = DateTime.UtcNow.AddMilliseconds(i), ChannelValues = [99, 1, 2, 3, 4, 5, 25, 6] }).ToList());
+        await _storageService.WaitForPendingWritesAsync();
+
+        await _exporter.ExportAsync(sessionId, _csvPath, new ExportOptions { IncludeHeader = true, IncludeUnits = true });
+        var imported = MagnetometerSystem.Core.Calibration.CalibrationCsvImporter.Parse(await File.ReadAllLinesAsync(_csvPath), dual: true);
+
+        Assert.Empty(imported.Second);
+        if (last.Length == 0) { Assert.Contains("没有名称", imported.Error); return; }
+        Assert.Null(imported.Error);
+        Assert.Equal(100, imported.First.Count);
+        Assert.All(imported.First, row => Assert.Equal([1d, 2, 3], row));
+    }
 }

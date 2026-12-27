@@ -175,6 +175,23 @@ public sealed class CommandAttemptTests
         Assert.DoesNotContain("不能确定", vm.ResponseStatus);
     });
 
+    /// <summary>应答跨过 30 秒窗口才收全：只要有一个字节在窗口内收到，仍不能确定；窗口内收到的无关字节不算。</summary>
+    [Theory]
+    [InlineData("O", "K", true)]
+    [InlineData("x", "OK", false)]
+    public Task ReplyThatStartsInsideTheWindow_IsStillInDoubt(string inside, string after, bool inDoubt) => RunAsync(async (vm, device, _) =>
+    {
+        vm.LateReplyWindow = TimeSpan.FromSeconds(2);
+        await TimeOut(vm, Expecting("A", "OK"));
+        var second = Send(vm, Expecting("B", "OK"));
+        device.Receive(inside);
+        await Task.Delay(2300);
+        device.Receive(after);
+        await second;
+        Assert.Equal(inDoubt, vm.ResponseStatus.Contains("不能确定属于哪一条"));
+        Assert.Equal(inDoubt ? "warn" : "ok", Received(vm)[^1].Level);
+    });
+
     [Fact]
     public Task NewConnection_StartsWithoutThePreviousResult() => RunAsync(async (vm, device, bus) =>
     {

@@ -292,4 +292,16 @@ public class CommandParameterValidationTests
         cmd.Parameters[0].EnumMap = [new("X1", 7)];
         Assert.Equal("GET /11+X1+set+5 /http/1.1", Encoding.UTF8.GetString(Build(cmd, ("v", "快速"))));
     }
+
+    /// <summary>无穷大和非数字的上下限不能保存成 JSON，也不能当作范围。</summary>
+    [Theory]
+    [InlineData(double.PositiveInfinity, null)]
+    [InlineData(null, double.NegativeInfinity)]
+    [InlineData(double.NaN, null)]
+    public void NonFiniteRange_IsAProblemOfTheDefinition(double? min, double? max)
+    {
+        var command = One(CommandEncoding.AsciiTemplate, new() { Key = "a", Name = "电流", Min = min, Max = max });
+        Assert.Contains("电流", CommandDefinition.FindProblem(command, complete: false));
+        Assert.Contains("有限", CommandDefinition.FindProblem(command, complete: true));
+    }
 }

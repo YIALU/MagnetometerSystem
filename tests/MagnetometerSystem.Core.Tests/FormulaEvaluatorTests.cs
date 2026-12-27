@@ -217,6 +217,9 @@ public class FormulaEvaluatorTests
     [InlineData("pow\uFF08CH0\uFF0C2\uFF09", 25)]
     [InlineData("CH0\u00D7CH1", 10)]
     [InlineData("CH0\u00F7\uFF0D2", -2.5)]
+    [InlineData("CH0\uFF0ACH1", 10)]
+    [InlineData("CH0\uFF0FCH1", 2.5)]
+    [InlineData("\uFF08CH0+CH1\uFF09*2", 14)]
     public void FullWidthPunctuationAndMultiplicationSigns_MeanTheSameAsAscii(string formula, double expected)
     {
         Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2]), precision: 12);
@@ -227,7 +230,7 @@ public class FormulaEvaluatorTests
     [InlineData("\u2013CH0", 1)]               // 短横线
     [InlineData("CH0 # CH1", 5)]
     [InlineData("CH0;", 4)]
-    [InlineData("CH0\uFF0ACH1", 4)]            // 全角星号
+    [InlineData("CH0\uFF1BCH1", 4)]            // 全角分号
     [InlineData("CH0\u200B", 4)]               // 零宽空格
     [InlineData("CH0 + 1.2.3", 7)]             // 读不成数字的一段原来也被丢掉
     [InlineData("1.2.3 CH0", 1)]
@@ -239,5 +242,51 @@ public class FormulaEvaluatorTests
         Assert.False(FormulaEvaluator.TryValidate(formula, out var error));
         Assert.Contains($"第 {position} 个字符", error);
         Assert.Throws<FormatException>(() => new FormulaEvaluator(formula));
+    }
+
+    // ---- 语法检查：写错的公式不能给出数值（PR #62 复审），CH0 = 5，CH1 = 2 ----
+
+    /// <summary>位置是原文中的字符位置；验证、实际求值和界面提示用同一个检查。</summary>
+    [Theory]
+    [InlineData("CH0+CH1\uFF09*2", 8)]
+    [InlineData("CH0+CH1\uFF0C*2", 8)]
+    [InlineData("CH0+CH1\uFF0C/2", 8)]
+    [InlineData("pow\uFF08CH0\uFF0C2\uFF0C\uFF09", 10)]
+    [InlineData("CH0+CH1)*2", 8)]
+    [InlineData("CH0+CH1,*2", 8)]
+    [InlineData("pow(CH0,2,)", 10)]
+    [InlineData("pow(CH0)", 8)]
+    [InlineData("pow(,2)", 5)]
+    [InlineData("abs(CH0,2)", 8)]
+    [InlineData("abs()", 5)]
+    [InlineData("(CH0,CH1)", 5)]
+    [InlineData("(CH0+CH1", 1)]
+    [InlineData("2*sqrt(4", 7)]
+    [InlineData("CH0+*2", 5)]
+    [InlineData("CH0*", 4)]
+    [InlineData("CH0 CH1", 5)]
+    [InlineData("2(CH0)", 2)]
+    [InlineData("(CH0)2", 6)]
+    [InlineData("()", 2)]
+    public void SyntaxErrors_AreRejectedWithTheirPosition(string formula, int position)
+    {
+        Assert.False(FormulaEvaluator.TryValidate(formula, out var error));
+        Assert.Contains($"第 {position} 个字符", error);
+        Assert.Throws<FormatException>(() => new FormulaEvaluator(formula));
+        Assert.Contains($"第 {position} 个字符", new MagnetometerSystem.Core.Models.ComputedChannelDefinition { Formula = formula }.FormulaError);
+        Assert.Null(new MagnetometerSystem.Core.Processing.ComputedChannelEvaluator().Evaluate(formula, [[5], [2]], 0, 1, missing: 0));
+    }
+
+    [Theory]
+    [InlineData("CH0+CH1*2", 9)]
+    [InlineData("((CH0))", 5)]
+    [InlineData("pow((CH0+1),abs(-2))", 36)]
+    [InlineData("sqrt(pow(CH0,2)-pow(CH1,2)*4)", 3)]
+    [InlineData("pow(abs(-(CH0-CH1)),-(-2))", 9)]
+    [InlineData("-(-(-CH0))", -5)]
+    public void NestedFormulas_KeepTheirResults(string formula, double expected)
+    {
+        Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2]), precision: 12);
+        Assert.True(FormulaEvaluator.TryValidate(formula, out var error), error);
     }
 }

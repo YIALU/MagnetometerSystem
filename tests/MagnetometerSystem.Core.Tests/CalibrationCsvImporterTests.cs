@@ -529,4 +529,65 @@ public class CalibrationCsvImporterTests
         if (header is null) Assert.Contains("小数点", result.Error);
         else Assert.Equal(2, result.SkippedLines);
     }
+
+    // ---- 混合拆分只看分隔符的位置和符号，不看能认出几个轴名（PR #62 复审）----
+
+    /// <summary>通道名“Aux;X2”里的分号不是列分隔符：数据行没有它，或分号在别的列，都不能多拆出一个 X2，把温度当成 Z2。</summary>
+    [Theory]
+    [InlineData("Timestamp,Aux;X2 [uT],X1 [uT],Y1 [uT],Z1 [uT],Y2 [uT],Z2 [uT],Temp [°C],Flag", "2026-12-27 01:47:20.592,99,1,2,3,4,5,25,6")]
+    [InlineData("Timestamp,Aux\tX2 [uT],X1 [uT],Y1 [uT],Z1 [uT],Y2 [uT],Z2 [uT],Temp [°C],Flag", "2026-12-27 01:47:20.592,99,1,2,3,4,5,25,6")]
+    [InlineData("Time,Aux;X2 [uT],X1 [uT],Y1 [uT],Z1 [uT],Y2 [uT],Z2 [uT],Temp,Note", "t,99,1,2,3,4,5,25,a;b")]
+    [InlineData("Time,Aux\tX2 [uT],X1 [uT],Y1 [uT],Z1 [uT],Y2 [uT],Z2 [uT],Temp,Note", "t,99,1,2,3,4,5,25,a\tb")]
+    public void SeparatorInsideANameThatEndsWithAnAxis_DoesNotShiftTheSecondGroup(string header, string row)
+    {
+        var result = CalibrationCsvImporter.Parse([header, row, row], dual: true);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [1, 2, 3], [1, 2, 3]);
+        Assert.Empty(result.Second);
+        Assert.Contains("X2", result.SecondGroupDetails[0]);
+        Assert.Equal("uT", result.Unit);
+    }
+
+    /// <summary>最后一个通道没有名称却有数值：列数对不上，说明怎样改正，不能错列。</summary>
+    [Theory]
+    [InlineData(';')]
+    [InlineData('\t')]
+    public void UnnamedLastColumnWithValues_IsRejectedInsteadOfShifted(char separator)
+    {
+        var result = CalibrationCsvImporter.Parse(
+            [$"Timestamp,Aux{separator}X2 [uT],X1 [uT],Y1 [uT],Z1 [uT],Y2 [uT],Z2 [uT],Temp [°C],", "2026-12-27 01:47:20.592,99,1,2,3,4,5,25,6"], dual: true);
+        Assert.Empty(result.First);
+        Assert.Contains("列数", result.Error);
+        Assert.Contains("没有名称", result.Error);
+    }
+
+    [Fact]
+    public void RealAxisNamedElsewhere_WinsOverTheOneInsideAnotherName()
+    {
+        var result = CalibrationCsvImporter.Parse(
+            ["Timestamp,Aux;X2 [uT],X1 [uT],Y1 [uT],Z1 [uT],Y2 [uT],Z2 [uT],Temp [°C],X2 [uT]", "2026-12-27 01:47:20.592,99,1,2,3,4,5,25,6"], dual: true);
+        AssertSamples(result.First, [1, 2, 3]);
+        AssertSamples(result.Second, [6, 4, 5]);
+    }
+
+    /// <summary>两种拆法都说得通而轴的位置不同，或表头与数据行的分隔符不一致时，拒绝并说明。</summary>
+    [Theory]
+    [InlineData(false, "A;X,X,Y,Z", "9;8,1,2,3")]
+    [InlineData(true, "Time,Aux;X2,X1,Y1,Z1,Y2,Z2,Temp,Note", "t,99,1,2,3,4,5,25,ab|t,99;7,1,2,3,4,5,25,ab")]
+    [InlineData(false, "Time;X,Y,Z", "t,1,2,3")]
+    [InlineData(false, "Time;X,Y,Z", "t,1;2,3")]
+    public void MixedSeparatorsThatDoNotAgree_AreRejectedWithAReason(bool dual, string header, string rows)
+    {
+        var result = CalibrationCsvImporter.Parse([header, .. rows.Split('|')], dual);
+        Assert.Empty(result.First);
+        Assert.Contains("分隔符", result.Error);
+    }
+
+    [Fact]
+    public void RowWhoseSeparatorsDifferFromAMixedHeader_IsSkippedWithAReason()
+    {
+        var result = CalibrationCsvImporter.Parse(["Time;X,Y,Z", "t;1,2,3", "t,4;5,6", "t;7,8,9"], dual: false);
+        AssertSamples(result.First, [1, 2, 3], [7, 8, 9]);
+        Assert.Contains("分隔符", Assert.Single(result.SkippedDetails));
+    }
 }
