@@ -145,6 +145,32 @@ public sealed class CommandAttemptTests
         Assert.Equal("ok", Received(vm)[^1].Level);
     });
 
+    /// <summary>等待另一条命令时收到的、内容不同的迟到应答也要核销，并记在原来那条名下。</summary>
+    [Theory]
+    [InlineData("OK1\n", "OK2\n")]
+    [InlineData("OK", "1\nOK2\n")]
+    [InlineData("OK1\nOK2\n")]
+    public Task LateReplyWhileAnotherCommandWaits_IsAccountedFor(params string[] received) => RunAsync(async (vm, device, _) =>
+    {
+        await TimeOut(vm, Expecting("A", "OK1\\n"));
+        var second = Send(vm, Expecting("B", "OK2\\n"));
+        foreach (var text in received) device.Receive(text);
+        await second;
+        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
+        Assert.Equal(("B", "ok"), (Received(vm)[^1].Command, Received(vm)[^1].Level));
+        if (received[0] == "OK1\n")
+        {
+            Assert.Equal("A", Received(vm)[0].Command);
+            Assert.Contains("迟到", Received(vm)[0].Result);
+        }
+
+        var third = Send(vm, Expecting("C", "OK1\\n"));
+        device.Receive("OK1\n");
+        await third;
+        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
+        Assert.Equal("ok", Received(vm)[^1].Level);
+    });
+
     /// <summary>丢过一次应答后，不会让之后的命令永远不能确认。</summary>
     [Fact]
     public Task ReplyLongAfterATimeout_IsNoLongerInDoubt() => RunAsync(async (vm, device, _) =>
