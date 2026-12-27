@@ -190,14 +190,14 @@ public static class CalibrationCsvImporter
 
         /// <summary>
         /// 数据行能否按表头的位置取值；不能时说明原因。比表头多出来的列只能是行尾的空列，比表头少时不能确定缺的是哪几列；
-        /// 混用分隔符时，每个分隔符还要与表头的位置和符号相同。
+        /// 混用分隔符时，每个分隔符还要与表头的位置和符号相同，只可以省去表头末尾多余的那些。
         /// </summary>
         public bool Fits(string line, out string problem)
         {
             var marks = new StringBuilder();
             var parts = Split(line, Separators, out _, marks: marks);
             problem = "";
-            if (IsMixed && marks.ToString() != Marks)
+            if (IsMixed && !Marks.StartsWith(marks.ToString(), StringComparison.Ordinal))
             {
                 problem = "分隔符的位置或符号与表头不同，不能确定各列的位置";
                 return false;
