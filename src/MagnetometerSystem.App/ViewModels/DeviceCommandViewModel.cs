@@ -816,7 +816,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private string? TakeEarlierClaim(ReadOnlySpan<byte> received, byte[] reply)
     {
         _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
-        var claims = _unanswered.Where(u => u.Reply.AsSpan().IndexOf(reply) >= 0 || reply.AsSpan().IndexOf(u.Reply) >= 0).ToArray();
+        var claims = _unanswered.Where(u => Alike(u.Reply, reply)).ToArray();
         if (claims.Length == 0) return null;
         foreach (var claim in claims) _unanswered.Remove(claim);
         int count = 0;
@@ -827,8 +827,14 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         return claims[0].Name;
     }
 
-    /// <summary>在 _responseGate 内调用：没有命令在等待时收到的数据，是否为之前超时的命令迟到的应答；是则返回命令名称。一次可能收到几条命令的应答，全部核销。</summary>
-    private string? TakeLateReply(byte[] data)
+    /// <summary>两种应答相同或一个包含另一个：收到时分不清是哪一种。</summary>
+    private static bool Alike(byte[] a, byte[] b) => a.AsSpan().IndexOf(b) >= 0 || b.AsSpan().IndexOf(a) >= 0;
+
+    /// <summary>
+    /// 在 _responseGate 内调用：收到的数据是否为之前超时的命令迟到的应答；是则返回命令名称。一次可能收到几条命令的应答，全部核销。
+    /// 正在等待的命令期待 <paramref name="pending"/>：与它分不清的应答留给 <see cref="TakeEarlierClaim"/> 判断。
+    /// </summary>
+    private string? TakeLateReply(byte[] data, byte[]? pending = null)
     {
         _unanswered.RemoveAll(u => u.Deadline < Stopwatch.GetTimestamp());
         if (_unanswered.Count == 0) return null;
@@ -838,7 +844,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         while (true)
         {
             var late = _lateBuffer.ToArray();
-            var (command, at) = _unanswered.Select(u => (Command: u, At: late.AsSpan().IndexOf(u.Reply)))
+            var (command, at) = _unanswered.Where(u => pending is null || !Alike(u.Reply, pending)).Select(u => (Command: u, At: late.AsSpan().IndexOf(u.Reply)))
                 .Where(m => m.At >= 0).OrderBy(m => m.At).FirstOrDefault();
             if (command is null) break;
             _unanswered.Remove(command);
@@ -848,6 +854,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         return names.Count == 0 ? null : string.Join("、", names.Distinct());
     }
 
+    private const string LateReplyNote = "迟到的应答：这条命令先前没有等到应答，执行结果以设备协议为准";
     private static readonly byte[] CtmbsAck = "$ack\n"u8.ToArray();
     private static readonly byte[] CtmbsErr = "$err\n"u8.ToArray();
 
@@ -1169,10 +1176,13 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     realtimeReceived = realtimeParser.TryParse(out _);
                 }
                 command = _pendingCommandName;
+                // 当前命令没有配置应答时，收到的内容也可能是它的，不核销。
+                var lateReply = (_pendingCtmbs ? CtmbsAck : _expectedResponse) is { Length: > 0 } pendingReply ? TakeLateReply(data, pendingReply) : null;
                 if (acknowledged || matched || realtimeReceived)
                 {
                     _pendingConnection = null;
                     _pendingRealtimeParser = null;
+                    _lateBuffer.Clear(); // 里面有当前命令的应答，不能再算给之前的命令
                     var reply = acknowledged ? "设备 ACK" : "匹配响应";
                     var earlier = realtimeReceived ? null : TakeEarlierClaim(received, acknowledged ? CtmbsAck : _expectedResponse!);
                     var message = realtimeReceived ? "已收到实时帧；推送已到达，不能据此归因于本次命令"
@@ -1193,6 +1203,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     SetResponseStatus(_responseVersion, "收到 CTMBS ERR（也可能为无数据推送）；继续等待命令响应，执行结果未确认");
                     (result, level) = ("收到 ERR（也可能是无数据推送），继续等待", "warn");
                 }
+                else if (lateReply is not null) (command, result, level) = (lateReply, LateReplyNote, "warn");
                 else if (_responseBuffer.Count == data.Length)
                 {
                     SetResponseStatus(_responseVersion, "已收到数据，尚未匹配命令响应；执行结果未确认");
@@ -1201,7 +1212,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             }
             else if (_pendingConnection is null && TakeLateReply(data) is { } late)
             {
-                (command, result, level) = (late, "迟到的应答：这条命令先前没有等到应答，执行结果以设备协议为准", "warn");
+                (command, result, level) = (late, LateReplyNote, "warn");
             }
         }
         // 直接进缓冲区（线程安全），UI 由 _logFlushTimer 节拍刷新
