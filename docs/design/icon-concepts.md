@@ -1,40 +1,36 @@
-# 软件图标方案与选定结果
+# 软件图标「地磁双弧」
 
-状态：用户已选定 **B：磁铁与波形**。透明背景正式图标已接入本地开发分支的程序、主窗口和安装器；尚未发布新版本。
+2026 年 12 月 27 日选定 A1「地磁双弧」。圆球代表地球，两条弧线表示环绕地球的磁力线。两端的缺口沿倾斜的磁轴排列，缩小时仍能看清球体与弧线之间的留白。
 
-| 方案 | 视觉含义 | 结果 |
-| --- | --- | --- |
-| A：M 与采样波形 | Magnetometer 的 M 与连续采样曲线 | 保留审稿参考 |
-| B：磁铁与波形 | 磁场测量与观察信号 | 用户选定，已制作正式资产 |
-| C：多通道汇聚 | 多路数据进入统一采集工具 | 保留审稿参考 |
+<img src="../../src/MagnetometerSystem.App/Assets/Magnetometer.png" alt="地磁双弧" width="160" height="160">
 
-## 正式 B 图标
+## 源文件与用途
 
-![正式 B 图标](../../src/MagnetometerSystem.App/Assets/Magnetometer.png)
+| 矢量源文件 | 输出尺寸（像素） |
+| --- | --- |
+| [主稿](../../src/MagnetometerSystem.App/Assets/Magnetometer.svg) | 40、48、64、96、128、256 及 1024 |
+| [小尺寸稿](../../src/MagnetometerSystem.App/Assets/Magnetometer-small.svg) | 16、20、24、32。加大缺口，略微缩小圆球 |
 
-资产：[透明 PNG 源图](../../src/MagnetometerSystem.App/Assets/Magnetometer.png)、[多尺寸 ICO](../../src/MagnetometerSystem.App/Assets/Magnetometer.ico)。深蓝圆角底、青色磁铁与波形、琥珀色磁极；外部透明，无审稿白色背景。
+两份 SVG 使用相同的 `0 0 1024 1024` 视图框，根元素不指定宽高。[生成脚本](../../tools/convert-app-icon.cjs) 为每个目标尺寸单独设置宽高并直接渲染，输出一张 [1024 像素透明 PNG](../../src/MagnetometerSystem.App/Assets/Magnetometer.png)，将其余十张 RGBA PNG 封装为[多尺寸 ICO](../../src/MagnetometerSystem.App/Assets/Magnetometer.ico)。
 
-透明 PNG 由内置 imagegen 基于用户选定的 B 概念图编辑：保持磁铁与波形构图、深蓝/青色/琥珀配色，移除展示底板，外部透明，简化边缘与细节，不添加文字、投影或水印。
+应用项目用同一个 ICO 生成 EXE 图标和主窗口的 WPF 资源。“关于”窗口沿用应用图标。Inno Setup 通过 `SetupIconFile` 使用该 ICO，开始菜单和桌面快捷方式指向应用 EXE，卸载列表也从该 EXE 取图标。
 
-在 Windows 仓库根可重新生成 ICO：
+## 重新生成
+
+只有修改图标时才需要 Node.js（20.9.0 或以上）、npm 和 sharp 0.35.4。构建应用和安装包直接使用已提交的 ICO。
+
+在仓库根目录用 PowerShell 运行，第一行将渲染依赖装到 Git 忽略的目录，首次准备时执行一次即可。
 
 ```powershell
+npm install --prefix artifacts/icon-tools --no-save --package-lock=false sharp@0.35.4
 .\tools\Convert-AppIcon.ps1
 ```
 
-[转换脚本](../../tools/Convert-AppIcon.ps1) 使用 PNG 源图生成 16、24、32、48、64、96、128、256 px 八个透明图标帧。PNG 是正式源资产，脚本只负责缩放和 ICO 封装。
+也可直接用 `node tools/convert-app-icon.cjs` 执行相同的生成步骤。变更 SVG 后，一并提交更新的 PNG 和 ICO。检查时从 ICO 解出十帧，核对尺寸、透明背景和边缘过渡，在深浅两种底色上查看原大与放大效果。
 
-## 接入与验证
+## 历史方案
 
-- EXE 的 `ApplicationIcon` 使用此 ICO；主窗口通过 WPF 资源加载同一图标。
-- Inno Setup 使用同一 ICO；快捷方式及卸载显示继承应用 EXE 图标。
-- Debug 解决方案构建通过；现有 SkiaSharp NU1701 兼容警告仍存在。
-- ICO 八帧尺寸、透明通道及构建后 EXE 的原生图标提取验证通过；已查看浅色/深色底的尺寸预览。
-- 主窗口资源加载、折叠恢复及更新页面相关的四项 WPF 测试通过。测试记录位于本地忽略目录 `.codex_tmp/test-results/icon-ui/icon-ui.trx`。
-- Inno Setup 图标编译探测通过；探测包仅用于验证脚本和图标，不是完整发布包。
-- 尚未执行完整安装、桌面快捷方式或不同 DPI 任务栏的实际交互检查；本次没有替换已发布的 V0.5.0 产物。
-
-## 原始审稿图
+v0.5.1 选用旧版 B「磁铁与波形」。当时的正式图标采用深蓝圆角底、青色磁铁和琥珀色磁极，由透明 PNG 缩放生成八帧 ICO。以下三张图保留当时的审稿样式。
 
 ![A：M 与采样波形](icon-A-waveform.png)
 
