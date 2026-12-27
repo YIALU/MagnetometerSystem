@@ -339,9 +339,87 @@ public class CsvExporterTests : IAsyncLifetime
         var imported = MagnetometerSystem.Core.Calibration.CalibrationCsvImporter.Parse(await File.ReadAllLinesAsync(_csvPath), dual: true);
 
         Assert.Empty(imported.Second);
-        if (last.Length == 0) { Assert.Contains("没有名称", imported.Error); return; }
         Assert.Null(imported.Error);
         Assert.Equal(100, imported.First.Count);
         Assert.All(imported.First, row => Assert.Equal([1d, 2, 3], row));
+    }
+
+    // ---- 导出时给含分号、Tab 的名称加引号，没有名称的通道写默认名称 ----
+
+    private async Task<string> SaveSessionAsync(string[] names, string[] units, double[] values, int count = 100)
+    {
+        var sessionId = await _storageService.StartSessionAsync("names", new SensorConfig
+        {
+            Type = SensorType.Generic, SampleRate = 10, ChannelCountOverride = names.Length, ChannelNamesOverride = names, ChannelUnitsOverride = units,
+        }, new ConnectionConfig());
+        await _storageService.SaveReadingsAsync(Enumerable.Range(0, count).Select(i =>
+            new MagnetometerReading { SessionId = sessionId, Timestamp = new DateTime(2026, 12, 27, 1, 2, 3, DateTimeKind.Utc).AddMilliseconds(i), ChannelValues = [.. values] }).ToList());
+        await _storageService.WaitForPendingWritesAsync();
+        return sessionId;
+    }
+
+    /// <summary>真实 SQLite 导出再导入：其他通道的名称含分号、Tab、引号，或没有名称时，各轴和单位都正确。</summary>
+    [Theory]
+    [InlineData(false, ";")]
+    [InlineData(false, "\t")]
+    [InlineData(false, "\"")]
+    [InlineData(false, "")]
+    [InlineData(true, ";")]
+    [InlineData(true, "\t")]
+    [InlineData(true, "\"")]
+    [InlineData(true, "")]
+    public async Task ExportWithSpecialOrMissingNames_CanBeImportedAgain(bool dual, string mark)
+    {
+        string Name(string before, string after) => mark.Length == 0 ? "" : before + mark + after;
+        var sessionId = dual
+            ? await SaveSessionAsync([Name("X1", "a"), "X1", "Y1", "Z1", Name("X2", "b"), "X2", "Y2", "Z2", Name("T", "c")],
+                ["V", "uT", "uT", "uT", "V", "uT", "uT", "uT", ""], [91, 1, 2, 3, 92, 4, 5, 6, 93])
+            : await SaveSessionAsync([Name("X", "a"), "X", "Y", "Z", Name("T", "c")], ["V", "uT", "uT", "uT", ""], [91, 1, 2, 3, 93]);
+
+        await _exporter.ExportAsync(sessionId, _csvPath, new ExportOptions { IncludeHeader = true, IncludeUnits = true });
+        var lines = await File.ReadAllLinesAsync(_csvPath);
+        var imported = MagnetometerSystem.Core.Calibration.CalibrationCsvImporter.Parse(lines, dual);
+
+        Assert.Null(imported.Error);
+        Assert.Equal("uT", imported.Unit);
+        Assert.Equal(0, imported.SkippedLines);
+        Assert.Equal(100, imported.First.Count);
+        Assert.All(imported.First, row => Assert.Equal([1d, 2, 3], row));
+        Assert.Equal(dual ? 100 : 0, imported.Second.Count);
+        Assert.All(imported.Second, row => Assert.Equal([4d, 5, 6], row));
+        var (first, last) = mark switch
+        {
+            "" => ("通道 0 [V]", dual ? "通道 8" : "通道 4"),
+            "\"" => (dual ? "\"X1\"\"a [V]\"" : "\"X\"\"a [V]\"", "\"T\"\"c\""),
+            _ => ($"\"{(dual ? "X1" : "X")}{mark}a [V]\"", $"\"T{mark}c\""),
+        };
+        Assert.StartsWith($"Timestamp,{first},", lines[0]);
+        Assert.EndsWith($",{last}", lines[0]);
+    }
+
+    /// <summary>没有名称的通道写成“通道 0”，不能写成 CH0：导入时 CH0 会被当成 X。</summary>
+    [Fact]
+    public async Task ExportedDefaultName_IsNotMistakenForAnAxis()
+    {
+        var sessionId = await SaveSessionAsync(["", "Y", "Z"], ["nT", "nT", "nT"], [9, 2, 3]);
+        await _exporter.ExportAsync(sessionId, _csvPath, new ExportOptions { IncludeHeader = true, IncludeUnits = true });
+        var lines = await File.ReadAllLinesAsync(_csvPath);
+        Assert.Equal("Timestamp,通道 0 [nT],Y [nT],Z [nT]", lines[0]);
+        var imported = MagnetometerSystem.Core.Calibration.CalibrationCsvImporter.Parse(lines, dual: false);
+        Assert.Empty(imported.First);
+        Assert.Contains("没有 X", imported.Error);
+    }
+
+    /// <summary>普通名称，以及原来就加引号的逗号和引号：导出内容逐字节不变。</summary>
+    [Fact]
+    public async Task ExportWithOrdinaryNames_IsUnchangedByteForByte()
+    {
+        var sessionId = await SaveSessionAsync(["X", "Bx 1", "总场(F)", "a,b", "c\"d", "Temp"], ["nT", "uT", "nT", "V", "", "°C"], [1.5, -2, 0.1, 1e-7, 4, 25], count: 2);
+        await _exporter.ExportAsync(sessionId, _csvPath, new ExportOptions { IncludeHeader = true, IncludeUnits = true, IncludeCalibratedData = true });
+        string Time(int ms) => new DateTime(2026, 12, 27, 1, 2, 3, ms, DateTimeKind.Utc).ToLocalTime()
+            .ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture);
+        var expected = "\uFEFFTimestamp,X [nT],Bx 1 [uT],总场(F) [nT],\"a,b [V]\",\"c\"\"d\",Temp [°C],IsCalibrated,IsOrthoCorrected\r\n"
+            + $"{Time(0)},1.5,-2,0.1,1E-07,4,25,0,0\r\n{Time(1)},1.5,-2,0.1,1E-07,4,25,0,0\r\n";
+        Assert.Equal(System.Text.Encoding.UTF8.GetBytes(expected), await File.ReadAllBytesAsync(_csvPath));
     }
 }
