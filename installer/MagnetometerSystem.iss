@@ -82,13 +82,33 @@ Filename: "{app}\{#MyAppExeName}"; \
     Flags: nowait postinstall
 
 [UninstallDelete]
-; 日志和自动更新下载的临时文件属于程序目录的衍生物，卸载时一并清掉
-Type: filesandordirs; Name: "{app}\logs"
+; 只处理已知日志文件。用户可能把原始报文放在任一子目录中。
+Type: files; Name: "{app}\logs\app-*.log"
+Type: dirifempty; Name: "{app}\logs"
 
 [Code]
 // 测量数据库默认在程序目录 {app}\data\（程序目录不可写时回退到 %LOCALAPPDATA%\MagnetometerSystem\）。
 // 升级覆盖安装只替换安装包里的文件，不会动 data\。旧版本的数据库在 %LOCALAPPDATA%\MagnetometerSystem\，
 // 新版首次启动复制到 data\ 后旧文件保留。卸载时才询问是否一并删除这两处数据。
+// 不递归清理，也不把 raw 或 raw-catalog 移到别处。自定义目录可能有任何名称。
+procedure DeleteMeasurementDatabase(Dir: String);
+var
+  Db: String;
+begin
+  Db := AddBackslash(Dir) + 'magnetometer.db';
+  if FileExists(Db) and not DeleteFile(Db) then
+  begin
+    MsgBox('数据库仍在使用或无权删除，已保留：' + Db, mbError, MB_OK);
+    Exit;
+  end;
+  DeleteFile(Db + '-wal');
+  DeleteFile(Db + '-shm');
+  DeleteFile(Db + '-journal');
+  DeleteFile(Db + '.inuse');
+  RemoveDir(Db + '.locks');
+  RemoveDir(Dir);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   AppDataDir, LegacyDir, DirList: String;
@@ -104,15 +124,15 @@ begin
       DirList := DirList + LegacyDir + #13#10;
     if DirList <> '' then
     begin
-      if MsgBox('是否同时删除测量数据和配置？' + #13#10 + #13#10 +
+      if MsgBox('是否同时删除测量数据库和其中的配置？原始报文和登记信息将保留。' + #13#10 + #13#10 +
                 DirList + #13#10 +
                 '选择"否"将保留数据，重新安装到同一位置后可继续使用。',
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
         if DirExists(AppDataDir) then
-          DelTree(AppDataDir, True, True, True);
+          DeleteMeasurementDatabase(AppDataDir);
         if DirExists(LegacyDir) then
-          DelTree(LegacyDir, True, True, True);
+          DeleteMeasurementDatabase(LegacyDir);
         // 数据删掉后程序目录若已空就一并移除；保留数据时目录留着
         RemoveDir(ExpandConstant('{app}'));
       end;

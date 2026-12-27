@@ -43,7 +43,7 @@ public sealed record RawVolume(long Available, DriveType Type, string Format)
         // 用目标目录查询可用配额，不能用盘符代替挂载目录或 UNC 共享。
         var root = new StringBuilder(32768);
         var format = new StringBuilder(128);
-        if (!GetDiskFreeSpaceEx(path + Path.DirectorySeparatorChar, out long available, IntPtr.Zero, IntPtr.Zero) ||
+        if (!GetDiskFreeSpaceEx(Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar, out long available, IntPtr.Zero, IntPtr.Zero) ||
             !GetVolumePathName(path, root, root.Capacity) ||
             !GetVolumeInformation(root.ToString(), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
                 IntPtr.Zero, format, format.Capacity))
@@ -100,7 +100,7 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
         return volume;
     }
 
-    internal static void Save(string path, byte[] bytes, bool replace)
+    internal static void Save(string path, byte[] bytes, bool replace, Func<bool>? canPublish = null)
     {
         string tmp = path + $".{Guid.NewGuid():N}.tmp";
         using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -108,7 +108,7 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
             file.Write(bytes);
             file.Flush(true);
         }
-        File.Move(tmp, path, replace);
+        if (canPublish?.Invoke() != false) File.Move(tmp, path, replace);
     }
 
     internal void Register(RawAttachment item, bool replace = false)
@@ -128,7 +128,25 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
         var manifest = JsonSerializer.Deserialize<RawManifest>(File.ReadAllBytes(Path.Combine(directory, "manifest.json")));
         if (manifest == null || manifest.Version != RawIndex.Version || manifest.Id != id)
             throw new InvalidDataException("原始报文版本或会话编号不匹配");
-        return new(id, directory, manifest.State, manifest.Progress.FileBytes);
+        string state = manifest.State;
+        long size = 0;
+        if (!File.Exists(Path.Combine(directory, "blocks.idx")) || !File.Exists(Path.Combine(directory, "frames.idx")) ||
+            !File.Exists(Path.Combine(directory, "protocol.json")))
+            state = "不完整";
+        long bytes = 0, segments = 0;
+        foreach (var info in new DirectoryInfo(directory).EnumerateFiles())
+        {
+            if (info.Name.StartsWith("rx-", StringComparison.Ordinal) && info.Extension == ".bin")
+            {
+                bytes += info.Length;
+                segments++;
+                if (!File.Exists(Path.Combine(directory, $"rx-{segments:D4}.bin"))) state = "不完整";
+            }
+            size += info.Length;
+        }
+        if (state == "完整" && (bytes != manifest.Progress.Flushed || segments != manifest.Progress.Segment))
+            state = "不完整";
+        return new(id, directory, state, size);
     }
 
     public RawAttachment Relink(string id, string directory)
@@ -140,14 +158,22 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
 
     public RawAttachment Lookup(string id)
     {
-        if (!Guid.TryParse(id, out _) || !File.Exists(Entry(id))) return new(id, null, "未登记");
+        if (!Guid.TryParse(id, out _)) return new(id, null, "未登记");
+        string entry = Entry(id), root = Base;
+        // 若应用把回退位置的历史库复制到了程序目录，按原登记的基准目录查找，不搬动报文。
+        if (!File.Exists(entry) && File.Exists(Path.Combine(Base, DatabaseLocation.MigratedMarkerFileName)))
+        {
+            root = DatabaseLocation.LegacyDirectory;
+            entry = Path.Combine(root, "raw-catalog", Path.GetFileName(entry));
+        }
+        if (!File.Exists(entry)) return new(id, null, "未登记");
         string? path = null;
         try
         {
-            var item = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllBytes(Entry(id)));
+            var item = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllBytes(entry));
             if (item == null || item.Id != id) throw new InvalidDataException("登记不匹配");
             if (item.Directory == null) return item;
-            path = Path.GetFullPath(item.Directory, Base);
+            path = Path.GetFullPath(item.Directory, root);
             return FromManifest(id, path);
         }
         catch (Exception ex)

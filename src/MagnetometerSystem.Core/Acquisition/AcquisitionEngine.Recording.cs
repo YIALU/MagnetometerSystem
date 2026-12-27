@@ -19,7 +19,6 @@ public sealed partial class AcquisitionEngine
             {
                 await recorder!.PrepareAsync(session).ConfigureAwait(false);
                 _prepared = true;
-                if (Recording != null) owner._bus.Clock.Jumped += Recording.ClockChanged;
             }
             catch (Exception error)
             {
@@ -78,9 +77,10 @@ public sealed partial class AcquisitionEngine
 
         public async Task CloseRecordingAsync()
         {
-            if (_closed || !_prepared || Recording == null) return;
+            if (_closed || Recording == null) return;
             _closed = true;
             owner._bus.Clock.Jumped -= Recording.ClockChanged;
+            if (!_prepared) return;
             var status = owner.SaveState;
             var fault = ReceiveFault ?? DatabaseFault ?? ConnectionFault;
             try

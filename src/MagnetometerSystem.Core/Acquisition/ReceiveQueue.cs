@@ -73,7 +73,7 @@ internal sealed class ReceiveQueue(long capacity, TimeSpan wait)
         }
     }
 
-    // 段尾跟在最后一个已入队的块后面，序号 0 只供队列内部使用。空段不占位置，
+    // 段尾跟在最后一个已入队的块后面，序号 -1、0 分别表示段头和段尾。启用记录时段头计费，
     // 每个数据块至多带一个标记，所需的通道槽已计入每块固定开销。移交的尾块随队列结束收尾。
     public void EndSegment(long segment, ReceivedBlock? boundary = null)
     {

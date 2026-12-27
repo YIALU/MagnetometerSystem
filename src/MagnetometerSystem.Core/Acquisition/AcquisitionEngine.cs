@@ -108,6 +108,7 @@ public sealed partial class AcquisitionEngine
             }
             var receiver = new Receiver(this, device, config, parser, recorder);
             _current = receiver;
+            if (receiver.Recording != null) _bus.Clock.Jumped += receiver.Recording.ClockChanged;
             try
             {
                 await _bus.PublishAcquisitionStartingAsync(config, connection);
@@ -115,7 +116,7 @@ public sealed partial class AcquisitionEngine
                     throw new InvalidOperationException("采集准备期间已停止或发生保存故障，不能开始接收。");
                 if (recorder != null)
                     await receiver.PrepareAsync(new(SaveState.SessionId, _session.Name, _session.StartedUtc,
-                        frozen.ToJson(), sampleRate));
+                        frozen.ToJson(), sampleRate, parser is Ctmbs3X2000Parser ? "ctmbs-device-v1" : "host-receipt-v1"));
                 _bus.PublishAcquisitionStarted(config);
                 await receiver.ConnectAsync();
                 Notify(StateChanged);

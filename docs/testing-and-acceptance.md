@@ -41,6 +41,12 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 
 ## 当前证据与缺口
 
+### v0.7.1 保存原始报文
+
+- `HeadlessAcquisitionTests.Recording.cs` 以真实文件、临时 SQLite 与真实 TCP 对端核对 RX、段界、CRC32、时钟跳变、接受和拒收范围、零有效帧及 TX 隔离。阻塞普通订阅者时，后续段仍能先写完。SQLite 插入触发器制造事务失败，重试前后逐字节核对目录内容。
+- `PacedTcpThroughput` 在 Windows 独占测试集合中运行 100 和 1000 条/秒、开关两种模式。每组预热 1 条，发送 5 秒，每条 14 字节。TRX 中的 `RAW-BENCH` 含实际吞吐、测试进程 CPU（单核 100%）、工作集和待写峰值采样、文件大小与停止耗时。TCP 可能合包，不能把每秒读数当成每秒回调数。
+- 软件注入写入异常、余量、权限和卡顿。另在 Windows 实机用专用测试卷核对真实写满、拔盘、FAT32 单文件限制、网络盘中断、后台通知及提示音。用独立临时目录核对安装、覆盖更新和卸载两种选择都保留报文与登记，详见[发布流程](发布流程.md)。人工强制结束进程后只保留现场，完整的离线恢复在第 3 步验收。
+
 ### v0.7.0 采集引擎
 
 - `HeadlessAcquisitionTests` 在无 WPF 环境下使用真实 TCP 回环与临时 SQLite，核对首尾帧、重连、接收时间、停收、重试和数据库内容。`AcquisitionBoundaryTests` 在应用调用链上使用同一组 ASCII 与二进制输入，对比迁移前后的条数、值和顺序。记录接口用内存替身覆盖正常、暂停和追加失败，另测关闭记录。故障检查原因、连接段、块号和位置，不涉及文件系统写入或恢复。

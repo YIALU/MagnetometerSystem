@@ -24,11 +24,12 @@ public sealed partial class RawFileRecorder : IRawRecording
     private FileStream _blocks = null!, _frames = null!;
     private FileStream? _rx;
     private readonly List<(string Path, long Bytes)> _segments = [];
-    private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes;
+    private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes, _manifestBytes;
     private volatile bool _failed;
     private readonly ConcurrentBag<Task> _abandoned = [];
     internal TimeSpan IoTimeout { get; set; } = TimeSpan.FromSeconds(10);
     internal Action<string>? BeforeIo { get; set; }
+    internal Action<FileStream, ReadOnlyMemory<byte>> WriteRx { get; set; } = static (stream, data) => stream.Write(data.Span);
     internal TimeSpan SpaceInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     internal RawFileRecorder(RawRecordingCatalog catalog, string root, bool enabled) =>
@@ -109,9 +110,11 @@ public sealed partial class RawFileRecorder : IRawRecording
     private void Manifest(string state, RawEnd? end, bool replace)
     {
         var manifest = new RawManifest(RawIndex.Version, _session.Id, _session.Name, _session.StartedUtc,
-            _session.SampleRate, "UTC ticks / elapsed ticks (100 ns), host end-of-frame v1, CTMBS device time v1",
-            state, Progress with { Complete = state == "完整" }, end);
-        RawRecordingCatalog.Save(PathOf("manifest.json"), JsonSerializer.SerializeToUtf8Bytes(manifest), replace);
+            _session.SampleRate, _session.TimeRule,
+            state, Progress with { Directory = ".", Complete = state == "完整" }, end);
+        var json = JsonSerializer.SerializeToUtf8Bytes(manifest);
+        RawRecordingCatalog.Save(PathOf("manifest.json"), json, replace, () => _abandoned.IsEmpty);
+        _manifestBytes = json.Length;
     }
 
     public void ClockChanged(ClockJump jump) => _jumps.Enqueue(jump);
@@ -120,7 +123,6 @@ public sealed partial class RawFileRecorder : IRawRecording
     public async ValueTask AppendBatchAsync(IReadOnlyList<ReceivedBlock> blocks)
     {
         await RunAsync(() => Append(blocks)).ConfigureAwait(false);
-        _published.Writer.TryWrite(_blocks.Position);
     }
 
     private void Append(IReadOnlyList<ReceivedBlock> batch)
@@ -140,6 +142,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         if (first.Sequence == 0)
         {
             EndSegment(first);
+            _published.Writer.TryWrite(_blocks.Position);
             return;
         }
 
@@ -158,7 +161,17 @@ public sealed partial class RawFileRecorder : IRawRecording
 
         int count = checked((int)(offset - Progress.SegmentBytes));
         BeforeIo?.Invoke("rx");
-        if (batch.Count == 1) _rx.Write(first.Data.Span);
+        if (batch.Count == 1)
+        {
+            // 单次设备回调也可能超过合批上限。分次写入，保留一个块号和一个 CRC。
+            var data = first.Data;
+            while (!data.IsEmpty)
+            {
+                int n = Math.Min(256 * 1024, data.Length);
+                WriteRx(_rx, data[..n]);
+                data = data[n..];
+            }
+        }
         else
         {
             var bytes = new byte[count];
@@ -168,7 +181,7 @@ public sealed partial class RawFileRecorder : IRawRecording
                 b.Data.Span.CopyTo(bytes.AsSpan(pos));
                 pos += b.Data.Length;
             }
-            _rx.Write(bytes);
+            WriteRx(_rx, bytes);
         }
         if (_rx.Position != offset) throw new IOException("原始报文写入长度不足");
         BeforeIo?.Invoke("index");
@@ -178,6 +191,8 @@ public sealed partial class RawFileRecorder : IRawRecording
         if (!_abandoned.IsEmpty) return;
         _progress = Progress with { LastSequence = sequence, Written = Progress.Written + count, SegmentBytes = offset };
         RefreshSize();
+        // 两项追加已经返回。检查点和空间查询是后续工作，不能推迟解析或吞掉已写的前缀。
+        _published.Writer.TryWrite(_blocks.Position);
         if (Progress.Written - Progress.Flushed >= 4 * 1024 * 1024) Flush();
         CheckSpace();
     }
@@ -198,7 +213,7 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     private void RefreshSize() => _progress = Progress with
     {
-        FileBytes = Progress.Written + _blocks.Position + Interlocked.Read(ref _frameBytes) + _metaBytes
+        FileBytes = Progress.Written + _blocks.Position + Interlocked.Read(ref _frameBytes) + _metaBytes + _manifestBytes
     };
 
     private void CheckSpace()
@@ -236,7 +251,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         _rx?.Flush(true);
         WriteRow(new(BlockKind.Checkpoint, Progress.LastSequence, Progress.Segment, Progress.SegmentBytes));
         _blocks.Flush(true);
-        if (_abandoned.IsEmpty) _progress = Progress with { Flushed = Progress.Written };
+        if (_abandoned.IsEmpty) _progress = Progress with { Flushed = Progress.Written, FlushedSequence = Progress.LastSequence };
         RefreshSize();
     }
 
@@ -276,8 +291,10 @@ public sealed partial class RawFileRecorder : IRawRecording
                 bool complete = !_failed && Progress.Flushed == end.Received &&
                     end.Fault?.Source is not (AcquisitionFaultSource.Recording or AcquisitionFaultSource.ReceiveBacklog);
                 string state = complete ? "完整" : "不完整";
+                long before = _manifestBytes;
                 Manifest(state, end, replace: true);
-                _progress = Progress with { Complete = complete };
+                if (_abandoned.IsEmpty)
+                    _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
             }).ConfigureAwait(false);
         }
         finally { ReleaseLater(); }

@@ -2,14 +2,15 @@ using MagnetometerSystem.Core.Services;
 
 namespace MagnetometerSystem.Core.Acquisition;
 
-public sealed record RawSession(string Id, string Name, DateTime StartedUtc, string ProtocolJson, double SampleRate);
+public sealed record RawSession(string Id, string Name, DateTime StartedUtc, string ProtocolJson, double SampleRate,
+    string TimeRule = "host-receipt-v1");
 
 public enum RawFrameKind { Accepted = 1, Rejected, Skipped, Partial, NotAccepted }
 public readonly record struct RawFrame(RawFrameKind Kind, long Segment, long Offset, int Length, long Ordinal, string Detail);
 
 public sealed record RawProgress(string Directory, long Written = 0, long Flushed = 0, long SegmentBytes = 0,
     long FreeBytes = 0, string? Warning = null, bool Complete = false, bool LowSpace = false,
-    long LastSequence = 0, long Segment = 0, long FileBytes = 0);
+    long LastSequence = 0, long Segment = 0, long FileBytes = 0, long FlushedSequence = 0);
 
 public sealed record RawEnd(long Received, long Accepted, long Saved, long AcceptedEnd, string Reason, AcquisitionFault? Fault);
 

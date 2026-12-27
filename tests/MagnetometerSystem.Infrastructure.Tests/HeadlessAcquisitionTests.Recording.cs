@@ -132,6 +132,37 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         Assert.Equal(new RawFrame(RawFrameKind.Accepted, 2, 8, 6, 2, ""), last);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FrameOffsetsPointToTheProtocolBytesEvenAfterResynchronization(bool ctmbs)
+    {
+        var file = Catalog.Create();
+        var protocol = ctmbs ? ProtocolConfig.CreateCtmbs3X2000() : ProtocolConfig.CreateDefaultBinaryTriaxialSegments();
+        var prefix = ctmbs ? "$ack\n$bad\n"u8.ToArray() :
+            Convert.FromHexString("0001AA550C000080400000A0400000C040AC0D");
+        var valid = ctmbs ? "$72\n72 120000 SC01 X122PWZK0000 07 4 3125 3124 3123 3129 1.23 2.34 3.45 4.56\nack\n"u8.ToArray() :
+            Convert.FromHexString("AA550C0000C8420000004000004040390D");
+        byte[] data = [.. prefix, .. valid, .. valid];
+        using var peer = await StartAsync(data[..(prefix.Length + 3)], protocol, file);
+        await peer.GetStream().WriteAsync(data.AsMemory(prefix.Length + 3));
+        await WaitForBytesAsync(data.Length);
+        await Engine.StopAsync().WaitAsync(Limit);
+        Assert.Null(Engine.ReceiveFault);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        var frames = Frames(file.Location, session.Id);
+        Assert.Contains(frames, f => f.Kind == RawFrameKind.Rejected && f.Offset == (ctmbs ? 5 : 2));
+        var good = frames.Where(f => f.Kind == RawFrameKind.Accepted).ToArray();
+        Assert.Equal(2, good.Length);
+        Assert.Equal(2, session.TotalReadings);
+        for (int n = 0; n < good.Length; n++)
+        {
+            Assert.Equal(n + 1, good[n].Ordinal);
+            Assert.Equal(prefix.Length + n * valid.Length, good[n].Offset);
+            Assert.Equal(valid, data.AsSpan((int)good[n].Offset, good[n].Length).ToArray());
+        }
+    }
+
     [Fact]
     public async Task NoValidReadingsStillPreservesRxAndDoesNotCopyTx()
     {
@@ -149,6 +180,80 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         var frames = Frames(file.Location, session.Id);
         Assert.Equal(RawFrameKind.Partial, frames[^1].Kind);
         Assert.Equal(bytes.Length, frames.Sum(f => f.Length));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(8192)]
+    public async Task SingleBytesRandomSplitsAndStickyFramesPreserveBinaryNoise(int maxChunk)
+    {
+        var file = Catalog.Create();
+        var random = new Random(60);
+        var valid = Convert.FromHexString("AA550C0000C8420000004000004040390D");
+        var invalid = Convert.FromHexString("AA550C000080400000A0400000C040AC0D");
+        byte[] bytes = [0x00, 0xFF, .. valid, .. invalid, .. valid, 0xAA, 0x55];
+        int sent = Math.Min(maxChunk, bytes.Length);
+        using var peer = await StartAsync(bytes[..sent], ProtocolConfig.CreateDefaultBinaryTriaxialSegments(), file);
+        while (sent < bytes.Length)
+        {
+            int length = Math.Min(bytes.Length - sent, random.Next(1, maxChunk + 1));
+            await peer.GetStream().WriteAsync(bytes.AsMemory(sent, length));
+            sent += length;
+            await WaitForBytesAsync(sent);
+        }
+        await Engine.StopAsync().WaitAsync(Limit);
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [[100, 2, 3], [100, 2, 3]]);
+        Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin")));
+        var rows = Blocks(file.Location, session.Id);
+        if (maxChunk == 1) Assert.Equal(bytes.Length, rows.Count(b => b.Kind == BlockKind.Data));
+        var frames = Frames(file.Location, session.Id);
+        Assert.Equal(RawFrameKind.Partial, frames[^1].Kind);
+        Assert.Equal(2, frames[^1].Length);
+    }
+
+    [Fact]
+    public async Task ShortWriteCannotReachMeasurementParser()
+    {
+        var file = Catalog.Create();
+        file.WriteRx = (stream, data) => stream.Write(data.Span[..^1]);
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+        await WaitUntilAsync(() => !Engine.IsActive);
+        Assert.Equal(AcquisitionFaultSource.Recording, Engine.ReceiveFault?.Source);
+        Assert.Contains("长度不足", Engine.ReceiveFault!.Reason);
+        Assert.Equal(0, file.Progress.Written);
+        Assert.Empty(_accepted);
+        Assert.Equal(0, Engine.SaveState.Saved);
+        Assert.False(file.Progress.Complete);
+    }
+
+    [Fact]
+    public async Task BlockIndexCompletesBeforeParsingEvenWhenTheFirstAppendIsSlow()
+    {
+        var file = Catalog.Create();
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        file.BeforeIo = step =>
+        {
+            if (step != "index") return;
+            entered.TrySetResult();
+            release.Wait(Limit);
+        };
+        using var peer = await StartAsync("1,2,3\n"u8.ToArray(), recorder: file);
+        try
+        {
+            await entered.Task.WaitAsync(Limit);
+            Assert.Equal(0, file.Progress.Written);
+            Assert.Empty(_accepted);
+            Assert.True(File.Exists(Path.Combine(file.Location, "rx-0001.bin")));
+            await peer.GetStream().WriteAsync("4,5,6\n"u8.ToArray());
+            await WaitForBytesAsync(12);
+            Assert.Empty(_accepted);
+        }
+        finally { release.Set(); }
+        await Engine.StopAsync().WaitAsync(Limit);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
     }
 
     [Theory]
