@@ -58,10 +58,23 @@ public class CalibrationCsvImporterTests
     [Fact]
     public void FirstLineWithTooFewColumnsIsDataNotAHeader()
     {
-        var result = CalibrationCsvImporter.Parse(["x,y", "1,2,3"], dual: false);
+        var result = CalibrationCsvImporter.Parse(["a,b", "1,2,3"], dual: false);
 
         AssertSamples(result.First, [1, 2, 3]);
         Assert.Equal(1, result.SkippedLines);
+    }
+
+    /// <summary>首行认得出轴名，就不能当成没有表头、按位置取值。</summary>
+    [Theory]
+    [InlineData("x,y", "1,2,3", false, "Z")]
+    [InlineData("Z,Y", "3,2,1", false, "X")]
+    [InlineData("X,Y,Z", "1,2,3,4,5,6", true, "X1")]
+    [InlineData("Z1,X1,Y1", "3,1,2,6,4,5", true, "列数")]
+    public void HeaderThatNamesOnlySomeAxes_IsNeverReadByPosition(string header, string row, bool dual, string missing)
+    {
+        var result = CalibrationCsvImporter.Parse([header, row, row], dual);
+        Assert.Empty(result.First);
+        Assert.Contains(missing, result.Error);
     }
 
     [Fact]
@@ -78,7 +91,7 @@ public class CalibrationCsvImporterTests
     [Fact]
     public void DualWithHeaderKeepsTheFirstGroupWhenSecondGroupColumnsAreMissing()
     {
-        var result = CalibrationCsvImporter.Parse(["x1,y1,z1,x2,y2,z2", "1,2,3,4,5,6", "7,8,9"], dual: true);
+        var result = CalibrationCsvImporter.Parse(["x1,y1,z1,x2,y2,z2", "1,2,3,4,5,6", "7,8,9,,,"], dual: true);
 
         AssertSamples(result.First, [1, 2, 3], [7, 8, 9]);
         AssertSamples(result.Second, [4, 5, 6]);
@@ -442,11 +455,78 @@ public class CalibrationCsvImporterTests
     [InlineData("Time;X,Y,Z", "t;1,2,3")]
     [InlineData("Time\tX,Y,Z", "t\t1,2,3")]
     [InlineData("X,\tY,\tZ", "1,\t2,\t3")]
-    [InlineData("X;Y;Z;Note", "1;2;3")]
+    [InlineData("X;Y;Z;Note", "1;2;3;")]
+    [InlineData("X\tY\tZ\t", "1\t2\t3")]     // 表头末尾多一个分隔符
+    [InlineData("X,Y,Z,", "1,2,3")]
+    [InlineData("X,Y,Z,", "1,2,3,")]
     public void HeadersAlreadySupported_StillWork(string header, string row)
     {
         var result = CalibrationCsvImporter.Parse([header, row, header.EndsWith("Note") ? "4;5;6;x" : row.Replace('1', '4').Replace('2', '5').Replace('3', '6')], dual: false);
         Assert.Null(result.Error);
         AssertSamples(result.First, [1, 2, 3], [4, 5, 6]);
+    }
+
+    /// <summary>双三轴表头混用分隔符：六个轴名都写明时按名称取值，轴序和单位都不能丢。</summary>
+    [Theory]
+    [InlineData("Z1 [uT],X1 [uT],Y1 [uT],Z2 [uT];X2 [uT];Y2 [uT]", "3,1,2,6;4;5")]
+    [InlineData("Time,Z1 [uT],X1 [uT],Y1 [uT],Z2 [uT];X2 [uT];Y2 [uT]", "t,3,1,2,6;4;5")]
+    [InlineData("Time;Z1 [uT],X1 [uT],Y1 [uT]\tZ2 [uT],X2 [uT],Y2 [uT]", "t;3,1,2\t6,4,5")]
+    public void DualHeaderWithMixedSeparators_IsReadByName(string header, string row)
+    {
+        var result = CalibrationCsvImporter.Parse([header, row, row], dual: true);
+        Assert.Null(result.Error);
+        AssertSamples(result.First, [1, 2, 3], [1, 2, 3]);
+        AssertSamples(result.Second, [4, 5, 6], [4, 5, 6]);
+        Assert.Equal("uT", result.Unit);
+        Assert.Equal(0, result.SkippedLines);
+    }
+
+    [Fact]
+    public void DualHeaderWithMixedSeparators_IsRejectedWhenItCannotBeVerified()
+    {
+        var units = CalibrationCsvImporter.Parse(["Z1 [uT],X1 [uT],Y1 [uT],Z2 [nT];X2 [nT];Y2 [nT]", "3,1,2,6;4;5"], dual: true);
+        Assert.Contains("单位不同", units.Error);
+
+        var columns = CalibrationCsvImporter.Parse(["Z1,X1,Y1,Z2;X2;Y2", "9,3,1,2,6;4;5"], dual: true);
+        Assert.Empty(columns.First);
+        Assert.Contains("列数", columns.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RowWithFewerColumnsThanTheHeader_IsSkippedWithAReason(bool dual)
+    {
+        // 漏写了 Aux 连同它的分隔符：缺的不是行尾，不能读成 5、6、25。
+        var result = dual
+            ? CalibrationCsvImporter.Parse(["Aux,X1,Y1,Z1,X2,Y2,Z2,Temp", "99,1,2,3,4,5,6,25", "1,2,3,4,5,6,25"], dual)
+            : CalibrationCsvImporter.Parse(["Time,Aux,X,Y,Z,Temp", "t,99,1,2,3,25", "t,4,5,6,25"], dual);
+        AssertSamples(result.First, [1, 2, 3]);
+        Assert.Equal(1, result.SkippedLines);
+        var detail = Assert.Single(result.SkippedDetails);
+        Assert.Contains("第 3 行", detail);
+        Assert.Contains("列", detail);
+    }
+
+    [Fact]
+    public void ExtraSeparatorAfterTheHeader_DoesNotHideAMillisecondComma()
+    {
+        var result = CalibrationCsvImporter.Parse(["Time,X,Y,Z,", "08:00:00,123,1,2,3"], dual: false);
+        Assert.Empty(result.First);
+        Assert.Contains("列数", result.Error);
+    }
+
+    /// <summary>被跳过的行不能证明逗号是小数点：1,234 仍然分不清是 1.234 还是 1234。</summary>
+    [Theory]
+    [InlineData("X;Y;Z", "1,5;2,5;3,5;extra")]
+    [InlineData("X;Y;Z", "1,5;abc;3,5")]
+    [InlineData(null, "1,5;abc;3,5")]
+    public void SkippedRows_DoNotDecideWhatACommaMeans(string? header, string skipped)
+    {
+        string[] rows = ["1,234;2,345;3,456", skipped];
+        var result = CalibrationCsvImporter.Parse(header is null ? rows : [header, .. rows], dual: false);
+        Assert.Empty(result.First);
+        if (header is null) Assert.Contains("小数点", result.Error);
+        else Assert.Equal(2, result.SkippedLines);
     }
 }

@@ -287,5 +287,9 @@ public class CommandParameterValidationTests
         var cmd = One(CommandEncoding.CtmbsRequest, new() { Type = CommandParameterType.String, EnumMap = [new("快速", 5)] });
         cmd.Parameters.Insert(0, new() { Name = "设备ID", Key = "deviceId", DefaultValue = "X1" });
         Assert.Equal("GET /11+X1+set+5 /http/1.1", Encoding.UTF8.GetString(Build(cmd, ("v", "快速"))));
+
+        // 设备 ID 是文本：下拉选项只供选择，不转换成数值。
+        cmd.Parameters[0].EnumMap = [new("X1", 7)];
+        Assert.Equal("GET /11+X1+set+5 /http/1.1", Encoding.UTF8.GetString(Build(cmd, ("v", "快速"))));
     }
 }

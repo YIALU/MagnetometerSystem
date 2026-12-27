@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.Core.Communication;
@@ -75,152 +76,90 @@ public sealed class CommandAttemptTests
         Assert.Equal(Stop.Name, ack.Command);
     });
 
-    [Fact]
-    public Task ReplyAfterAnEarlierTimeout_IsNotCreditedToTheNextCommand() => RunAsync(async (vm, device, _) =>
+    /// <summary>
+    /// 前一条命令刚超时，30 秒内收到的匹配应答一律不能确定属于哪一条：与应答是否相同、收到几个、怎样分包都无关。
+    /// </summary>
+    [Theory]
+    [InlineData("OK\\n", "OK\\n", "OK\n")]
+    [InlineData("OK\\n", "OK\\n", "OK\nOK\n")]
+    [InlineData("OK\\n", "OK\\n", "O", "K\nOK\n")]
+    [InlineData("OKOK", "OK", "OKOK")]              // 前一条的完整应答里有两个后一条的应答
+    [InlineData("OK1\\n", "OK2\\n", "OK2\n")]
+    [InlineData("OK1\\n", "OK2\\n", "OK1\n", "OK2\n")]
+    [InlineData("", "OK\\n", "OK\n")]               // 前一条没有配置应答，但设备仍可能答复它
+    public Task ReplySoonAfterAnEarlierTimeout_IsAlwaysInDoubt(string firstReply, string secondReply, params string[] received) => RunAsync(async (vm, device, _) =>
     {
-        await TimeOut(vm, Expecting("FIRST", "OK\\n"));
-        var second = Send(vm, Expecting("SECOND", "OK\\n"));
-        device.Receive("OK\n");
+        await TimeOut(vm, Expecting("FIRST", firstReply));
+        var second = Send(vm, Expecting("SECOND", secondReply));
+        foreach (var text in received) device.Receive(text);
         await second.WaitAsync(TimeSpan.FromSeconds(3)); // 不能确定归属时不必等到超时
 
-        Assert.Contains("不能确定", vm.ResponseStatus);
-        Assert.Contains("FIRST", vm.ResponseStatus);
+        Assert.Contains("不能确定属于哪一条", vm.ResponseStatus);
+        Assert.Contains("“FIRST”", vm.ResponseStatus);
+        Assert.Contains("超时", vm.ResponseStatus);
+        Assert.Equal("warn", Received(vm)[^1].Level);
         Assert.DoesNotContain(Received(vm), e => e.Level == "ok");
     });
 
     [Fact]
-    public Task EnoughRepliesForBothCommands_ConfirmTheSecond() => RunAsync(async (vm, device, _) =>
+    public Task CtmbsCommandWithItsOwnExpectedReply_IsAlsoInDoubt() => RunAsync(async (vm, device, _) =>
     {
-        await TimeOut(vm, Stop);
-        var second = Send(vm, Stop);
-        device.Receive("$ack\n$ack\n");
-        await second;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-        Assert.Contains("收到设备 ACK", vm.ResponseStatus);
+        await TimeOut(vm, Expecting("A", "OK"));
+        var command = Stop;
+        command.ExpectedResponse = "OK";
+        var send = Send(vm, command);
+        device.Receive("OK");
+        await send;
+        Assert.Contains("不能确定", vm.ResponseStatus);
     });
 
+    /// <summary>等待别的命令时到达的字节，不能用来认定后来超时的命令已经答复。</summary>
     [Fact]
-    public Task LateReplyBeforeTheNextCommand_IsRecordedForTheTimedOutOne() => RunAsync(async (vm, device, _) =>
+    public Task BytesReceivedBeforeACommandWasSent_DoNotSettleIt() => RunAsync(async (vm, device, _) =>
+    {
+        await TimeOut(vm, Expecting("A", "A1"));
+        var b = Send(vm, Expecting("B", "B1"));
+        device.Receive("B1C1");
+        await b;
+        await TimeOut(vm, Expecting("C", "C1"));
+        var d = Send(vm, Expecting("D", "C1"));
+        device.Receive("C1");
+        await d;
+        Assert.Contains("不能确定", vm.ResponseStatus);
+        Assert.Contains("“C”", vm.ResponseStatus);
+    });
+
+    /// <summary>空闲时收到的数据不改变结论；提示里写的是真正超时的那条，不是收到过应答的那条。</summary>
+    [Fact]
+    public Task DoubtLastsForTheWholeWindow_AndNamesTheCommandThatTimedOut() => RunAsync(async (vm, device, _) =>
     {
         await TimeOut(vm, Stop);
-        device.Receive("$a"); device.Receive("ck\n");
-        var late = Received(vm)[^1];
-        Assert.Equal(Stop.Name, late.Command);
-        Assert.Contains("迟到", late.Result);
+        device.Receive("$ack\n");
         Assert.Contains("超时", vm.ResponseStatus);
-
-        var second = Send(vm, Stop);
-        device.Receive("$ack\n");
-        await second;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-        Assert.Equal("ok", Received(vm)[^1].Level);
-    });
-
-    /// <summary>几条命令的迟到应答可能一次收到，也可能分开收到：核销的条数不取决于怎样分包。</summary>
-    [Theory]
-    [InlineData("$ack\n$ack\n")]
-    [InlineData("$ack\n$a", "ck\n")]
-    [InlineData("$ack\n", "$ack\n")]
-    public Task LateRepliesOfSeveralCommands_AreAllAccountedFor(params string[] received) => RunAsync(async (vm, device, _) =>
-    {
-        await TimeOut(vm, Stop);
-        await TimeOut(vm, Stop);
-        foreach (var text in received) device.Receive(text);
-
-        var next = Send(vm, Stop);
-        device.Receive("$ack\n");
-        await next;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-        Assert.Equal("ok", Received(vm)[^1].Level);
-    });
-
-    [Fact]
-    public Task DifferentExpectedReply_IsStillConfirmedAfterATimeout() => RunAsync(async (vm, device, _) =>
-    {
-        await TimeOut(vm, Expecting("FIRST", "OK1\\n"));
-        var second = Send(vm, Expecting("SECOND", "OK2\\n"));
-        device.Receive("OK2\n");
-        await second;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-        Assert.Equal("ok", Received(vm)[^1].Level);
-    });
-
-    /// <summary>等待另一条命令时收到的、内容不同的迟到应答也要核销，并记在原来那条名下。</summary>
-    [Theory]
-    [InlineData("OK1\n", "OK2\n")]
-    [InlineData("OK", "1\nOK2\n")]
-    [InlineData("OK1\nOK2\n")]
-    public Task LateReplyWhileAnotherCommandWaits_IsAccountedFor(params string[] received) => RunAsync(async (vm, device, _) =>
-    {
-        await TimeOut(vm, Expecting("A", "OK1\\n"));
-        var second = Send(vm, Expecting("B", "OK2\\n"));
-        foreach (var text in received) device.Receive(text);
-        await second;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-        Assert.Equal(("B", "ok"), (Received(vm)[^1].Command, Received(vm)[^1].Level));
-        if (received[0] == "OK1\n")
+        for (int i = 0; i < 2; i++)
         {
-            Assert.Equal("A", Received(vm)[0].Command);
-            Assert.Contains("迟到", Received(vm)[0].Result);
-        }
-
-        var third = Send(vm, Expecting("C", "OK1\\n"));
-        device.Receive("OK1\n");
-        await third;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-        Assert.Equal("ok", Received(vm)[^1].Level);
-    });
-
-    /// <summary>半条应答跨过下一次发送：无论两条命令的应答是否相同，都算给原来那条，后面的命令仍能确认。</summary>
-    [Theory]
-    [InlineData("OK2\\n", "1\nOK2\n")]
-    [InlineData("OK1\\n", "1\nOK1\n")]
-    public Task LateReplySplitAcrossTheNextSend_IsAccountedFor(string secondReply, string rest) => RunAsync(async (vm, device, _) =>
-    {
-        await TimeOut(vm, Expecting("A", "OK1\\n"));
-        device.Receive("OK");
-        foreach (var (command, received) in new[] { (Expecting("B", secondReply), rest), (Expecting("C", "OK1\\n"), "OK1\n") })
-        {
-            var send = Send(vm, command);
-            device.Receive(received);
-            await send;
-            Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-            Assert.Equal((command.Name, "ok"), (Received(vm)[^1].Command, Received(vm)[^1].Level));
+            var next = Send(vm, Expecting($"NEXT{i}", "OK"));
+            device.Receive("OK");
+            await next;
+            Assert.Contains("不能确定", vm.ResponseStatus);
+            Assert.Contains($"“{Stop.Name}”", vm.ResponseStatus);
+            Assert.DoesNotContain("“NEXT0”", vm.ResponseStatus);
         }
     });
 
     [Fact]
-    public Task ReplySplitByItsOwnTimeout_IsAccountedFor() => RunAsync(async (vm, device, _) =>
+    public Task ReplyAfterAnInterruptedWrite_IsInDoubtForThatReason() => RunAsync(async (vm, device, _) =>
     {
-        vm.ResponseTimeoutMs = 200;
-        var first = Send(vm, Expecting("A", "OK1\\n"));
+        device.SendError = new IOException("线缆松动");
+        await Send(vm, Expecting("A", "OK"));
+        Assert.StartsWith("写出失败", vm.WriteStatus);
+        device.SendError = null;
+        var next = Send(vm, Expecting("B", "OK"));
         device.Receive("OK");
-        await first;
-        device.Receive("1\n");
-        Assert.Contains("迟到", Received(vm)[^1].Result);
-
-        vm.ResponseTimeoutMs = 20000;
-        var second = Send(vm, Expecting("B", "OK1\\n"));
-        device.Receive("OK1\n");
-        await second;
-        Assert.DoesNotContain("不能确定", vm.ResponseStatus);
-    });
-
-    /// <summary>没有配置应答的命令也可能引起同样的应答：不能据此认定之前那条已经答复。</summary>
-    [Fact]
-    public Task ReplyDuringACommandWithoutAnExpectedReply_LeavesTheDoubt() => RunAsync(async (vm, device, _) =>
-    {
-        await TimeOut(vm, Expecting("A", "OK1\\n"));
-        vm.ResponseTimeoutMs = 200;
-        var free = Send(vm, Expecting("FREE", ""));
-        device.Receive("OK1\n");
-        await free;
-
-        vm.ResponseTimeoutMs = 20000;
-        var next = Send(vm, Expecting("B", "OK1\\n"));
-        device.Receive("OK1\n");
         await next;
         Assert.Contains("不能确定", vm.ResponseStatus);
+        Assert.Contains("“A”", vm.ResponseStatus);
+        Assert.DoesNotContain("超时", vm.ResponseStatus);
     });
 
     /// <summary>丢过一次应答后，不会让之后的命令永远不能确认。</summary>
@@ -306,7 +245,12 @@ public sealed class CommandAttemptTests
         public void Receive(string text) => DataReceived?.Invoke(this, Encoding.ASCII.GetBytes(text));
         public Task ConnectAsync(CancellationToken ct = default) => Task.CompletedTask;
         public Task DisconnectAsync() => Task.CompletedTask;
-        public Task SendAsync(byte[] data, CancellationToken ct = default) { Sent.Add([.. data]); return Task.CompletedTask; }
+        public Exception? SendError { get; set; }
+        public Task SendAsync(byte[] data, CancellationToken ct = default)
+        {
+            Sent.Add([.. data]);
+            return SendError is null ? Task.CompletedTask : Task.FromException(SendError);
+        }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 

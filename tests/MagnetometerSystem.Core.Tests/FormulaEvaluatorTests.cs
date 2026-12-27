@@ -211,10 +211,24 @@ public class FormulaEvaluatorTests
     }
 
     [Theory]
+    [InlineData("\uFF08CH0-CH1\uFF09*2", 6)]
+    [InlineData("CH0\uFF0BCH1", 7)]
+    [InlineData("\uFF0DCH0\uFF0DCH1", -7)]
+    [InlineData("pow\uFF08CH0\uFF0C2\uFF09", 25)]
+    [InlineData("CH0\u00D7CH1", 10)]
+    [InlineData("CH0\u00F7\uFF0D2", -2.5)]
+    public void FullWidthPunctuationAndMultiplicationSigns_MeanTheSameAsAscii(string formula, double expected)
+    {
+        Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2]), precision: 12);
+        Assert.Null(FormulaEvaluator.FindUnrecognizedText(formula));
+    }
+
+    [Theory]
     [InlineData("\u2013CH0", 1)]               // 短横线
     [InlineData("CH0 # CH1", 5)]
     [InlineData("CH0;", 4)]
-    [InlineData("\uFF08CH0-CH1\uFF09*2", 1)]   // 全角括号：跳过后变成 CH0-CH1*2
+    [InlineData("CH0\uFF0ACH1", 4)]            // 全角星号
+    [InlineData("CH0\u200B", 4)]               // 零宽空格
     [InlineData("CH0 + 1.2.3", 7)]             // 读不成数字的一段原来也被丢掉
     [InlineData("1.2.3 CH0", 1)]
     [InlineData("CH0*-1.2.3", 6)]
