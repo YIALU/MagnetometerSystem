@@ -131,7 +131,7 @@
                                                 </DockPanel>
                                                 <TextBlock Text="公式" Style="{StaticResource FieldLabel}" Margin="0,8,0,4"/>
                                                 <TextBox Style="{StaticResource MonoTextBox}" FontSize="12" Text="{Binding Formula, UpdateSourceTrigger=LostFocus}"
-                                                         ToolTip="变量 CH0、CH1…（按协议通道序号）；运算 + - * / sqrt abs pow"/>
+                                                         ToolTip="变量 CH0、CH1…（按协议通道序号）；运算 + - * /，函数 sqrt abs pow log ln sin cos；也可以用 − × ÷ 和全角的（ ）＋ － ＊ ／ ，"/>
                                                 <TextBlock Text="{Binding FormulaError, Mode=OneWay}" TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource ErrBrush}" Margin="0,4,0,0"
                                                            Visibility="{Binding FormulaError, Mode=OneWay, Converter={StaticResource NullToCollapsed}}"/>
                                                 <TextBlock Text="显示偏移" Style="{StaticResource FieldLabel}" Margin="0,8,0,4"/>

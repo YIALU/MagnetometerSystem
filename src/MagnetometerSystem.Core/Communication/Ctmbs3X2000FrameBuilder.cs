@@ -27,12 +27,12 @@ public static class Ctmbs3X2000FrameBuilder
         foreach (var p in cmd.Parameters)
         {
             var value = ResolveValue(p, paramValues);
-            CommandParameterValidator.Validate(p, value, p.Key == DeviceIdKey ? value : CommandFrameBuilder.ResolveEnumValue(p, value), asText: true);
+            CommandParameterValidator.Validate(p, value, ResolveSelected(p, value), asText: true);
         }
         var mnemonic = cmd.Template ?? "";
         var trailing = cmd.Parameters
             .Where(p => p.Key != DeviceIdKey)
-            .Select(p => CommandFrameBuilder.ResolveEnumValue(p, ResolveValue(p, paramValues)));
+            .Select(p => ResolveSelected(p, ResolveValue(p, paramValues)));
 
         var inner = deviceId + "+" + mnemonic;
         foreach (var t in trailing)
@@ -67,6 +67,21 @@ public static class Ctmbs3X2000FrameBuilder
             throw new InvalidOperationException(
                 $"CTMBS 请求的 deviceId 为空（命令 '{cmd.Name}'）");
         return raw;
+    }
+
+    /// <summary>
+    /// 选中内容实际发送的文本。设备 ID 原样发送；标签是文字时发对应的数值；标签本身是数字时发标签原文（05、5.0 的写法不变，
+    /// 与 v0.6.44 及更早的版本相同），但它与对应的数值不相等时抛出 <see cref="FormatException"/>。
+    /// </summary>
+    public static string ResolveSelected(CommandParameter p, string value)
+    {
+        if (p.Key == DeviceIdKey) return value;
+        var resolved = CommandFrameBuilder.ResolveEnumValue(p, value);
+        if (resolved == value || !CommandDefinition.IsNumber(value)) return resolved;
+        var number = long.Parse(resolved, System.Globalization.CultureInfo.InvariantCulture); // 与标签不同，一定来自 EnumChoice.Value
+        return CommandDefinition.IsAnotherNumber(value, number)
+            ? throw new FormatException($"参数“{(string.IsNullOrWhiteSpace(p.Name) ? p.Key : p.Name)}”的{CommandDefinition.AnotherNumber(value, number)}")
+            : value;
     }
 
     /// <summary>取参数运行时值，缺失时回落到默认值（与 CommandFrameBuilder 一致）。</summary>

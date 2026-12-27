@@ -73,9 +73,14 @@ public partial class CommandEditDialog : Window
     private void UpdateModeVisibility()
     {
         if (AsciiPanel == null || BinaryPanel == null) return;
-        bool isAscii = AsciiRadio.IsChecked == true || CtmbsRadio?.IsChecked == true; // CTMBS 同样只用模板
-        AsciiPanel.Visibility = isAscii ? Visibility.Visible : Visibility.Collapsed;
-        BinaryPanel.Visibility = isAscii ? Visibility.Collapsed : Visibility.Visible;
+        bool isCtmbs = CtmbsRadio.IsChecked == true;
+        bool isText = AsciiRadio.IsChecked == true || isCtmbs; // CTMBS 同样只用模板
+        AsciiPanel.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
+        BinaryPanel.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
+        TemplateLabel.Text = isCtmbs ? "命令字:" : "模板:";
+        TemplateBox.ToolTip = isCtmbs ? "CTMBS 命令字，例：stp。设备 ID 自动写在前面，其余参数按列出的顺序用 + 接在后面，不替换占位符"
+            : "占位符 {key} 会被参数值替换。例：SET_RATE {rate}";
+        AppendNewlineCheckBox.Content = isCtmbs ? @"自动追加 \n" : @"自动追加 \r\n";
     }
 
     private void AddParameter_Click(object sender, RoutedEventArgs e)
@@ -128,6 +133,11 @@ public partial class CommandEditDialog : Window
             if (!keys.Add(p.Key))
             {
                 MessageBox.Show($"参数 key '{p.Key}' 重复", "校验");
+                return;
+            }
+            if (p.Min is { } min && !double.IsFinite(min) || p.Max is { } max && !double.IsFinite(max))
+            {
+                MessageBox.Show($"参数 '{p.Key}' 的 Min / Max 必须是有限的数值，没有限制时留空", "校验");
                 return;
             }
         }

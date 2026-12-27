@@ -102,18 +102,19 @@ public static class CommandFrameBuilder
     /// 配了 <see cref="CommandParameter.EnumMap"/> 的参数，界面显示的是标签
     /// （如 "25 Hz"、"2000000"），需要先映射回实际数值再交给数值编码器。
     /// 未命中标签时原样返回，允许用户直接键入数值。
+    /// 选中的标签没有写数值，或同名标签对应不同的数值时，抛出 <see cref="FormatException"/>；没有选中的选项不影响。
     /// </summary>
     public static string ResolveEnumValue(CommandParameter p, string value)
     {
         if (p.EnumMap.Count == 0 || string.IsNullOrEmpty(value))
             return value ?? "";
 
-        foreach (var choice in p.EnumMap)
-        {
-            if (string.Equals(choice.Label, value, StringComparison.Ordinal))
-                return choice.Value.ToString(CultureInfo.InvariantCulture);
-        }
-        return value;
+        var selected = p.EnumMap.Where(c => string.Equals(c.Label, value, StringComparison.Ordinal)).Select(c => c.DeclaredValue).Distinct().ToArray();
+        if (selected.Length == 0) return value;
+        var name = string.IsNullOrWhiteSpace(p.Name) ? p.Key : p.Name;
+        if (selected.Contains(null)) throw new FormatException($"参数“{name}”的选项“{value}”没有写 Value，不能确定要发送的数值");
+        if (selected.Length > 1) throw new FormatException($"参数“{name}”的选项“{value}”重复，对应不同的数值 {string.Join("、", selected)}");
+        return selected[0]!.Value.ToString(CultureInfo.InvariantCulture);
     }
 
     public static byte[] EncodeParameter(CommandParameter p, string value)

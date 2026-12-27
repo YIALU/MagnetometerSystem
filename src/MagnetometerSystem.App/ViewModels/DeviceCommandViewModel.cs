@@ -95,6 +95,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
     private long _shownAttempt;     // 界面上的写出结果、字节数和应答属于哪次尝试
     private long _responseAttempt;  // 正在等待（或刚结束等待）应答的是哪次尝试
     private UnansweredCommand? _unanswered; // 最近一条没有等到应答的命令
+    private int _doubtfulBytes; // _responseBuffer 开头有多少字节是在它的期限内收到的
     private long _connectionVersion;
     private long _pendingSentTicks;
     private string? _pendingCommandName;
@@ -689,7 +690,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         if (parameters.Length != 1) return false;
         var mode = values.TryGetValue(parameters[0].Key, out var value) && !string.IsNullOrEmpty(value)
             ? value : parameters[0].DefaultValue;
-        return CommandFrameBuilder.ResolveEnumValue(parameters[0], mode) == "0"; // 与实际发出的数值一致
+        return Ctmbs3X2000FrameBuilder.ResolveSelected(parameters[0], mode) == "0"; // 与实际发出的内容一致
     }
 
     private async Task SendFrameAsync(byte[] data, string display, DeviceCommand? command = null, bool awaitCtmbsRealtime = false)
@@ -739,6 +740,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                 _pendingCommandName = name;
                 _pendingSentTicks = Stopwatch.GetTimestamp();
                 _responseBuffer.Clear();
+                _doubtfulBytes = 0;
             }
             ShowAttempt(attempt, "正在写出...", expected is null && !isCtmbs
                 ? "等待接收（未配置响应匹配，不能确认执行结果）" : "等待协议响应");
@@ -985,12 +987,12 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         if (!CanChangeCatalog) return;
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _catalogImport = finished.Task;
-        IsImportingCatalog = true;
-        // 导入替换的是用户此刻看到的组，包括还在保存的修改。之后才出现的组来自另一个窗口，必须保留。
-        CommandGroup[] seen = [.. _userGroups];
-        HashSet<string> replaced = [.. _savedGroups, .. SerializeGroups(seen)];
         try
         {
+            IsImportingCatalog = true;
+            // 导入替换的是用户此刻看到的组，包括还在保存的修改。之后才出现的组来自另一个窗口，必须保留。
+            CommandGroup[] seen = [.. _userGroups];
+            HashSet<string> replaced = [.. _savedGroups, .. SerializeGroups(seen)];
             var candidate = ParseImport(await File.ReadAllTextAsync(fileName));
             if (_disposed) throw new OperationCanceledException();
             if (candidate.All(g => g.Commands.Count == 0) && seen.Length > 0
@@ -1008,21 +1010,20 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            finished.SetResult(); // 等待者稍后才继续；先完成，任何情况下退出都不会一直等
             IsImportingCatalog = false;
-            finished.SetResult();
         }
     }
 
     /// <summary>用导入的组替换 <paramref name="replaced"/> 中的组；库中其他的组是另一个窗口新增或改过的，保留。</summary>
     private async Task ReplaceSavedCatalogAsync(List<CommandGroup> imported, HashSet<string> replaced)
     {
-        var savedJson = _savedCatalogJson;
+        // 用已读入的那份作基准，不重新解析原文：旧库里没有写 Id 的命令，每次解析都会生成不同的 Id。
+        var (savedJson, savedGroups) = (_savedCatalogJson, _savedGroups);
         for (int attempt = 0; attempt < 5; attempt++)
         {
-            var saved = savedJson is null ? [] : RequireComplete(JsonSerializer.Deserialize<CommandCatalog>(savedJson)).Groups;
             var importedJson = SerializeGroups(imported);
-            var savedGroups = SerializeGroups(saved);
-            var kept = saved.Where((_, i) => !replaced.Contains(savedGroups[i]) && !importedJson.Contains(savedGroups[i])).ToList();
+            var kept = savedGroups.Where(g => !replaced.Contains(g) && !importedJson.Contains(g)).Select(g => JsonSerializer.Deserialize<CommandGroup>(g)!).ToList();
             foreach (var group in imported.Where(g => kept.Any(k => k.Id == g.Id)))
             {
                 group.Id = Guid.NewGuid().ToString();
@@ -1041,6 +1042,7 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             }
             // 另一个窗口在此期间改过目录：按最新的内容重新比较。
             savedJson = await _configService.GetRawAsync(CatalogKey);
+            savedGroups = savedJson is null ? [] : SerializeGroups(RequireComplete(JsonSerializer.Deserialize<CommandCatalog>(savedJson)).Groups);
         }
         throw new IOException("另一个窗口正在不断修改自定义命令");
     }
@@ -1136,15 +1138,21 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
             if (ReferenceEquals(sender, _pendingConnection))
             {
                 _responseBuffer.AddRange(data);
-                if (_responseBuffer.Count > 65536) _responseBuffer.RemoveRange(0, _responseBuffer.Count - 65536);
+                if (_unanswered?.Deadline >= Stopwatch.GetTimestamp()) _doubtfulBytes = _responseBuffer.Count;
+                if (_responseBuffer.Count > 65536)
+                {
+                    _doubtfulBytes -= _responseBuffer.Count - 65536;
+                    _responseBuffer.RemoveRange(0, _responseBuffer.Count - 65536);
+                }
                 var received = _responseBuffer.ToArray().AsSpan();
                 // CTMBS also pushes $err when no realtime data is available. Without
                 // a request identifier it cannot be evidence that this command failed.
                 // 只看这次才收全的 $err：已经记过的仍在缓冲里，不能让之后的普通数据也标成 ERR。
                 var newlyReceived = received[Math.Max(0, received.Length - data.Length - (CtmbsErr.Length - 1))..];
                 var ambiguousError = _pendingCtmbs && newlyReceived.IndexOf(CtmbsErr) >= 0;
-                var acknowledged = _pendingCtmbs && received.IndexOf(CtmbsAck) >= 0;
-                var matched = _expectedResponse is { Length: > 0 } && received.IndexOf(_expectedResponse) >= 0;
+                int ackStart = _pendingCtmbs ? received.IndexOf(CtmbsAck) : -1;
+                int matchStart = _expectedResponse is { Length: > 0 } ? received.IndexOf(_expectedResponse) : -1;
+                bool acknowledged = ackStart >= 0, matched = matchStart >= 0;
                 bool realtimeReceived = false;
                 if (_pendingRealtimeParser is { } realtimeParser)
                 {
@@ -1157,7 +1165,8 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
                     _pendingConnection = null;
                     _pendingRealtimeParser = null;
                     var reply = acknowledged ? "设备 ACK" : "匹配响应";
-                    var earlier = !realtimeReceived && _unanswered is { } last && last.Deadline >= Stopwatch.GetTimestamp() ? last : null;
+                    // 应答中只要有一个字节是在期限内收到的，就可能是之前那条的。
+                    var earlier = !realtimeReceived && (acknowledged ? ackStart : matchStart) < _doubtfulBytes ? _unanswered : null;
                     var message = realtimeReceived ? "已收到实时帧；推送已到达，不能据此归因于本次命令"
                         : earlier is not null ? $"收到{reply}，但之前的“{earlier.Name}”{earlier.Reason}，它的应答可能现在才到，不能确定属于哪一条；执行结果未确认"
                         : acknowledged ? "收到设备 ACK；执行结果以设备协议为准"

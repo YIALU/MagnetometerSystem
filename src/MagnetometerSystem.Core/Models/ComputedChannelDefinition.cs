@@ -77,7 +77,7 @@ public class ComputedChannelDefinition : INotifyPropertyChanged
     }
 
     /// <summary>公式中有无法识别的内容时的说明（此时不画曲线，公式原样保留）；没有时为 null。</summary>
-    public string? FormulaError => FormulaEvaluator.FindUnrecognizedText(_formula) is { } error ? $"公式未计算：{error}。" : null;
+    public string? FormulaError => FormulaEvaluator.FindSyntaxError(_formula) is { } error ? $"公式未计算：{error}。" : null;
 
     /// <summary>曲线颜色 (ARGB hex)</summary>
     private string _colorHex = "#FF000000";

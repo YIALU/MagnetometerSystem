@@ -223,7 +223,7 @@ public class FormulaEvaluatorTests
     public void FullWidthPunctuationAndMultiplicationSigns_MeanTheSameAsAscii(string formula, double expected)
     {
         Assert.Equal(expected, new FormulaEvaluator(formula).Evaluate([5, 2]), precision: 12);
-        Assert.Null(FormulaEvaluator.FindUnrecognizedText(formula));
+        Assert.Null(FormulaEvaluator.FindSyntaxError(formula));
     }
 
     [Theory]

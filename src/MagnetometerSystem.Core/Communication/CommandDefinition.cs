@@ -15,7 +15,8 @@ public static class CommandDefinition
     /// <param name="command">要核对的命令。</param>
     /// <param name="complete">
     /// 导入时为 true：空壳命令，以及名称、模板等写成 null 的都不接受（说明、预期应答和参数名称除外）。
-    /// 发送时为 false：名称等为 null 不影响发出的字节，不因此拦住已保存的命令。
+    /// 发送时为 false：名称等为 null 不影响发出的字节，不因此拦住已保存的命令；可选项的标签和数值只在选中时核对
+    /// （见 <see cref="CommandFrameBuilder.ResolveEnumValue"/>），没有选中的不影响。
     /// </param>
     public static string? FindProblem(DeviceCommand? command, bool complete)
     {
@@ -55,30 +56,39 @@ public static class CommandDefinition
         if (p.Key is null) return Missing(nameof(p.Key));
         if (complete && p.DefaultValue is null) return Missing(nameof(p.DefaultValue));
         if ((Undefined(p.Type, nameof(p.Type)) ?? Undefined(p.Endian, nameof(p.Endian))) is { } undefined) return undefined;
+        if (p.Min is { } min && !double.IsFinite(min) || p.Max is { } max && !double.IsFinite(max)) return "Min / Max 不是有限的数值";
         if (p.EnumOptions is null) return Missing(nameof(p.EnumOptions));
         if (p.EnumMap is null) return Missing(nameof(p.EnumMap));
         for (int i = 0; i < p.EnumOptions.Count; i++)
             if (p.EnumOptions[i] is null) return Missing($"{nameof(p.EnumOptions)}[{i}]");
         for (int i = 0; i < p.EnumMap.Count; i++)
-            if (FindProblem(p, i, encoding) is { } problem) return $"{nameof(p.EnumMap)}[{i}]{problem}";
+            if (FindProblem(p, i, encoding, complete) is { } problem) return $"{nameof(p.EnumMap)}[{i}]{problem}";
         return null;
     }
 
-    /// <summary>一个可选项：标签有效且唯一，数值明确写出。否则选中的内容会变成另一个合法的数值发出去。</summary>
-    private static string? FindProblem(CommandParameter p, int index, CommandEncoding encoding)
+    /// <summary>一个可选项，导入时：标签有效且唯一，数值明确写出。否则选中的内容会变成另一个合法的数值发出去。</summary>
+    private static string? FindProblem(CommandParameter p, int index, CommandEncoding encoding, bool complete)
     {
         var choice = p.EnumMap[index];
         if (choice?.Label is null) return " 为空（null）";
+        if (!complete) return null;
         if (string.IsNullOrWhiteSpace(choice.Label)) return " 的 Label 为空白";
         if (p.EnumMap.Count(c => c?.Label == choice.Label) > 1) return $" 的标签“{choice.Label}”重复";
         if (encoding == CommandEncoding.CtmbsRequest && p.Key == Ctmbs3X2000FrameBuilder.DeviceIdKey) return null; // 设备 ID 按标签原文发送
         if (choice.DeclaredValue is not { } value) return $"（{choice.Label}）没有写 Value";
-        // v0.6.44 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0：标签是另一个数字时，分不清要发哪一个。
-        if (encoding == CommandEncoding.CtmbsRequest && value.ToString(CultureInfo.InvariantCulture) != choice.Label
-            && double.TryParse(choice.Label, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
-            return $" 的标签“{choice.Label}”是数字，却对应另一个数值 {value}，不能确定要发送哪一个";
-        return null;
+        return encoding == CommandEncoding.CtmbsRequest && IsAnotherNumber(choice.Label, value) ? " 的" + AnotherNumber(choice.Label, value) : null;
     }
+
+    /// <summary>
+    /// 标签是数字，但与数值不相等。v0.6.44 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0，这时分不清要发哪一个。
+    /// 数值相等只是写法不同（05、5.0）的不算。
+    /// </summary>
+    internal static bool IsAnotherNumber(string label, long value) => IsNumber(label)
+        && !(decimal.TryParse(label, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number == value);
+
+    internal static bool IsNumber(string label) => double.TryParse(label, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+
+    internal static string AnotherNumber(string label, long value) => $"标签“{label}”是数字，却对应另一个数值 {value}，不能确定要发送哪一个";
 
     private static string? MissingText(params (string Field, string? Value)[] fields)
     {
