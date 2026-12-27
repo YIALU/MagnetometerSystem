@@ -115,7 +115,13 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
             await WaitUntilAsync(() => file.Progress.Flushed == first.Length + second.Length);
             Assert.Single(_accepted);
             Assert.Equal(first, File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin")));
-            Assert.Equal(second, File.ReadAllBytes(Path.Combine(file.Location, "rx-0002.bin")));
+            // 第二段仍在写入，读取者也要允许现有写句柄继续使用。
+            using var live = new FileStream(Path.Combine(file.Location, "rx-0002.bin"),
+                FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var captured = new byte[second.Length];
+            await live.ReadExactlyAsync(captured);
+            Assert.Equal(second.Length, live.Length);
+            Assert.Equal(second, captured);
         }
         finally { release.Set(); }
         await Engine.StopAsync().WaitAsync(Limit);
