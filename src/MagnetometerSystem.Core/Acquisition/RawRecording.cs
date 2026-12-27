@@ -27,4 +27,8 @@ public interface IRawRecording : IBlockRecorder
     Task CloseAsync(RawEnd end);
 }
 
-public sealed class RawRecordingException(string message, Exception? inner = null) : IOException(message, inner);
+public sealed class RawRecordingException(string message, Exception? inner = null, bool duringFlush = false)
+    : IOException(message, inner)
+{
+    public bool DuringFlush { get; } = duringFlush;
+}

@@ -25,7 +25,7 @@ public sealed partial class RawFileRecorder : IRawRecording
     private FileStream? _rx;
     private readonly List<(string Path, long Bytes)> _segments = [];
     private long _lastCheck, _checkedSize, _checkedRx, _frameBytes, _metaBytes, _manifestBytes;
-    private volatile bool _failed;
+    private volatile bool _failed, _flushing;
     private readonly ConcurrentBag<Task> _abandoned = [];
     internal TimeSpan IoTimeout { get; set; } = TimeSpan.FromSeconds(10);
     internal Action<string>? BeforeIo { get; set; }
@@ -40,7 +40,7 @@ public sealed partial class RawFileRecorder : IRawRecording
     private string PathOf(string name) => Path.Combine(Location, name);
     private string RxPath(long segment) => PathOf($"rx-{segment:D4}.bin");
 
-    private async Task RunAsync(Action operation)
+    private async Task RunAsync(Action operation, bool writing = false)
     {
         var work = Task.Run(operation);
         try { await work.WaitAsync(IoTimeout).ConfigureAwait(false); }
@@ -48,12 +48,13 @@ public sealed partial class RawFileRecorder : IRawRecording
         {
             _failed = true;
             _abandoned.Add(work);
-            throw new RawRecordingException($"原始报文磁盘操作超过 {IoTimeout.TotalSeconds:g} 秒未完成", ex);
+            throw new RawRecordingException($"原始报文磁盘操作超过 {IoTimeout.TotalSeconds:g} 秒未完成", ex, writing && _flushing);
         }
         catch (Exception ex)
         {
             _failed = true;
-            throw new RawRecordingException(ex.Message, ex);
+            bool duringFlush = writing && _flushing;
+            throw new RawRecordingException(duringFlush ? "刷盘失败：" + ex.Message : ex.Message, ex, duringFlush);
         }
     }
 
@@ -122,7 +123,7 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     public async ValueTask AppendBatchAsync(IReadOnlyList<ReceivedBlock> blocks)
     {
-        await RunAsync(() => Append(blocks)).ConfigureAwait(false);
+        await RunAsync(() => Append(blocks), writing: true).ConfigureAwait(false);
     }
 
     private void Append(IReadOnlyList<ReceivedBlock> batch)
@@ -247,11 +248,13 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     private void Flush()
     {
+        _flushing = true;
         BeforeIo?.Invoke("flush");
         _rx?.Flush(true);
         WriteRow(new(BlockKind.Checkpoint, Progress.LastSequence, Progress.Segment, Progress.SegmentBytes));
         _blocks.Flush(true);
         if (_abandoned.IsEmpty) _progress = Progress with { Flushed = Progress.Written, FlushedSequence = Progress.LastSequence };
+        _flushing = false;
         RefreshSize();
     }
 
@@ -260,7 +263,7 @@ public sealed partial class RawFileRecorder : IRawRecording
         WriteJumps();
         if (Progress.Flushed < Progress.Written) Flush();
         CheckSpace();
-    }).ConfigureAwait(false);
+    }, writing: true).ConfigureAwait(false);
 
     public void EndWriting() => _published.Writer.TryComplete();
 
@@ -295,7 +298,7 @@ public sealed partial class RawFileRecorder : IRawRecording
                 Manifest(state, end, replace: true);
                 if (_abandoned.IsEmpty)
                     _progress = Progress with { Complete = complete, FileBytes = Progress.FileBytes - before + _manifestBytes };
-            }).ConfigureAwait(false);
+            }, writing: true).ConfigureAwait(false);
         }
         finally { ReleaseLater(); }
     }

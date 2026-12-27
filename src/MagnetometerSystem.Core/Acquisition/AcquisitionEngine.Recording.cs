@@ -70,9 +70,12 @@ public sealed partial class AcquisitionEngine
         private void FileFailed(Exception error)
         {
             var progress = Recording!.Progress;
+            // 追加失败从首个未写块算，刷盘失败从最后一个成功检查点算。
+            bool flush = error is RawRecordingException { DuringFlush: true };
+            long sequence = flush ? progress.FlushedSequence : progress.LastSequence;
+            long offset = flush ? progress.Flushed : progress.Written;
             FailReceive(AcquisitionFaultSource.Recording, error.Message,
-                new(progress.LastSequence + 1, Math.Max(1, progress.Segment), default, []),
-                progress.Written, progress.Directory);
+                new(sequence + 1, Math.Max(1, progress.Segment), default, []), offset, progress.Directory);
         }
 
         public async Task CloseRecordingAsync()

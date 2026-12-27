@@ -280,6 +280,12 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         await WaitUntilAsync(() => !Engine.IsActive);
         Assert.Equal(AcquisitionFaultSource.Recording, Engine.ReceiveFault?.Source);
         Assert.Equal(file.Location, Engine.ReceiveFault?.Location);
+        if (operation == "flush")
+        {
+            Assert.Equal(6, Engine.ReceiveFault!.ByteOffset);
+            Assert.Equal(file.Progress.FlushedSequence + 1, Engine.ReceiveFault.BlockSequence);
+            Assert.Contains("刷盘失败", Engine.ReceiveFault.Reason);
+        }
         Assert.Equal(operation is "rx" or "index" ? 1 : 2, Engine.SaveState.Accepted);
         Assert.Equal(Engine.SaveState.Accepted, Engine.SaveState.Saved);
         Assert.False(file.Progress.Complete);
