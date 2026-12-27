@@ -71,7 +71,7 @@ public static class Ctmbs3X2000FrameBuilder
 
     /// <summary>
     /// 选中内容实际发送的文本。设备 ID 原样发送；标签是文字时发对应的数值；标签本身是数字时发标签原文（05、5.0 的写法不变，
-    /// 与 v0.6.44 及更早的版本相同），但它与对应的数值不相等时抛出 <see cref="FormatException"/>。
+    /// 与 v0.6.46 及更早的版本相同），但它与对应的数值不相等时抛出 <see cref="FormatException"/>。
     /// </summary>
     public static string ResolveSelected(CommandParameter p, string value)
     {

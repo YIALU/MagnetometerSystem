@@ -80,7 +80,7 @@ public static class CommandDefinition
     }
 
     /// <summary>
-    /// 标签是数字，但与数值不相等。v0.6.44 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0，这时分不清要发哪一个。
+    /// 标签是数字，但与数值不相等。v0.6.46 及更早的版本发送 CTMBS 标签原文，并把没有写的数值存成 0，这时分不清要发哪一个。
     /// 数值相等只是写法不同（05、5.0）的不算。
     /// </summary>
     internal static bool IsAnotherNumber(string label, long value) => IsNumber(label)
