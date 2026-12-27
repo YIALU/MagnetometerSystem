@@ -11,7 +11,7 @@ using Microsoft.Data.Sqlite;
 
 namespace MagnetometerSystem.App.Tests;
 
-/// <summary>采集期间调电脑时钟：会话列表记下的停收时间，以及由读数触发的保存节流。</summary>
+/// <summary>采集期间调电脑时钟：引擎记下的停收时间，以及由读数触发的保存节流。</summary>
 public class SessionClockChangeTests
 {
     [Theory]

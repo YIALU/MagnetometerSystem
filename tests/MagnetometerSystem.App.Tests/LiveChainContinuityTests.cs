@@ -16,7 +16,7 @@ using Microsoft.Data.Sqlite;
 namespace MagnetometerSystem.App.Tests;
 
 /// <summary>
-/// 真实 TCP → ConnectionViewModel → SessionListViewModel → SQLite 的两条用户链路：
+/// 真实 TCP → AcquisitionEngine → SQLite 的两条用户链路：
 /// 用配置库读回的拟合参数做实时改正；以及对端断开、自动重连后数据继续落入同一会话。
 /// </summary>
 public class LiveChainContinuityTests
