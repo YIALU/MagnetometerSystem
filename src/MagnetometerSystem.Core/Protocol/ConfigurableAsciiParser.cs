@@ -8,7 +8,7 @@ namespace MagnetometerSystem.Core.Protocol;
 
 public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
 {
-    /// <summary>单行上限，不含行尾的分行字节。</summary>
+    /// <summary>单行正文的上限；行尾不算在内，因此用 LF、CR 还是 CRLF 结束没有区别。</summary>
     private const int MaxLineLength = 131072;
     /// <summary>调用方一直不取数时，未处理数据的上限；正常每次收包后都会取尽，只剩不足一行。</summary>
     private const int MaxPendingBytes = 32 * MaxLineLength;
@@ -17,6 +17,8 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     private readonly byte _lineEnd;
     /// <summary>当前行已因超长（或缓冲溢出）丢弃开头：直到行尾的剩余字节都属于它，不能当成新的一行。</summary>
     private bool _discardingLine;
+    /// <summary>缓冲区开头紧跟在行尾字节之后。按 CR 分行时，此处的 LF 才是 CRLF 的另一半。</summary>
+    private bool _afterLineEnd;
     private readonly ProtocolConfig _config;
     private readonly AcquisitionClock _clock;
     private int _remainingHeaderLines;
@@ -44,7 +46,8 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         // 只在调用方不取数时才会到达上限：丢弃旧数据，内存占用不超过上限加一次收包。
         if (_ringBuffer.Count > MaxPendingBytes)
         {
-            _discardingLine = _ringBuffer.Peek(_ringBuffer.Count - 1) != _lineEnd;
+            _afterLineEnd = _ringBuffer.Peek(_ringBuffer.Count - 1) == _lineEnd;
+            _discardingLine = !_afterLineEnd;
             _remainingHeaderLines = 0;
             Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未处理的数据");
             _ringBuffer.Clear();
@@ -67,16 +70,18 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
                 _ringBuffer.Skip(rest);
                 if (end < 0) return false;
                 _discardingLine = false;
+                _afterLineEnd = true;
                 continue;
             }
             // 行尾未到时按已收到的长度判断，与整行一次收到时的结论相同，因此结果不受拆块方式影响。
-            if ((end < 0 ? _ringBuffer.Count : end) > MaxLineLength)
+            if (BodyLength(end) > MaxLineLength)
             {
                 RejectOversizedLine(end);
                 continue;
             }
             if (end < 0) return false;
             var bytes = _ringBuffer.ReadBytes(end + 1);
+            _afterLineEnd = true;
             var line = Encoding.ASCII.GetString(bytes).Trim('\r', '\n', ' ');
             if (_remainingHeaderLines > 0) { _remainingHeaderLines--; Records.Skipped(bytes.Length, "跳过表头行"); continue; }
             if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("//")) { Records.Skipped(bytes.Length, "跳过空行 / 注释行"); continue; }
@@ -110,6 +115,18 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
             reading = new MagnetometerReading { Timestamp = _clock.Now, ChannelValues = values };
             return true;
         }
+    }
+
+    /// <summary>
+    /// 当前行已收到的正文长度，<paramref name="end"/> 为行尾位置，未到时为负。CRLF 的另一个字节不算正文：
+    /// 按 LF 分行时是末尾的 CR（LF 可能在下一包，此时末尾的 CR 也先不计），按 CR 分行时是紧跟在上一行行尾 CR 之后的 LF。
+    /// </summary>
+    private int BodyLength(int end)
+    {
+        int length = end < 0 ? _ringBuffer.Count : end;
+        if (length == 0) return 0;
+        bool paired = _lineEnd == '\n' ? _ringBuffer.Peek(length - 1) == '\r' : _afterLineEnd && _ringBuffer.Peek(0) == '\n';
+        return paired ? length - 1 : length;
     }
 
     /// <summary>
@@ -157,12 +174,14 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
         Records.Rejected(length, problem, preview, hex: false);
         _ringBuffer.Skip(length);
         _discardingLine = end < 0;
+        _afterLineEnd = !_discardingLine;
     }
     private static string Clip(string text) => text.Length <= 16 ? text : text[..16] + "…";
     public void Reset()
     {
         _ringBuffer.Clear();
         _discardingLine = false;
+        _afterLineEnd = false;
         _remainingHeaderLines = Math.Max(_config.AsciiSkipLines, _config.AsciiHasHeader ? 1 : 0);
     }
 }

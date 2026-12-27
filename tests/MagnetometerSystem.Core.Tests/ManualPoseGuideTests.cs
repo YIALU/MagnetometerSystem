@@ -416,4 +416,32 @@ public class ManualPoseGuideTests
         Assert.Equal(ManualGuideStage.Complete, hint.Stage);
         Assert.Contains("先在格子里选", hint.Text);
     }
+
+    // ---- 方向互相抵消 ----
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]    // 均值接近零但不为零
+    [InlineData(-0.01)]
+    public void OppositeDirectionsInTheBuffer_AreNotSteady(double drift)
+    {
+        var axes = ProbeAxes.Create(ProbeAxis.PlusZ, ProbeAxis.PlusY, false)!;
+        var recent = Enumerable.Range(0, 10).Select(i => new[] { 0, i < 5 ? -50000d : 50000 + drift, 0 }).ToArray();
+        var guidance = Settle(0, [], recent, axes);
+        Assert.Equal(ManualGuideStage.HoldStill, guidance.Stage); // 不说“可以记录”，也不当成无效读数
+        Assert.DoesNotContain("可以记录", guidance.Text);
+
+        Assert.Equal(ManualGuideStage.Ready, Settle(0, [], Ten([0, 50000, 0]), axes).Stage);
+    }
+
+    [Fact]
+    public void AfterOppositeDirections_SteadinessIsTimedFromScratch()
+    {
+        var axes = ProbeAxes.Create(ProbeAxis.PlusZ, ProbeAxis.PlusY, false)!;
+        var opposite = Enumerable.Range(0, 10).Select(i => new[] { 0, i < 5 ? -50000d : 50000, 0 }).ToArray();
+        var guide = new ManualPoseGuide();
+        Assert.Equal(ManualGuideStage.HoldStill, guide.Evaluate(Input(0, [], opposite, axes, 0)).Stage);
+        Assert.Equal(ManualGuideStage.HoldStill, guide.Evaluate(Input(0, [], Ten([0, 50000, 0]), axes, .6)).Stage);
+        Assert.Equal(ManualGuideStage.Ready, guide.Evaluate(Input(0, [], Ten([0, 50000, 0]), axes, 1.2)).Stage);
+    }
 }

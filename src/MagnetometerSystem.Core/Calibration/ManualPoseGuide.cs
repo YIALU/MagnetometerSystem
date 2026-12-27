@@ -152,6 +152,8 @@ public sealed class ManualPoseGuide
         if (directions.Count < RequiredReadings) { Restart(); return false; }
         var mean = Vector3.Zero;
         foreach (var d in directions) mean += d;
+        // 方向一致时和向量的长度约等于条数；互相抵消时接近零，与它的夹角没有意义（零向量算出的夹角是 0°）。
+        if (mean.Length() < directions.Count / 2f) { Restart(); return false; }
         if (directions.Any(d => Angle(d, mean) > SteadySpreadDegrees)) { Restart(); return false; }
         if (_steadyDirection is not { } since || Angle(since, mean) > SteadySpreadDegrees)
         {

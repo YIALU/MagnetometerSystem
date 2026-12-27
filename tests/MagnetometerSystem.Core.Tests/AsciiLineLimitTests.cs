@@ -118,6 +118,98 @@ public class AsciiLineLimitTests
         }
     }
 
+    /// <summary>上限只看正文长度：同样的正文，用 LF、CR 或 CRLF 结束，结果相同；CRLF 分在两包时也一样。</summary>
+    [Theory]
+    [InlineData("\n", "\n")]
+    [InlineData("\r", "\r")]
+    [InlineData("\r\n", "\r\n")]
+    [InlineData("\n", "\r\n")] // 配置为 LF 或 CR，设备实际发送 CRLF
+    [InlineData("\r", "\r\n")]
+    public void LineLengthBoundary_DoesNotDependOnTheLineEnding(string configured, string sent)
+    {
+        foreach (var (length, accepted) in new[] { (MaxLine - 1, true), (MaxLine, true), (MaxLine + 1, false) })
+        {
+            byte[] stream = [.. Lines(5, 1, sent), .. LongLine(1, length, sent), .. LongLine(2, length, sent), .. Lines(3, 1, sent)];
+            int first = Lines(5, 1, sent).Length;
+            // 分别在正文之后、第一个行尾字节之后断开。
+            int[][] splits = [[first + length, 1, 1, length, 1, 1, 100], [first + length + 1, 1, length, 1, 1, 100], [first + length, 2, length - 1, 1, 1, 1, 100]];
+            foreach (var chunks in Chunkings(stream.Length).Concat(splits.Select(s => s.Append(stream.Length).ToArray())))
+            {
+                var (values, rejected, _) = Run(stream, chunks, configured);
+                Assert.Equal(accepted ? [5d, 1d, 2d, 3d] : [5d, 3d], values);
+                Assert.Equal(accepted ? 0 : 2, rejected);
+            }
+        }
+    }
+
+    /// <summary>按 CR 分行时，只有紧跟在行尾 CR 后面的 LF 才是 CRLF 的一半；流开头和重置之后的 LF 属于正文。</summary>
+    [Fact]
+    public void LineFeedWithoutAPrecedingCarriageReturn_CountsAsBody()
+    {
+        byte[] LineFeedFirst(int length) => [(byte)'\n', .. LongLine(1, length, "\r"), .. Lines(2, 1, "\r")];
+        foreach (var (length, accepted) in new[] { (MaxLine - 1, true), (MaxLine, false) })
+        {
+            var stream = LineFeedFirst(length);
+            foreach (var chunks in Chunkings(stream.Length).Append([1, length, 1, 100]))
+            {
+                var (values, rejected, _) = Run(stream, chunks, "\r");
+                Assert.Equal(accepted ? [1d, 2d] : [2d], values);
+                Assert.Equal(accepted ? 0 : 1, rejected);
+            }
+        }
+
+        var parser = Create("\r");
+        parser.Feed(Lines(5, 1, "\r"), 0, Lines(5, 1, "\r").Length);
+        Assert.Equal([5d], Drain(parser));
+        parser.Reset();
+        var again = LineFeedFirst(MaxLine);
+        parser.Feed(again, 0, again.Length);
+        Assert.Equal([2d], Drain(parser));
+
+        // 超长行丢完后的行尾 CR 同样与后面的 LF 配对。
+        byte[] afterOversized = [.. LongLine(9, 2 * MaxLine, "\r\n"), .. LongLine(1, MaxLine, "\r\n"), .. Lines(2, 1, "\r\n")];
+        foreach (var chunks in Chunkings(afterOversized.Length))
+            Assert.Equal([1d, 2d], Run(afterOversized, chunks, "\r").Values);
+    }
+
+    [Fact]
+    public void CarriageReturnInsideAnOversizedLine_DoesNotBuyExtraLength()
+    {
+        // 恰好到上限后是 CR，但后面不是 LF：CR 属于正文，整行超长。
+        byte[] stream = [.. LongLine(1, MaxLine, "\r"), .. Encoding.ASCII.GetBytes(" \n"), .. Lines(2, 1)];
+        foreach (var chunks in Chunkings(stream.Length).Append([MaxLine, 1, 1, 1, 100]).Append([MaxLine + 1, 1, 1, 100]))
+        {
+            var (values, rejected, _) = Run(stream, chunks);
+            Assert.Equal([2d], values);
+            Assert.Equal(1, rejected);
+        }
+    }
+
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void LegacyParser_UsesTheSameBoundary(string ending)
+    {
+        foreach (var (length, accepted) in new[] { (MaxLine, true), (MaxLine + 1, false) })
+        {
+            byte[] stream = [.. LongLine(1, length, ending), .. Lines(2, 1, ending)];
+            foreach (var chunks in new int[][] { [stream.Length], [length, 1, 1, 100], [length + 1, 1, 100] })
+            {
+                var parser = new AsciiLineParser(2);
+                var values = new List<double>();
+                var offset = 0;
+                foreach (var size in chunks)
+                {
+                    var count = Math.Min(size, stream.Length - offset);
+                    parser.Feed(stream, offset, count);
+                    offset += count;
+                    while (parser.TryParse(out var reading)) values.Add(reading!.ChannelValues[0]);
+                }
+                Assert.Equal(accepted ? [1d, 2d] : [2d], values);
+            }
+        }
+    }
+
     [Fact]
     public void OversizedHeaderLine_StillCountsAsTheHeader()
     {

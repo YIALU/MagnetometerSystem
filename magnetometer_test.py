@@ -350,7 +350,7 @@ def main():
         print("  请确认:")
         print("  1. 虚拟串口软件已运行且端口对已创建")
         print("  2. 端口未被其他程序占用")
-        return
+        raise SystemExit(1)
 
     print(f"[{datetime.now():%H:%M:%S}] 串口已打开，开始发送数据...")
     print(f"  按 Ctrl+C 停止\n")
