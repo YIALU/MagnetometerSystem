@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="red" gradientUnits="userSpaceOnUse" x1="0" y1="-440" x2="0" y2="440">
+      <stop offset="0" stop-color="#FF8A66"/>
+      <stop offset="0.5" stop-color="#F2603F"/>
+      <stop offset="1" stop-color="#DD4327"/>
+    </linearGradient>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="0" y1="-440" x2="0" y2="440">
+      <stop offset="0" stop-color="#5AA8FF"/>
+      <stop offset="0.5" stop-color="#2F7BF0"/>
+      <stop offset="1" stop-color="#2456C2"/>
+    </linearGradient>
+    <linearGradient id="core" x1=".2" y1="0" x2=".65" y2="1">
+      <stop offset="0" stop-color="#FFD27A"/>
+      <stop offset="0.5" stop-color="#FFB02E"/>
+      <stop offset="1" stop-color="#F08C14"/>
+    </linearGradient>
+    <linearGradient id="base" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EDF2FA"/>
+    </linearGradient>
+  </defs>
+  <rect id="plate" x="52" y="52" width="920" height="920" rx="204" fill="url(#base)" stroke="#BFCDE2" stroke-width="8"/>
+  <g transform="translate(512 512) rotate(20) scale(0.66)">
+    <path fill="url(#red)" d="M-52 -321 C-126 -543 -468 -440 -468 0 C-468 440 -126 543 -52 321 Q-43 294 -73 292 C-229 281.6 -324 175 -324 0 C-324 -175 -229 -281.6 -73 -292 Q-43 -294 -52 -321 Z"/>
+    <path fill="url(#blue)" transform="scale(-1 1)" d="M-52 -321 C-126 -543 -468 -440 -468 0 C-468 440 -126 543 -52 321 Q-43 294 -73 292 C-229 281.6 -324 175 -324 0 C-324 -175 -229 -281.6 -73 -292 Q-43 -294 -52 -321 Z"/>
+    <circle r="218" fill="url(#core)"/>
+  </g>
+</svg>
