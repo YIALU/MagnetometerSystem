@@ -50,14 +50,14 @@ public static class Ctmbs3X2000FrameBuilder
     }
 
     /// <summary>
-    /// 请求是一行文本，各段用 + 分隔（协议 §3.1）：任何一段里含 +、CR、LF 都会改变请求结构，抛出 <see cref="FormatException"/>。
+    /// 请求是一行文本（协议 §3.1）：内容含 CR、LF 会提前结束请求，抛出 <see cref="FormatException"/>。
+    /// + 照原样发送：用户可以把几段写在一起，如命令字 dat+5。
     /// </summary>
     private static string CheckField(string field, string text)
     {
-        int index = text.AsSpan().IndexOfAny('+', '\r', '\n');
+        int index = text.AsSpan().IndexOfAny('\r', '\n');
         return index < 0 ? text : throw new FormatException(
-            $"{field}的{CommandDefinition.DescribeCharacter(text, index)}不能出现在 CTMBS 请求的一个字段里："
-            + (text[index] == '+' ? "+ 是各段的分隔符，请把后面的内容写成单独的参数" : "请求只能是一行"));
+            $"{field}的{CommandDefinition.DescribeCharacter(text, index)}不能发送：CTMBS 请求只能是一行");
     }
 
     // ---- 参数解析 ----
