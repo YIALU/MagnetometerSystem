@@ -63,6 +63,28 @@ public sealed partial class OfflineRestoreTests
     }
 
     [Fact]
+    public async Task AChangedSnapshotDuringExportNeverPublishesTheTemporaryFile()
+    {
+        await MakeAsync();
+        var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        var path = Path.Combine(_root, "changed.csv");
+        var snapshot = FileAt("protocol.json");
+        var modified = File.GetLastWriteTimeUtc(snapshot);
+        bool changed = false;
+        var progress = new InlineProgress(p =>
+        {
+            if (changed || p.Phase != "核验原文并还原") return;
+            changed = true;
+            Corrupt(snapshot, 22);
+            File.SetLastWriteTimeUtc(snapshot, modified);
+        });
+        Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.Save(Source, preview, path, progress: progress));
+        Assert.True(changed);
+        Assert.False(File.Exists(path));
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+    }
+
+    [Fact]
     public async Task PreviewIsBoundedAndCancelledExportDoesNotPublish()
     {
         await MakeAsync(null, new ReceivedBlock(1, 1, Start, Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(Lines, 500)))));

@@ -1,4 +1,5 @@
 using System.Text;
+using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Offline;
 using MagnetometerSystem.Infrastructure.Export;
 using MagnetometerSystem.Infrastructure.Recording;
@@ -16,6 +17,10 @@ public sealed partial class HeadlessAcquisitionTests
 
         var session = Assert.Single(await _storage.GetSessionsAsync());
         var reference = (await _storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).ToArray();
+        await _storage.SaveCorrectedReadingsAsync(reference.Select(r =>
+            CorrectedReading.FromOriginal(r, r.ChannelValues.Select(v => v + 10).ToArray(), "calibrated")));
+        var corrections = await _storage.GetCorrectedReadingsAsync(session.Id);
+        Assert.Equal(2, corrections.Count);
         var before = Directory.GetFiles(old.Location).ToDictionary(path => path, File.ReadAllBytes);
         _accepted.Clear();
         int displayed = 0;
@@ -58,6 +63,10 @@ public sealed partial class HeadlessAcquisitionTests
         var after = (await _storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).ToArray();
         Assert.Equal(reference.Select(r => (r.Id, r.TimestampUtc)), after.Select(r => (r.Id, r.TimestampUtc)));
         Assert.Equal(reference.Select(r => r.ChannelValues).ToArray(), after.Select(r => r.ChannelValues).ToArray());
-        output.WriteLine($"OFFLINE-LIVE accepted={_accepted.Count} displayed={displayed} committed={second.TotalReadings} tx=0 oldRows={after.Length} unchanged={before.Count}");
+        var correctedAfter = await _storage.GetCorrectedReadingsAsync(session.Id);
+        Assert.Equal(corrections.Select(r => (r.OriginalReadingId, r.CorrectionProfileId, r.CorrectedAt)),
+            correctedAfter.Select(r => (r.OriginalReadingId, r.CorrectionProfileId, r.CorrectedAt)));
+        Assert.Equal(corrections.Select(r => r.CorrectedValues).ToArray(), correctedAfter.Select(r => r.CorrectedValues).ToArray());
+        output.WriteLine($"OFFLINE-LIVE accepted={_accepted.Count} displayed={displayed} committed={second.TotalReadings} tx=0 oldRows={after.Length} corrections={corrections.Count} unchanged={before.Count}");
     }
 }

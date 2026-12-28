@@ -92,6 +92,18 @@ public sealed partial class OfflineRestoreTests
     }
 
     [Fact]
+    public async Task EarlyBinaryRejectionReportsOnlyBytesAlreadyDelivered()
+    {
+        await MakeAsync(ProtocolConfig.CreateCct5Gradiometer(),
+            new ReceivedBlock(1, 1, Start, [0xff, 0x5a, 0]));
+        var result = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        Assert.Equal(0, result.Valid);
+        var bad = Assert.Single(result.Diagnostics, item => item.Kind == "拒收");
+        Assert.Equal(3, bad.Length);
+        Assert.Equal("FF 5A 00", Source.ReadBytes(bad.Segment, bad.Offset, bad.Length).Hex);
+    }
+
+    [Fact]
     public async Task BinaryRejectionDoesNotPreventResynchronization()
     {
         var good = Convert.FromHexString("AA550C0000C8420000004000004040390D");
