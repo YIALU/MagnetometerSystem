@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Hashing;
+using System.Runtime.InteropServices;
 using System.Text;
 using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Calibration;
@@ -27,6 +28,55 @@ public sealed partial class OfflineRestoreTests
         using var command = Process.Start(info)!;
         Assert.True(command.WaitForExit(10000));
         Assert.Equal(0, command.ExitCode);
+    }
+
+    [Fact]
+    public async Task RecordingFileCannotLinkToExternalBytes()
+    {
+        if (OperatingSystem.IsWindows()) return; // Windows 普通用户可能没有创建文件符号链接的权限。
+        await MakeAsync();
+        string outside = Path.Combine(_root, "outside.bin");
+        File.Move(FileAt("rx-0001.bin"), outside);
+        File.CreateSymbolicLink(FileAt("rx-0001.bin"), outside);
+        Assert.Throws<InvalidDataException>(() => Source.Scan());
+        Assert.Throws<InvalidDataException>(() => Source.ReadBytes(1, 0, 3));
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetShortPathNameW(string path, StringBuilder shortPath, uint capacity);
+
+    [WindowsFact]
+    public async Task WindowsAlternatePathCannotWriteBackToTheRecording()
+    {
+        await MakeAsync();
+        var report = Source.Scan();
+        var buffer = new StringBuilder(32768);
+        Assert.InRange(GetShortPathNameW(_dir, buffer, (uint)buffer.Capacity), 1u, (uint)buffer.Capacity - 1);
+        string shortPath = buffer.ToString();
+        Assert.True(Directory.Exists(shortPath));
+        Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.SaveReport(Source, report, Path.Combine(shortPath, "check.json")));
+        output.WriteLine($"OFFLINE-ALIAS shortNameAvailable={shortPath != _dir}");
+
+        // 仅在一次性托管运行器上使用临时盘符，不能更改开发者电脑的驱动器配置。
+        if (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted") return;
+        string drive = "ZYXWVUTSRQPONMLKJIHG".Select(c => c + ":")
+            .First(d => !Environment.GetLogicalDrives().Contains(d + "\\", StringComparer.OrdinalIgnoreCase));
+        await Subst(_dir);
+        try
+        {
+            Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.SaveReport(Source, report, drive + @"\check.json"));
+            Assert.False(File.Exists(FileAt("check.json")));
+            output.WriteLine("OFFLINE-ALIAS substBlocked=True");
+        }
+        finally { await Subst("/D"); }
+
+        async Task Subst(string argument)
+        {
+            var info = new ProcessStartInfo("subst.exe") { UseShellExecute = false, ArgumentList = { drive, argument } };
+            using var process = Process.Start(info)!;
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, process.ExitCode);
+        }
     }
 
     [Fact]

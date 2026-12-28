@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -104,8 +105,8 @@ public partial class OfflineRestoreViewModel : ObservableObject
         var p = ProtocolConfig.FromJson(value);
         ProtocolName = p == null ? "请选择协议" : p.Name + (value == _snapshot ? " · 采集快照" : " · 临时协议");
         CanEditDelimiter = p is { ParserKind: ParserKind.Auto, Category: ProtocolCategory.Ascii };
-        Delimiter = p?.AsciiDelimiter?.Replace("\t", @"\t") ?? "";
-        Fields = p == null || p.ParserKind != ParserKind.Auto ? [] : p.UsesSegments
+        Delimiter = p?.AsciiDelimiter?.Replace(@"\", @"\\").Replace("\t", @"\t") ?? "";
+        Fields = p == null || p.ParserKind != ParserKind.Auto ? [] : UsesBinarySegments(p)
             ? p.Segments.Where(s => s.Type == SegmentType.DataField)
                 .Select(s => new RestoreField($"{s.Name} [{s.Unit}]", s.ChannelIndex, s.Scale, s.Offset)).ToArray()
             : p.FieldMappings.Select(f => new RestoreField($"{f.Name} [{f.Unit}] · 源 {f.ByteOffset}",
@@ -114,6 +115,21 @@ public partial class OfflineRestoreViewModel : ObservableObject
     }
 
     partial void OnDelimiterChanged(string value) => Invalidate();
+
+    private static bool UsesBinarySegments(ProtocolConfig p) => p.Category == ProtocolCategory.Binary && p.UsesSegments;
+
+    private static string ParseDelimiter(string text)
+    {
+        // 只解释编辑框展示的两种转义。保留复合分隔符的空格，也区分 Tab 和字面量反斜杠加 t。
+        var result = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\\' && i + 1 < text.Length && text[i + 1] is '\\' or 't')
+                result.Append(text[++i] == 't' ? '\t' : '\\');
+            else result.Append(text[i]);
+        }
+        return result.ToString();
+    }
 
     private void Invalidate()
     {
@@ -129,9 +145,9 @@ public partial class OfflineRestoreViewModel : ObservableObject
     private ProtocolConfig Edited()
     {
         var p = ProtocolConfig.FromJson(ProtocolJson) ?? throw new InvalidDataException("请先选择有效的协议。");
-        if (CanEditDelimiter) p.AsciiDelimiter = Delimiter == @"\t" ? "\t" : Delimiter;
+        if (CanEditDelimiter) p.AsciiDelimiter = ParseDelimiter(Delimiter);
         int n = 0;
-        if (p.ParserKind == ParserKind.Auto && p.UsesSegments)
+        if (p.ParserKind == ParserKind.Auto && UsesBinarySegments(p))
         {
             foreach (var s in p.Segments.Where(s => s.Type == SegmentType.DataField))
                 (s.ChannelIndex, s.Scale, s.Offset) = Fields[n++].Parse();
