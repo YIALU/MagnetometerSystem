@@ -12,6 +12,69 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 
 public sealed partial class OfflineRestoreTests
 {
+    private static void LinkDirectory(string alias, string real)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(alias, real);
+            return;
+        }
+        // NTFS 联接无需启用开发者模式。
+        var info = new ProcessStartInfo("cmd.exe", "/d /c mklink /J \"%ALIAS_DIR%\" \"%REAL_DIR%\"")
+            { UseShellExecute = false, CreateNoWindow = true };
+        info.Environment["ALIAS_DIR"] = alias;
+        info.Environment["REAL_DIR"] = real;
+        using var command = Process.Start(info)!;
+        Assert.True(command.WaitForExit(10000));
+        Assert.Equal(0, command.ExitCode);
+    }
+
+    [Fact]
+    public async Task ExportViaUnrelatedLinkedAncestorAllowsCsvAndReport()
+    {
+        await MakeAsync();
+        var before = Snapshot();
+        var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        var destination = Directory.CreateDirectory(Path.Combine(_root, "desk", "docs")).FullName;
+        string alias = Path.Combine(_root, "linked desk");
+        LinkDirectory(alias, Directory.GetParent(destination)!.FullName);
+        try
+        {
+            OfflineCsvExporter.Save(Source, preview, Path.Combine(alias, "docs", "new.csv"));
+            OfflineCsvExporter.SaveReport(Source, preview.Report, Path.Combine(alias, "docs", "check.json"));
+            Assert.Equal(3, File.ReadAllLines(Path.Combine(destination, "new.csv")).Length);
+            Assert.True(File.Exists(Path.Combine(destination, "check.json")));
+            Unchanged(before);
+        }
+        finally { Directory.Delete(alias); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExportCannotReachRecordingThroughAlias(bool subfolder)
+    {
+        await MakeAsync();
+        var before = Snapshot();
+        string alias = Path.Combine(_root, "linked source");
+        string destination = subfolder ? Directory.CreateDirectory(FileAt("child")).FullName : _dir;
+        LinkDirectory(alias, _dir);
+        try
+        {
+            var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+            string target = subfolder ? Path.Combine(alias, "child") : alias;
+            Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.Save(Source, preview, Path.Combine(target, "out.csv")));
+            var aliasedSource = new RawRecordingReader(alias);
+            Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.SaveReport(aliasedSource, preview.Report,
+                Path.Combine(destination, "check.json")));
+            Assert.Empty(Directory.GetFiles(destination, "*.tmp"));
+            Assert.False(File.Exists(Path.Combine(destination, "out.csv")));
+            Assert.False(File.Exists(Path.Combine(destination, "check.json")));
+            Unchanged(before);
+        }
+        finally { Directory.Delete(alias); }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

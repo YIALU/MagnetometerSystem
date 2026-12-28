@@ -1,4 +1,5 @@
 using System.Text;
+using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Offline;
 using MagnetometerSystem.Infrastructure.Export;
@@ -8,6 +9,72 @@ namespace MagnetometerSystem.Infrastructure.Tests;
 
 public sealed partial class HeadlessAcquisitionTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cct5EarlyRejectionStaysWithinTheDeliveredSegment(bool reconnect)
+    {
+        var recorder = Catalog.Create();
+        var protocol = ProtocolConfig.CreateCct5Gradiometer();
+        using var peer = await StartAsync([0xff, 0x5a, 0], protocol, recorder, reconnect: reconnect);
+        if (reconnect)
+        {
+            peer.Close();
+            using var next = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
+            var valid = Convert.FromHexString("FF5AA1249165000000401C4600409C460060EA4600401C47" +
+                "0050434700606A4700B8884700409C47C2A933");
+            await next.GetStream().WriteAsync(valid);
+            await WaitForBytesAsync(3 + valid.Length);
+            await Engine.StopAsync().WaitAsync(Limit);
+        }
+        else await Engine.StopAsync().WaitAsync(Limit);
+
+        Assert.True(recorder.Progress.Complete);
+        var reader = new RawRecordingReader(recorder.Location);
+        var report = reader.Scan();
+        Assert.Null(report.FrameError);
+        Assert.True(report.Complete);
+        var frames = Frames(recorder.Location, Assert.Single(await _storage.GetSessionsAsync()).Id);
+        var bad = Assert.Single(frames, f => f.Kind == RawFrameKind.Rejected);
+        Assert.Equal((1L, 0L, 3), (bad.Segment, bad.Offset, bad.Length));
+        Assert.Equal(frames, report.OriginalFrames);
+        if (reconnect)
+        {
+            var good = Assert.Single(frames, f => f.Kind == RawFrameKind.Accepted);
+            Assert.Equal((2L, 0L, protocol.TotalFrameLength), (good.Segment, good.Offset, good.Length));
+        }
+
+        // 模拟 v0.7.1 将定长候选的预计长度写入拒收行，兼容读取不能改写索引。
+        var path = Path.Combine(recorder.Location, "frames.idx");
+        var bytes = File.ReadAllBytes(path);
+        const int row = RawIndex.HeaderSize;
+        Assert.Equal(RawFrameKind.Rejected, frames[0].Kind);
+        void Replace(RawFrameKind kind, long offset, int length)
+        {
+            BitConverter.GetBytes((int)kind).CopyTo(bytes, row);
+            BitConverter.GetBytes(offset).CopyTo(bytes, row + 16);
+            BitConverter.GetBytes(kind == RawFrameKind.Accepted ? 1L : 0).CopyTo(bytes, row + 24);
+            BitConverter.GetBytes(length).CopyTo(bytes, row + 32);
+            RawIndex.Seal(bytes.AsSpan(row, BitConverter.ToInt32(bytes, row + 4)));
+            File.WriteAllBytes(path, bytes);
+        }
+        Replace(RawFrameKind.Rejected, 0, protocol.TotalFrameLength);
+        var legacy = reader.Scan();
+        Assert.True(legacy.Complete, legacy.FrameError);
+        Assert.Equal(frames, legacy.OriginalFrames);
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        foreach (var kind in Enum.GetValues<RawFrameKind>().Where(k => k != RawFrameKind.Rejected))
+        {
+            Replace(kind, 0, protocol.TotalFrameLength);
+            Assert.NotNull(reader.Scan().FrameError);
+        }
+        foreach (var (at, length) in new[] { (-1, 43), (3, 43), (1, 43), (0, 0), (0, -1), (0, int.MaxValue) })
+        {
+            Replace(RawFrameKind.Rejected, at, length);
+            Assert.NotNull(reader.Scan().FrameError);
+        }
+    }
+
     [Fact]
     public async Task OfflineWorkWhileReceivingCannotPublishSendOrModifyEitherSession()
     {
