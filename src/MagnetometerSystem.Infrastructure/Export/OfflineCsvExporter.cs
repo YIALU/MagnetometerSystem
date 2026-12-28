@@ -46,7 +46,7 @@ public static class OfflineCsvExporter
             if (result.Report.Fingerprint != preview.Report.Fingerprint || result.Valid != preview.Valid ||
                 result.Rejected != preview.Rejected || result.Partial != preview.Partial ||
                 result.Skipped != preview.Skipped || result.ProtocolJson != preview.ProtocolJson)
-                throw new InvalidDataException("还原结果发生变化，请重新核验。");
+                throw new RecordingChangedException();
         });
     }
 
@@ -76,7 +76,7 @@ public static class OfflineCsvExporter
         void Check()
         {
             if (source.Fingerprint(ct, progress) != fingerprint)
-                throw new InvalidDataException("源文件已变化，请重新核验。");
+                throw new RecordingChangedException();
             ct.ThrowIfCancellationRequested();
         }
         Check();

@@ -10,6 +10,8 @@ namespace MagnetometerSystem.Infrastructure.Recording;
 
 public sealed record BytePreview(string Hex, string Text);
 
+public sealed class RecordingChangedException() : IOException("原始报文已变化，请重新打开目录。") { }
+
 /// <summary>只读打开一个独立的记录目录。无需目录登记、数据库或现场连接。</summary>
 public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
 {
@@ -135,7 +137,7 @@ public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
                 }
             }
         }
-        if (!files.SequenceEqual(Files())) throw new IOException("原始报文已变化，请重新打开。");
+        if (!files.SequenceEqual(Files())) throw new RecordingChangedException();
         return Convert.ToHexString(digest.GetHashAndReset());
     }
 
@@ -146,7 +148,7 @@ public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
         var files = Files();
         string fingerprint = Fingerprint(files, ct, progress);
         var report = new RawRecordingVerifier(this, files, ct, progress).Verify(fingerprint, consume, frameStart);
-        if (!files.SequenceEqual(Files())) throw new IOException("原始报文已变化，请重新打开。");
+        if (!files.SequenceEqual(Files())) throw new RecordingChangedException();
         return report;
     }
 }

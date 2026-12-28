@@ -83,7 +83,7 @@ public partial class OfflineRestoreViewModel : ObservableObject
         Math.Max(Math.Max(r.Valid, r.Rejected + r.Skipped + r.Partial),
             Math.Max(r.Report.FrameCount, r.Report.ClockJumpCount)) > _page + OfflineRestoreEngine.PageSize;
     public bool CanPrevious => !Busy && _page > 0;
-    public bool Ready => !Busy;
+    public bool Ready => !Busy && _source != null;
     private void Buttons()
     {
         OnPropertyChanged(nameof(CanExport));
@@ -221,11 +221,7 @@ public partial class OfflineRestoreViewModel : ObservableObject
         var result = await Task.Run(() => OfflineRestoreEngine.Restore(source, p, ct: ct, progress: progress, start: start), ct);
         ct.ThrowIfCancellationRequested();
         if (Report != null && result.Report.Fingerprint != Report.Fingerprint)
-        {
-            Report = null;
-            Result = null;
-            throw new InvalidDataException("源文件已变化，请重新打开目录。");
-        }
+            throw new RecordingChangedException();
         Present(result.Report);
         _page = start;
         Result = result;
@@ -313,10 +309,20 @@ public partial class OfflineRestoreViewModel : ObservableObject
         catch (Exception error)
         {
             if (operation != _running) return;
+            if (error is RecordingChangedException)
+            {
+                // 旧的完整性结论、展示的字节和导出资格只能用于同一份原始报文。
+                Cancel();
+                _source = null;
+                Report = null;
+                Summary = Hex = Plain = "";
+                Original = [];
+                Invalidate();
+            }
             Status = error switch
             {
                 OperationCanceledException => "已取消，未生成文件。",
-                InvalidDataException => error.Message,
+                InvalidDataException or RecordingChangedException => error.Message,
                 ArgumentException or JsonException => "协议参数无效，请检查列号、倍率和通道映射。",
                 _ => "文件被占用或无法访问。请检查读写权限、空间，另存时请选择新文件名。"
             };
