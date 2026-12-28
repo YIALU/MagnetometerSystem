@@ -118,6 +118,6 @@ public class CsvExporter(IDataStorageService storageService) : IDataExporter
     }
 
     /// <summary>分号和 Tab 也加引号：别的软件和校正导入可能把它们当成列分隔符。</summary>
-    private static string Escape(string text) => text.IndexOfAny([',', ';', '\t', '"', '\r', '\n']) >= 0
+    internal static string Escape(string text) => text.IndexOfAny([',', ';', '\t', '"', '\r', '\n']) >= 0
         ? '"' + text.Replace("\"", "\"\"") + '"' : text;
 }

@@ -166,6 +166,7 @@ public partial class App : Application
                         mainVm.ConnectionVM.Port = loadedSettings.DefaultPort;
                 }
                 mainVm.ConnectionVM.RefreshRawLocation();
+                mainVm.SessionListVM.StartDiscovery(mainVm.ConnectionVM.RawDirectory);
                 mainVm.IsInitialized = true;
             });
 

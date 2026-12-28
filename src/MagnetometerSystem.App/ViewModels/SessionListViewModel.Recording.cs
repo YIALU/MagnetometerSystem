@@ -11,6 +11,49 @@ public partial class SessionListViewModel
     private readonly RawRecordingCatalog? _rawCatalog;
     private readonly SemaphoreSlim _lookup = new(1, 1);
     private long _revision;
+    private string? _configuredRoot;
+    private CancellationTokenSource? _scan;
+
+    [ObservableProperty] private IReadOnlyList<RecordingCandidate> _candidates = [];
+    [ObservableProperty] private string _scanNotice = "检查原始报文目录";
+    internal string? BusyRecordingId => _engine.IsActive || _engine.RawProgress?.FrameIndexPending == true
+        ? _engine.RawSessionId ?? _engine.SaveState.SessionId : null;
+
+    internal void StartDiscovery(string? configuredRoot)
+    {
+        _configuredRoot = configuredRoot;
+        _ = DiscoverAsync();
+    }
+
+    [RelayCommand]
+    private async Task DiscoverAsync()
+    {
+        if (_rawCatalog == null) return;
+        _scan?.Cancel();
+        using var scan = new CancellationTokenSource();
+        _scan = scan;
+        string[] roots = [_rawCatalog.DefaultDirectory, _configuredRoot ?? ""];
+        var active = BusyRecordingId;
+        var catalog = _rawCatalog;
+        ScanNotice = "正在检查原始报文目录…";
+        try
+        {
+            var candidates = await Task.Run(() => RawDirectoryScanner.Discover(roots, catalog.ScanCatalogs, active, scan.Token))
+                .WaitAsync(TimeSpan.FromSeconds(15));
+            if (scan.IsCancellationRequested) return;
+            Candidates = candidates.Where(c => !RawDirectoryScanner.IsActiveDirectory(c.DirectoryPath, BusyRecordingId)).ToArray();
+            int flagged = Candidates.Count(c => c.State is not ("待核验" or "未收到数据"));
+            ScanNotice = flagged > 0 ? $"发现 {flagged} 个异常或暂不可查目录，打开后可核验" : $"原始报文目录 {Candidates.Count} 个 · 打开后核验";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception)
+        {
+            scan.Cancel();
+            if (_scan == scan) ScanNotice = "部分目录暂不可查，请手动选择或重新扫描";
+        }
+        finally { if (_scan == scan) _scan = null; }
+    }
+
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SelectedRaw))]

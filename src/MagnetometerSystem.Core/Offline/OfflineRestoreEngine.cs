@@ -25,7 +25,7 @@ public sealed class OfflineRestoreEngine
 {
     public const int PageSize = 200;
     private readonly record struct Stamp(long End, long Sequence, DateTime Utc, long Elapsed);
-    private readonly Queue<Stamp> _stamps = [];
+    private readonly Queue<Stamp> _stamps = new();
     private readonly List<RestoreReading> _rows = [];
     private readonly List<RestoreDiagnostic> _diagnostics = [];
     private readonly Action<RestoreReading>? _write;

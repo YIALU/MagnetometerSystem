@@ -77,7 +77,11 @@ public sealed record RawVolume(long Available, DriveType Type, string Format)
     private static extern DriveType GetDriveType(string root);
 }
 
-public sealed record RawAttachment(string Id, string? Directory, string State, long Size = 0);
+public sealed record RawAttachment(string Id, string? Directory, string State, long Size = 0)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string DisplayState => State == "完整" ? "待核验" : State;
+}
 internal sealed record RawManifest(int Version, string Id, string Name, DateTime StartedUtc, double SampleRate,
     string TimeRule, string State, RawProgress Progress, RawEnd? End,
     long BlockIndexBytes, long FrameIndexBytes, long ProtocolBytes);
@@ -88,6 +92,9 @@ public sealed class RawRecordingCatalog(DatabaseInitializer database)
     private string Base => Path.GetDirectoryName(Path.GetFullPath(database.DatabasePath))!;
     public string DefaultDirectory => Path.Combine(Base, "raw");
     public string CatalogDirectory => Path.Combine(Base, "raw-catalog");
+    public string[] ScanCatalogs => database.LegacyDirectory is { } legacy &&
+        File.Exists(Path.Combine(Base, DatabaseLocation.MigratedMarkerFileName))
+        ? [CatalogDirectory, Path.Combine(legacy, "raw-catalog")] : [CatalogDirectory];
     internal Func<string, RawVolume> Inspect { get; init; } = RawVolume.Inspect;
     private string Entry(string id) => Path.Combine(CatalogDirectory, $"{Guid.Parse(id):D}.json");
 

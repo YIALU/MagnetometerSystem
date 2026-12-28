@@ -104,6 +104,7 @@ public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[256 * 1024];
         long total = files.Sum(e => e.Length), done = 0;
+        var timer = System.Diagnostics.Stopwatch.StartNew();
         foreach (var entry in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -115,7 +116,12 @@ public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
             {
                 ct.ThrowIfCancellationRequested();
                 digest.AppendData(buffer, 0, size);
-                progress?.Report(new("核对源文件", done += size, total));
+                done += size;
+                if (progress != null && (timer.ElapsedMilliseconds >= 200 || done == total))
+                {
+                    progress.Report(new("核对源文件", done, total));
+                    timer.Restart();
+                }
             }
         }
         if (!files.SequenceEqual(Files())) throw new IOException("原始报文已变化，请重新打开。");
