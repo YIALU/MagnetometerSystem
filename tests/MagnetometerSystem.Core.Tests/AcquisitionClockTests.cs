@@ -302,14 +302,11 @@ public class AcquisitionClockTests(ITestOutputHelper output)
         from jump in new[] { ClockJumps.None, ClockJumps.SmallSync, ClockJumps.Back, ClockJumps.Forward }
         select new object[] { name, jump };
 
-    [Theory]
-    [MemberData(nameof(OrdinaryParsers))]
-    public void EveryOrdinaryParserStampsReadingsWithTheSharedClock(string name, int jumpSeconds)
+    private static (IDataParser Parser, byte[] Frame) OrdinaryParser(string name, AcquisitionClock clock)
     {
-        var clock = Started();
         byte[] one = BitConverter.GetBytes(1f);
         byte[] head = [0xAA, 0x55, 4, .. one];
-        var (parser, frame) = name switch
+        return name switch
         {
             "配置文本" => (ParserFactory.Create(new ProtocolConfig(), clock), "1\n"u8.ToArray()),
             "配置二进制" => (ParserFactory.Create(new ProtocolConfig
@@ -331,6 +328,13 @@ public class AcquisitionClockTests(ITestOutputHelper output)
             "BINARY_FLOAT" => (ParserFactory.Create(name, 1, clock), (byte[])[.. head, head.Aggregate((a, b) => (byte)(a ^ b)), 0x0D]),
             _ => (ParserFactory.Create(name, 1, clock), "1\n"u8.ToArray()),
         };
+    }
+
+    [Theory]
+    [MemberData(nameof(OrdinaryParsers))]
+    public void EveryOrdinaryParserStampsReadingsWithTheSharedClock(string name, int jumpSeconds)
+    {
+        var (parser, frame) = OrdinaryParser(name, Started());
         DateTime Read()
         {
             parser.Feed(frame, 0, frame.Length);
@@ -345,6 +349,124 @@ public class AcquisitionClockTests(ITestOutputHelper output)
         _system.Advance(TimeSpan.FromSeconds(10));
         _system.Jump(TimeSpan.FromSeconds(jumpSeconds));
         Assert.Equal(jumpSeconds == ClockJumps.SmallSync ? 9 : 10, (Read() - first).TotalSeconds);
+    }
+
+    [Theory]
+    [InlineData("ASCII_CSV")]
+    [InlineData("BINARY_FLOAT")]
+    [InlineData("配置文本")]
+    [InlineData("配置二进制")]
+    [InlineData("配置分段")]
+    public void BufferedFramesUseTheTimeOfTheBlockContainingEachLastByte(string name)
+    {
+        var (parser, frame) = OrdinaryParser(name, Started());
+        var t = _system.UtcNow;
+        byte[] stream = [.. frame, .. frame, .. frame, .. frame];
+        var n = frame.Length;
+        parser.Feed(stream, 0, n - 1, t.AddSeconds(-1));
+        Assert.False(parser.TryParse(out _));
+        Assert.Equal(0, parser.ConsumedBytes);
+        // 第二块补齐第一帧，并带有完整的第二帧。其余两块到达后再统一解析。
+        parser.Feed(stream, n - 1, n + 1, t);
+        parser.Feed(stream, 2 * n, n, t.AddSeconds(1));
+        _system.Advance(TimeSpan.FromSeconds(2));
+        parser.Feed(stream, 3 * n, n); // 旧入口也应在 Feed 时取时间
+        _system.Advance(TimeSpan.FromDays(1));
+
+        var expected = new[] { t, t.AddTicks(1), t.AddSeconds(1), t.AddSeconds(2) };
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.True(parser.TryParse(out var reading));
+            Assert.Equal([1d], reading!.ChannelValues);
+            Assert.Equal(DateTimeKind.Local, reading.Timestamp.Kind);
+            Assert.Equal(expected[i], reading.TimestampUtc);
+            Assert.Equal((i + 1L) * n, parser.ConsumedBytes);
+        }
+        Assert.False(parser.TryParse(out _));
+    }
+
+    [Theory]
+    [InlineData("配置二进制")]
+    [InlineData("BINARY_FLOAT")]
+    public void LaterResynchronizationDoesNotRedateAFrameAlreadyReceived(string name)
+    {
+        var (parser, frame) = OrdinaryParser(name, Started());
+        var t = _system.UtcNow;
+        // 假帧头包住了完整真帧，直到下一块的错误帧尾才能排除假帧。
+        byte[] first = [0xAA, 0x55, (byte)frame.Length, .. frame];
+        byte[] second = [0, 0, .. frame];
+        parser.Feed(first, 0, first.Length, t);
+        Assert.False(parser.TryParse(out _));
+        parser.Feed(second, 0, second.Length, t.AddSeconds(1));
+        Assert.True(parser.TryParse(out var earlier));
+        Assert.Equal(t, earlier!.TimestampUtc);
+        Assert.Equal(first.Length, parser.ConsumedBytes);
+        Assert.True(parser.TryParse(out var later));
+        Assert.Equal(t.AddSeconds(1), later!.TimestampUtc);
+        Assert.Equal(first.Length + second.Length, parser.ConsumedBytes);
+        Assert.False(parser.TryParse(out _));
+    }
+
+    [Fact]
+    public void OnlyValidReadingsAdvanceTicksAndAnActualClockStepBackIsFollowed()
+    {
+        var parser = new ConfigurableAsciiParser(new ProtocolConfig());
+        var t = _system.UtcNow;
+        void Feed(string text, DateTime at)
+        {
+            var bytes = Encoding.ASCII.GetBytes(text);
+            parser.Feed(bytes, 0, bytes.Length, at);
+        }
+        Feed("1\nbad\n2\n#comment\n3\n", t);
+        Feed("4\n", t.AddTicks(1)); // 比上一块晚，仍落在上一块的读数中间
+        Feed("5\n", t.AddTicks(3)); // 与上一条读数重叠
+        Feed("6\n", t.AddTicks(3)); // 与上一块相同
+        Feed("7\n8\n", t.AddSeconds(-1));
+        Feed("9\n", t.AddSeconds(1));
+        var times = new List<DateTime>();
+        while (parser.TryParse(out var reading)) times.Add(reading!.TimestampUtc);
+        var back = t.AddSeconds(-1);
+        Assert.Equal(new[] { t, t.AddTicks(1), t.AddTicks(2), t.AddTicks(3), t.AddTicks(4), t.AddTicks(5),
+            back, back.AddTicks(1), t.AddSeconds(1) }, times);
+        Assert.Equal(1, parser.RejectedFrameCount);
+    }
+
+    [Fact]
+    public void NewSegmentDropsTheOldPartialLineAndPositionButRetainsDiagnostics()
+    {
+        var parser = new ConfigurableAsciiParser(new ProtocolConfig());
+        var t = _system.UtcNow;
+        var first = "bad\n1\n2"u8.ToArray();
+        parser.Feed(first, 0, first.Length, t);
+        Assert.True(parser.TryParse(out _));
+        Assert.False(parser.TryParse(out _));
+        Assert.Equal(first.Length - 1, parser.ConsumedBytes);
+        parser.Reset();
+        Assert.Equal(0, parser.ConsumedBytes);
+        parser.Feed("3\n"u8.ToArray(), 0, 2, t);
+        Assert.True(parser.TryParse(out var reading));
+        Assert.Equal([3d], reading!.ChannelValues);
+        Assert.Equal(t.AddTicks(1), reading.TimestampUtc); // 自动重连仍是同一会话
+        Assert.Equal(2, parser.ConsumedBytes);
+        Assert.Equal(1, parser.RejectedFrameCount);
+        Assert.Contains(parser.Records.Drain(), r => r.Outcome == ParseOutcome.Rejected);
+    }
+
+    [Fact]
+    public void ClockGoingBackAcrossAnUnfinishedSegmentStillUsesTheActualBlockTimes()
+    {
+        var parser = new ConfigurableAsciiParser(new ProtocolConfig());
+        var t = _system.UtcNow;
+        parser.Feed("1\n2\n"u8.ToArray(), 0, 4, t);
+        Assert.True(parser.TryParse(out _));
+        Assert.True(parser.TryParse(out _));
+        parser.Feed("3"u8.ToArray(), 0, 1, t.AddMilliseconds(500));
+        Assert.False(parser.TryParse(out _));
+        parser.Reset();
+        parser.Feed("4\n"u8.ToArray(), 0, 2, t);
+        Assert.True(parser.TryParse(out var reading));
+        Assert.Equal([4d], reading!.ChannelValues);
+        Assert.Equal(t, reading.TimestampUtc);
     }
 
     [Theory]
@@ -388,6 +510,20 @@ public sealed class LocalTimeZoneTests
 public class AcquisitionClockTimeZoneTests
 {
     private readonly ManualClock _system = new();
+
+    [Fact]
+    public void AdjacentFramesCrossTheAutumnTransitionInUtcOrder()
+    {
+        using var local = new LocalZone("America/New_York");
+        var transition = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        var parser = new AsciiLineParser();
+        parser.Feed("1\n2\n"u8.ToArray(), 0, 4, transition.AddTicks(-1));
+        Assert.True(parser.TryParse(out var first));
+        Assert.True(parser.TryParse(out var second));
+        Assert.True(first!.Timestamp > second!.Timestamp);
+        Assert.Equal(transition.AddTicks(-1), first.TimestampUtc);
+        Assert.Equal(transition, second.TimestampUtc);
+    }
 
     [Fact]
     public void ChangingTheTimeZoneIsNotAJump()

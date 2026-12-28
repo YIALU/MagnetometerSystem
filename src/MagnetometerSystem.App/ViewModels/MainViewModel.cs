@@ -129,7 +129,7 @@ public partial class MainViewModel : ObservableObject
     /// <summary>保存段状态：只有存储服务报告的结果才显示为“正常 / 失败”。</summary>
     public string SaveStateText => HasStorageError ? "保存失败"
         : SessionListVM.IsDatabaseBusy ? "数据库正忙，正在等待保存"
-        : SessionListVM.IsRecording ? (SessionListVM.PendingReadingCount > 0 ? "写入中" : "正常")
+        : SessionListVM.IsRecording ? (SessionListVM.IsBacklogged ? "写入中" : "正常")
         : IsLinkActive ? "准备中" : "就绪";
 
     public string SaveSubText => SessionListVM.IsRecording || HasStorageError
@@ -223,15 +223,13 @@ public partial class MainViewModel : ObservableObject
     {
         switch (e.PropertyName)
         {
-            case nameof(ConnectionViewModel.IsConnected):
+            case nameof(ConnectionViewModel.CaptureState):
                 ConnectionStatus = ConnectionVM.IsConnected ? "已连接" : "未连接";
                 // 连接成功后自动切换到采集页
                 if (ConnectionVM.IsConnected) CurrentView = this;
                 UpdateLinkState();
                 break;
-            case nameof(ConnectionViewModel.IsAcquiring):
             case nameof(ConnectionViewModel.IsConnecting):
-            case nameof(ConnectionViewModel.IsStoppedUnsaved):
                 UpdateLinkState();
                 break;
             case nameof(ConnectionViewModel.SampleRate):
@@ -296,7 +294,7 @@ public partial class MainViewModel : ObservableObject
                 break;
             case nameof(SessionListViewModel.IsDatabaseBusy):
             case nameof(SessionListViewModel.IsRecording):
-            case nameof(SessionListViewModel.PendingReadingCount):
+            case nameof(SessionListViewModel.IsBacklogged):
                 OnPropertyChanged(nameof(SaveStateText));
                 OnPropertyChanged(nameof(SaveSubText));
                 break;
@@ -312,9 +310,7 @@ public partial class MainViewModel : ObservableObject
         var busy = LinkState is LinkState.Acquiring or LinkState.Interrupted or LinkState.Stopping or LinkState.StoppedUnsaved
             ? LinkState.Stopping : LinkState.Connecting;
         var state = vm.IsConnecting && (busy == LinkState.Connecting ? !vm.IsConnected : vm.IsAcquiring) ? busy
-            : vm.IsAcquiring && vm.IsConnected ? LinkState.Acquiring
-            : vm.IsAcquiring ? (vm.IsStoppedUnsaved ? LinkState.StoppedUnsaved : LinkState.Interrupted)
-            : LinkState.Idle;
+            : vm.CaptureState;
         if (state == LinkState) return;
         var wasIdle = LinkState == LinkState.Idle;
         LinkState = state;

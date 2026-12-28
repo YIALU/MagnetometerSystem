@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Ports;
@@ -49,11 +50,12 @@ public class OptionalSerialChainTests
         var repo = new SqliteCalibrationRepository(db); var corrector = new OrthogonalityCorrector();
         var config = new AppConfigService(db);
         using var chart = new RealtimeChartViewModel(bus);
-        var connection = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, repo)
+        var engine = new AcquisitionEngine(bus, storage);
+        var connection = new ConnectionViewModel(new ConnectionFactory(), engine, repo)
         {
             SelectedConnectionType = ConnectionType.Serial, SelectedPort = rx, BaudRate = 115200,
         };
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, repo);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, repo);
         using var history = new HistoryPlaybackViewModel(storage, bus, corrector, repo);
         var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, bus, storage);
         var settings = new SettingsViewModel(config, new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }), new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(db)));

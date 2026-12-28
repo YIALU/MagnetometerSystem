@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Text;
 using System.Windows;
@@ -19,6 +20,51 @@ namespace MagnetometerSystem.App.Tests;
 
 public class ShutdownUpdateTests
 {
+    [Fact]
+    public Task AConnectionReportsOnlyItsActualDisconnection() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.DoesNotContain(fixture.Main.Events, e => e.Text == "已断开");
+        await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Single(fixture.Main.Events, e => e.Text == "已断开");
+        Assert.Single(fixture.Main.Events, e => e.Text.StartsWith("正在连接"));
+        Assert.DoesNotContain(fixture.Main.Events, e => e.Text.StartsWith("连接中断"));
+    });
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(1000)]
+    public Task SaveStatusDistinguishesNormalBatchingFromSustainedOrLargeBacklogs(int count) => WpfTestHost.RunAsync(async () =>
+    {
+        var clock = new MagnetometerSystem.Tests.ManualClock();
+        await using var fixture = await Fixture.CreateAsync(clock);
+        var main = fixture.Main;
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        var turn = fixture.Database.WriteTurns.Turn;
+        await turn.WaitAsync();
+        try
+        {
+            fixture.Connection.Feed(string.Concat(Enumerable.Repeat("1,2,3\n", count)));
+            await WaitForAsync(() => main.SessionListVM.PendingReadingCount == count);
+            if (count == 1)
+            {
+                Assert.Equal("正常", main.SaveStateText);
+                Assert.Equal("自动保存中", main.SessionListVM.StorageStatus);
+                clock.Advance(TimeSpan.FromSeconds(1));
+            }
+            await WaitForAsync(() => main.SaveStateText == "写入中");
+            Assert.Equal("正在保存", main.SessionListVM.StorageStatus);
+            Assert.Equal(count, main.SessionListVM.PendingReadingCount);
+        }
+        finally { turn.Release(); }
+        await WaitForAsync(() => main.SessionListVM.PendingReadingCount == 0);
+        Assert.Equal("正常", main.SaveStateText);
+        await main.ConnectionVM.StopAcquisitionAsync();
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -86,6 +132,68 @@ public class ShutdownUpdateTests
     });
 
     [Fact]
+    public Task AutomaticStopDoesNotReportAnInterruptionOrReconnect() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var main = fixture.Main;
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        // 尾批仍能保存，自动断开应直接回到空闲。保留真正中断与恢复的事件。
+        fixture.Connection.ChangeState(false);
+        Assert.Equal(LinkState.Interrupted, main.LinkState);
+        fixture.Connection.ChangeState(true);
+        Assert.Equal(LinkState.Acquiring, main.LinkState);
+        main.Events.Clear();
+        fixture.Bus.PublishAcquisitionFault(new IOException("停止接纳"));
+        await WaitForAsync(() => main.LinkState == LinkState.Idle);
+        Assert.Single(main.Events, e => e.Text == "已断开");
+        Assert.DoesNotContain(main.Events, e => e.Text.StartsWith("连接中断") || e.Text.StartsWith("正在连接"));
+    });
+
+    [Fact]
+    public Task DatabaseFailureNoticeSurvivesRetryUntilANewConnectionStarts() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var main = fixture.Main;
+        var notice = Assert.IsType<TextBlock>(fixture.Window.FindName("UnacceptedNotice"));
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Equal(Visibility.Collapsed, notice.Visibility);
+        using var db = new SqliteConnection($"Data Source={fixture.DatabasePath}");
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'disk failure'); END;";
+        command.ExecuteNonQuery();
+        try
+        {
+            fixture.Connection.DisconnectFrame = "4,5,6\n";
+            fixture.Connection.Feed("1,2,3\n");
+            await WaitForAsync(() => main.HasStorageError && main.ConnectionVM.StatusMessage.Contains("停止时保存没有完成"));
+            await WpfTestHost.PumpAsync();
+            Assert.Equal(Visibility.Visible, notice.Visibility);
+            Assert.Contains("6 字节", notice.Text);
+            Assert.Contains("没有保存", notice.Text);
+        }
+        finally
+        {
+            command.CommandText = "DROP TRIGGER refuse;";
+            command.ExecuteNonQuery();
+        }
+        main.Events.Clear();
+        await main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.False(main.HasStorageError);
+        Assert.Single(main.Events, e => e.Text == "已断开");
+        Assert.DoesNotContain(main.Events, e => e.Text.StartsWith("连接中断") || e.Text.StartsWith("正在连接"));
+        Assert.Equal(Visibility.Visible, notice.Visibility);
+        Assert.Contains("6 字节", notice.Text);
+        Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        Assert.Equal(Visibility.Collapsed, notice.Visibility);
+    });
+
+    [Fact]
     public Task ActualSqliteWriteFailurePreventsInstallerAndPreservesSessionForRetry() => WpfTestHost.RunAsync(async () =>
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -141,6 +249,7 @@ public class ShutdownUpdateTests
         fixture.Window.Left = -10000;
         fixture.Window.Top = -10000;
         fixture.Window.Show();
+        await WpfTestHost.PumpAsync(); // 分开初次布局和随后关闭窗口的等待。
         await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
         fixture.Connection.Feed("1,2,3\n");
         fixture.Connection.DisconnectFrame = "7,8,9\n";
@@ -296,18 +405,34 @@ public class ShutdownUpdateTests
                 Assert.Equal("正在停止", main.LinkTitle);
                 await stopping;
             }
-            else fixture.Bus.PublishAcquisitionFault(new IOException("保存消费者停止"));
+            else
+            {
+                await WaitForAsync(() => fixture.Storage.WriteStatus.PendingReadings == 1);
+                fixture.Bus.PublishAcquisitionFault(new IOException("保存消费者停止"));
+            }
             await WaitForAsync(() => main.LinkTitle == "已停止，保存未完成", seconds: 15);
             await WpfTestHost.PumpAsync();
             Assert.Equal("已停止，保存未完成", main.LinkTitle);
             Assert.True(main.IsLinkActive);
             Assert.True(main.ConnectionVM.IsAcquiring);
         }
-        await WaitForAsync(() => fixture.Storage.WriteStatus.LastError != null || main.LinkTitle == "未连接", seconds: 10);
+        // 等待方可能先报超时，解锁后正在执行的 SQLite 事务仍能提交。
+        // 无论写入方先失败，还是已提交但尚未结束会话，重试都必须完成收尾且不能重复提交。
+        await WaitForAsync(() => fixture.Storage.WriteStatus.LastError != null || fixture.Storage.WriteStatus.PendingReadings == 0, seconds: 10);
+        if (main.LinkTitle != "未连接")
+        {
+            Assert.Equal("已停止，保存未完成", main.LinkTitle);
+            Assert.NotNull(main.SessionListVM.StorageError);
+        }
         await main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
         await WpfTestHost.PumpAsync();
         Assert.Equal("未连接", main.LinkTitle);
-        Assert.NotNull(Assert.Single(await fixture.Storage.GetSessionsAsync()).EndedAt);
+        var ended = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        Assert.NotNull(ended.EndedAt);
+        Assert.Equal(1, ended.TotalReadings);
+        Assert.Equal([1d, 2, 3], Assert.Single(await fixture.Storage.GetReadingsAsync(ended.Id)).ChannelValues);
+        Assert.Null(fixture.Storage.WriteStatus.LastError);
+        Assert.Equal(0, fixture.Storage.WriteStatus.PendingReadings);
         await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
         Assert.Equal("采集中", main.LinkTitle);
     });
@@ -384,6 +509,7 @@ public class ShutdownUpdateTests
 
     private sealed class Fixture : IAsyncDisposable
     {
+        public required DatabaseInitializer Database { get; init; }
         public required DataBus Bus { get; init; }
         public required MainViewModel Main { get; init; }
         public required MainWindow Window { get; init; }
@@ -397,7 +523,7 @@ public class ShutdownUpdateTests
         public string Status => ((TextBlock)Dialog.FindName("StatusText")).Text;
         public void ClickUpdate() => ((Button)Dialog.FindName("UpdateButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
-        public static async Task<Fixture> CreateAsync()
+        public static async Task<Fixture> CreateAsync(TimeProvider? clock = null)
         {
             string path = Path.Combine(Path.GetTempPath(), $"shutdown_{Guid.NewGuid():N}.db");
             var database = new DatabaseInitializer(path);
@@ -409,8 +535,9 @@ public class ShutdownUpdateTests
             var settings = new DelayedSettings();
             var updates = new RecordingUpdateService();
             var connection = new TestConnection();
-            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), bus, corrector, profiles);
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, profiles);
+            var engine = new AcquisitionEngine(bus, storage, clock);
+            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles);
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles);
             var chart = new RealtimeChartViewModel(bus, new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(database));
             var history = new HistoryPlaybackViewModel(storage, bus, corrector, profiles);
             var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), profiles, bus, storage);
@@ -427,7 +554,7 @@ public class ShutdownUpdateTests
             });
             return new Fixture
             {
-                Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
+                Database = database, Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
                 Connection = connection, Settings = settings, Updates = updates, DatabasePath = path,
                 PreviousMainWindow = previous,
             };

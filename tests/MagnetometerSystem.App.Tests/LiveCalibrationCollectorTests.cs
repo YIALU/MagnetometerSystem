@@ -1,3 +1,9 @@
+using System.Net;
+using System.Net.Sockets;
+using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Core.Communication;
+using MagnetometerSystem.Infrastructure.Database;
+using Microsoft.Data.Sqlite;
 using System.Collections.Concurrent;
 using System.IO;
 using MagnetometerSystem.App.Services;
@@ -449,6 +455,76 @@ public class LiveCalibrationCollectorTests : IDisposable
         Assert.Contains("COM8", rows[2]);
         Assert.StartsWith("#", rows[2]);
         Assert.StartsWith("2,", rows[3]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueuedReadingsStayOnTheirSideOfATcpReconnect(bool manual)
+    {
+        Directory.CreateDirectory(_rawDir);
+        var database = new DatabaseInitializer(Path.Combine(_rawDir, "samples.db"));
+        await database.InitializeAsync();
+        using var storage = new SqliteStorageService(database, _bus);
+        var engine = new AcquisitionEngine(_bus, storage);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var limit = TimeSpan.FromSeconds(5);
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _bus.ReadingReceived += _ =>
+        {
+            if (blocked.TrySetResult()) release.Wait(limit + limit);
+        };
+        var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _bus.ProcessedReadingReceived += r => { if (r.ChannelValues[0] == 20) processed.TrySetResult(); };
+        try
+        {
+            var accept = listener.AcceptTcpClientAsync();
+            await engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+            {
+                Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
+                AutoReconnect = true, ReconnectDelayMs = 50
+            }, ProtocolConfig.CreateDefaultAsciiTriaxial(), 100);
+            int[] map = [0, 1, 2];
+            var generation = _samples.Replace([], [], "nT", 3, "live", map);
+            var plan = new LiveCalibrationPlan(map, ["X", "Y", "Z"], _bus.AcquisitionChannelNames, _bus.AcquisitionChannelUnits, manual, generation);
+            _recorder.Open(new CalibrationRawCsvHeader("collector", "TriaxialFluxgate", "nT", manual ? "Manual48" : "Continuous", plan.Labels));
+            _collector.Start(plan);
+            using (var first = await accept.WaitAsync(limit))
+            {
+                await first.GetStream().WriteAsync("10,1,1\n11,1,1\n"u8.ToArray());
+                await blocked.Task.WaitAsync(limit);
+            }
+            using var second = await listener.AcceptTcpClientAsync().WaitAsync(limit);
+            await second.GetStream().WriteAsync("20,2,2\n"u8.ToArray());
+            using var timeout = new CancellationTokenSource(limit);
+            while (engine.ReceivedBytes < 21) await Task.Delay(5, timeout.Token);
+            release.Set();
+            await processed.Task.WaitAsync(limit);
+            Assert.Equal(1, _collector.BufferedCount);
+            if (manual) Assert.Contains("1/10", _collector.RecordPoint()!.Error);
+            await engine.StopAsync().WaitAsync(limit);
+            _collector.Stop();
+            if (!manual)
+            {
+                Assert.Equal([10d, 11, 20], _samples.Snapshot().First.Select(r => r[0]));
+                var rows = RawDataRows();
+                Assert.StartsWith("1,", rows[0]);
+                Assert.StartsWith("2,", rows[1]);
+                Assert.Contains("连接已断开", rows[2]);
+                Assert.Contains("已重新连接", rows[3]);
+                Assert.StartsWith("3,", rows[4]);
+            }
+        }
+        finally
+        {
+            release.Set();
+            await engine.StopAsync();
+            storage.Dispose();
+            using var connection = new SqliteConnection(database.ConnectionString);
+            SqliteConnection.ClearPool(connection);
+        }
     }
 
     [Fact]

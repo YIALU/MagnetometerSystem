@@ -677,6 +677,33 @@ public class Ctmbs3X2000ParserTests
     }
 
     [Fact]
+    public void DeviceSecondsUseTheDateNearestTheFinalByteEvenWithLaterBlocksQueued()
+    {
+        var parser = new Ctmbs3X2000Parser(ProtocolConfig.CreateCtmbs3X2000());
+        var midnight = new DateTime(2027, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var previous = Frame(Payload.Replace("120000", "235959"));
+        var current = Frame(Payload.Replace("120000", "000000"));
+        byte[] completed = [previous[^1], .. current, .. current];
+        parser.Feed(previous, 0, previous.Length - 1, midnight.AddDays(-1));
+        Assert.False(parser.TryParse(out _));
+        parser.Feed(completed, 0, completed.Length, midnight.AddSeconds(1));
+        parser.Feed(current, 0, current.Length, midnight.AddDays(1));
+        Assert.True(parser.TryParse(out var delayed));
+        Assert.Equal(midnight.AddSeconds(-1), delayed!.Timestamp);
+        Assert.Equal(previous.Length, parser.ConsumedBytes);
+        // 两帧设备时间相同，不能像没有设备时钟的普通协议那样加 tick。
+        Assert.True(parser.TryParse(out var first));
+        Assert.True(parser.TryParse(out var second));
+        Assert.Equal(midnight, first!.Timestamp);
+        Assert.Equal(midnight, second!.Timestamp);
+        Assert.True(parser.TryParse(out var nextDay));
+        Assert.Equal(midnight.AddDays(1), nextDay!.Timestamp);
+        Assert.Equal(DateTimeKind.Utc, nextDay.Timestamp.Kind);
+        Assert.Equal(previous.Length + 3 * current.Length, parser.ConsumedBytes);
+        Assert.False(parser.TryParse(out _));
+    }
+
+    [Fact]
     public void Parse_ConsecutiveFramesAcrossUtcMidnight_StayInTimeOrder()
     {
         var clock = new ManualTimeProvider(new DateTimeOffset(2026, 10, 5, 0, 0, 1, TimeSpan.Zero));

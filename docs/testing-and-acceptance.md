@@ -41,13 +41,21 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 
 ## 当前证据与缺口
 
-代码中已经存在下列自动测试：
+### v0.7.0 采集引擎
+
+- `HeadlessAcquisitionTests` 在无 WPF 环境下使用真实 TCP 回环与临时 SQLite，核对首尾帧、重连、接收时间、停收、重试和数据库内容。`AcquisitionBoundaryTests` 在应用调用链上使用同一组 ASCII 与二进制输入，对比迁移前后的条数、值和顺序。记录接口用内存替身覆盖正常、暂停和追加失败，另测关闭记录。故障检查原因、连接段、块号和位置，不涉及文件系统写入或恢复。
+- `AcquisitionClockTests`、`Ctmbs3X2000ParserTests` 覆盖分包、同块多帧、延后重新同步、对时和跨午夜日期。`ReceiveQueueTests` 用小容量和短超时检查等待、唤醒、超限和排空。实际限制按每块字节数加 128 字节估算，合计 64 MiB，连续等满 10 秒才停止。
+- `SerialReceiveLifecycleTests` 用可控读取回调复现并发和同线程重入，验证读取、交付与段结束的先后。`TcpAcquisitionLoopbackTests` 验证真实网络流。`StorageFaultAcquisitionTests`、`ShutdownUpdateTests` 和 `HeadlessAcquisitionTests` 还核对首次断开异常后的自动重试、积压提示、建会话失败、故障停收和重试时的事件顺序、队列排空后的未接纳字节数、正常停止时锁库、重连和停收时的残帧诊断（含 CR 分行与 CRLF 配对）、记录路径与诊断访问异常、运行日志。以上不覆盖真实串口驱动、设备吞吐、硬件缓冲和人工操作，仍须按后文验收。
+
+用同一份输入核对迁移前后结果时，先看 [v0.6.42 对照测试](https://github.com/YIALU/MagnetometerSystem/actions/runs/52064027393) 的 TRX。旧版手动停止漏掉已读到的最后一字节，原始报文面板更新时下一次接收被阻塞，这两项在旧版失败。ASCII 和二进制输入各有 3 条有效读数，按自增 ID 的顺序应为 `[100,2,3]`、`[-7.5,8,9]`、`[0,11,12]`。用可控时钟让订阅者每次耗时 100 ms，旧版同块三帧与送达时刻相差 0、100、200 ms，[迁移后的 Windows 对照运行](https://github.com/YIALU/MagnetometerSystem/actions/runs/52065738903) 为 0、1、2 个 tick（每个 0.1 微秒），首尾帧、慢界面及上述数值和顺序检查均通过。
+
+### 其他自动测试
 
 - `Core.Tests`：ASCII/二进制/专用解析器、分包与错误帧、通道映射和顺序、命令帧/CRC、缓冲区、公式、统计、降采样、校正计算与读数模型。
 - `Infrastructure.Tests`：临时 SQLite 的会话/读数读写与计数、配置保存、CSV 通道与时间筛选/空会话/取消，以及更新服务逻辑。
 - `AcquisitionProtocolTests` / `TcpAcquisitionLoopbackTests`：协议边界、真实 TCP 分包解析、对端接收到的命令字节、并发发送完整帧、有限重连。
 - `AcquisitionStorageWorkflowTests`：原始/显示数据隔离、存储提交与失败后重试、停止尾批、原始/校正导出，以及旧固定列数据保留。
-- `App.Tests`：在共享 STA / WPF Dispatcher 环境运行实际 ViewModel。`ProtocolFlowTests` 通过真实 TCP → `ConnectionViewModel` → `SessionListViewModel` → SQLite，覆盖 21 通道、温度单位、首帧/定时批次/停止尾批，以及 `DeviceCommandViewModel` 对端字节和分片响应。`HistoryPlaybackViewModelTests` 使用真实临时 SQLite，验证通道/单位、显式校正索引、原始值保护、时间戳倍速、完成后复播、实时连接互斥，并加载实际历史视图检查内嵌曲线绑定和温度轴。
+- `App.Tests`：在共享 STA / WPF Dispatcher 环境运行实际 ViewModel。`ProtocolFlowTests` 通过真实 TCP → `AcquisitionEngine` → 临时 SQLite，并观察连接与会话页面的状态，覆盖 21 通道、温度单位、首帧/定时批次/停止尾批，以及 `DeviceCommandViewModel` 对端字节和分片响应。`HistoryPlaybackViewModelTests` 使用真实临时 SQLite，验证通道/单位、显式校正索引、原始值保护、时间戳倍速、完成后复播、实时连接互斥，并加载实际历史视图检查内嵌曲线绑定和温度轴。
 - `RealtimeWorkspaceTests` / `WorkspaceLayoutTests`：实际 WPF 工作台、单图温度轴、原始值统计、通道重排、65 通道、折叠/专注状态恢复和控件绑定。`ShutdownUpdateTests` 验证更新与正常关闭前等待尾批和设置保存、取消更新、真实 SQLite 写入失败阻止安装及显式重试；安装器与这组测试的连接使用替身，不执行真实安装。
 - `MultiPlatformUpdateServiceTests`：真实更新解析、下载与文件校验调用链，使用隔离 HttpMessageHandler 和临时目录验证双平台版本不同步、单平台失败、指定平台、同版本镜像切换、取消和坏校验；不是外网下载证据。`UpdateSourceUiTests` 使用真实临时 SQLite 和 WPF 控件验证平台偏好持久化、下载选择、两项目链接；真实安装升级仍需人工验收。
 - `CtmbsAcquisitionFlowTests`：真实 TCP 夹入状态/参数响应、坏长度头和合法推送，仅合法测量入库与绘图。`VariableLengthSegmentParserTests` 覆盖保留区、未映射尾部、动态校验和帧尾；`ZdzUnitAxesTests` / `UnitWorkflowTests` 覆盖各单位轴范围、回放单位、计算单位及非法来源。

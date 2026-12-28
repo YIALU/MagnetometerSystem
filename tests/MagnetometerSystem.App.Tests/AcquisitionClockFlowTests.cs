@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -29,6 +30,41 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
 {
     private const int ReadingsPerStep = 40;
 
+    [Fact]
+    public Task CommandObserversRunAfterTheBlockHasBeenTimestamped() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var app = await Workspace.OpenAsync();
+        app.Bus.ConnectionChanged += device =>
+        {
+            if (device != null)
+                device.DataReceived += (_, _) => app.Computer.Advance(TimeSpan.FromMilliseconds(100));
+        };
+        await app.ConnectAsync();
+        var delivered = app.Computer.UtcNow;
+        app.Transport.Send("10,20,30\n");
+        await app.Connection.StopAcquisitionAsync();
+        var session = Assert.Single(await app.Storage.GetSessionsAsync());
+        Assert.Equal(delivered, Assert.Single(await app.Storage.GetReadingsAsync(session.Id)).TimestampUtc);
+    });
+
+    [Fact]
+    public Task ReadingTimesRelativeToDeliveryWithASlowObserver() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var app = await Workspace.OpenAsync();
+        await app.ConnectAsync();
+        // 同一块三帧。每次通知订阅者耗时 100 ms，接收、解析和存储都用同一可控时钟。
+        app.Bus.ReadingReceived += _ => app.Computer.Advance(TimeSpan.FromMilliseconds(100));
+        var delivered = app.Computer.UtcNow;
+        app.Transport.Send("1,2,3\n4,5,6\n7,8,9\n");
+        await app.Connection.StopAcquisitionAsync();
+        var session = Assert.Single(await app.Storage.GetSessionsAsync());
+        var rows = (await app.Storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).ToArray();
+        Assert.Equal([1d, 4, 7], rows.Select(r => r.ChannelValues[0]));
+        var offsets = rows.Select(r => (r.TimestampUtc - delivered).Ticks).ToArray();
+        output.WriteLine($"各条读数与整块送达时刻相差 {string.Join(", ", offsets)} ticks");
+        Assert.Equal([0L, 1L, 2L], offsets);
+    });
+
     [Theory]
     [InlineData(new int[0])]
     [InlineData(new[] { -1, 1, -1 })] // 小幅对时
@@ -44,11 +80,15 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
         var started = app.Computer.UtcNow;
         await app.ConnectAsync();
         int sent = 0;
-        void Step()
+        int displayed = 0;
+        app.Bus.ProcessedReadingReceived += _ => Interlocked.Increment(ref displayed);
+        async Task StepAsync()
         {
             for (int i = 0; i < ReadingsPerStep; i++) app.Receive(sent++);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (Volatile.Read(ref displayed) < sent) await Task.Delay(1, timeout.Token);
         }
-        Step();
+        await StepAsync();
         var jumpTimes = new List<DateTime>();
         foreach (var change in changes)
         {
@@ -56,7 +96,7 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
             app.Computer.Jump(TimeSpan.FromSeconds(change));
             app.Chart.RefreshPlot();
             var statistics = app.Chart.StatisticsText;
-            Step();
+            await StepAsync();
 
             app.Chart.RefreshPlot();
             Assert.NotEqual(statistics, app.Chart.StatisticsText);
@@ -155,9 +195,16 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
         await using var app = await Workspace.OpenAsync(realTime: true);
         await app.ConnectAsync();
         const int blocks = 2000, perBlock = 10;
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int displayed = 0;
+        app.Bus.ProcessedReadingReceived += _ =>
+        {
+            if (Interlocked.Increment(ref displayed) == blocks * perBlock) complete.TrySetResult();
+        };
         var watch = Stopwatch.StartNew();
         for (int b = 0; b < blocks; b++)
             app.Transport.Send(string.Concat(Enumerable.Range(b * perBlock, perBlock).Select(i => i.ToString(CultureInfo.InvariantCulture) + ",1,2\n")));
+        await complete.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var received = watch.Elapsed;
         await app.Connection.StopAcquisitionAsync();
         output.WriteLine($"{blocks * perBlock} 条：接收、解析和接纳 {received.TotalMilliseconds:F0} 毫秒（{blocks * perBlock / received.TotalSeconds:F0} 条/秒），含保存共 {watch.ElapsedMilliseconds} 毫秒");
@@ -269,11 +316,12 @@ public class AcquisitionClockFlowTests(ITestOutputHelper output)
             app.Storage = new SqliteStorageService(database, app.Bus);
             var corrector = new OrthogonalityCorrector();
             var profiles = new SqliteCalibrationRepository(database);
-            app.Sessions = new SessionListViewModel(app.Storage, new CsvExporter(app.Storage), app.Bus, corrector, profiles);
+            var engine = new AcquisitionEngine(app.Bus, app.Storage);
+            app.Sessions = new SessionListViewModel(app.Storage, new CsvExporter(app.Storage), engine, corrector, profiles);
             app.Chart = new RealtimeChartViewModel(app.Bus);
             app.History = new HistoryPlaybackViewModel(app.Storage, app.Bus, corrector, profiles);
             app.Page = new DataPageViewModel(app.Sessions, app.History, app.Bus);
-            app.Connection = new ConnectionViewModel(new Factory(app.Transport), app.Bus, corrector, profiles)
+            app.Connection = new ConnectionViewModel(new Factory(app.Transport), engine, profiles)
             {
                 SelectedConnectionType = ConnectionType.Tcp,
                 ProtocolConfig = new ProtocolConfig

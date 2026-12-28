@@ -18,6 +18,7 @@ public sealed class TcpDeviceConnection : IDeviceConnection
     public event EventHandler<byte[]>? DataReceived;
     public event EventHandler<string>? ErrorOccurred;
     public event EventHandler<bool>? ConnectionStateChanged;
+    public event EventHandler<bool>? ReceiveSegmentChanged;
     public bool IsConnected => Volatile.Read(ref _connected) != 0;
     public ConnectionConfig Config { get; }
 
@@ -120,45 +121,57 @@ public sealed class TcpDeviceConnection : IDeviceConnection
     private async Task ReadLoopAsync(CancellationToken ct)
     {
         var buffer = new byte[16 * 1024];
-        var attempts = 0;
         try
         {
-            while (!ct.IsCancellationRequested)
+            do
             {
-                var stream = _stream;
-                if (stream is null)
-                {
-                    if (!Config.AutoReconnect) break;
-                    if (Config.MaxReconnectAttempts > 0 && attempts >= Config.MaxReconnectAttempts)
-                    {
-                        ReportError($"已达到最大重连次数 ({Config.MaxReconnectAttempts})，请停止后重新连接");
-                        break;
-                    }
-                    int delay = (int)Math.Min((long)Config.ReconnectDelayMs * (1L << Math.Min(attempts, 5)), 30000);
-                    attempts++;
-                    ReportError($"TCP 断开，{delay}ms 后第 {attempts} 次重连");
-                    await Task.Delay(delay, ct).ConfigureAwait(false);
-                    try { await OpenClientAsync(ct).ConfigureAwait(false); attempts = 0; }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-                    catch (Exception ex) { ReportError($"TCP 重连失败: {ex.Message}"); }
-                    continue;
-                }
+                // 每次成功打开都对应一对段界。StopAsync 可以提前关套接字并通知断开，
+                // 只有读循环知道最后一块何时交付完毕。
+                RaiseSafely(ReceiveSegmentChanged, true);
                 try
                 {
-                    int count = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
-                    if (count == 0) throw new IOException("远端关闭连接");
-                    RaiseSafely(DataReceived, buffer[..count]);
+                    while (!ct.IsCancellationRequested && _stream is { } stream)
+                    {
+                        int count = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                        if (count == 0) throw new IOException("远端关闭连接");
+                        RaiseSafely(DataReceived, buffer[..count]);
+                    }
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                 catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
                 {
                     if (!ct.IsCancellationRequested) ReportError($"TCP 读取中断: {ex.Message}");
+                }
+                finally
+                {
+                    RaiseSafely(ReceiveSegmentChanged, false);
                     CloseClient();
                 }
-            }
+            } while (Config.AutoReconnect && await ReconnectAsync(ct).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        finally { CloseClient(); }
+    }
+
+    private async Task<bool> ReconnectAsync(CancellationToken ct)
+    {
+        for (int attempts = 0; !ct.IsCancellationRequested; attempts++)
+        {
+            if (Config.MaxReconnectAttempts > 0 && attempts >= Config.MaxReconnectAttempts)
+            {
+                ReportError($"已达到最大重连次数 ({Config.MaxReconnectAttempts})，请停止后重新连接");
+                break;
+            }
+            int delay = (int)Math.Min((long)Config.ReconnectDelayMs * (1L << Math.Min(attempts, 5)), 30000);
+            ReportError($"TCP 断开，{delay}ms 后第 {attempts + 1} 次重连");
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+            try
+            {
+                await OpenClientAsync(ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { ReportError($"TCP 重连失败: {ex.Message}"); }
+        }
+        return false;
     }
 
     private void CloseClient()

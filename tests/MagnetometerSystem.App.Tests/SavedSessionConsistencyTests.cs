@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.Core.Calibration;
@@ -71,7 +72,7 @@ public class SavedSessionConsistencyTests
         }
 
         public SessionListViewModel Sessions(IDataStorageService? storage = null, IDataExporter? exporter = null, FakeDialogService? dialogs = null) =>
-            new(storage ?? Storage, exporter ?? new CsvExporter(storage ?? Storage), new DataBus(), new OrthogonalityCorrector(), Profiles, dialogs ?? new FakeDialogService());
+            new(storage ?? Storage, exporter ?? new CsvExporter(storage ?? Storage), new AcquisitionEngine(new DataBus(), storage ?? Storage), new OrthogonalityCorrector(), Profiles, dialogs ?? new FakeDialogService());
 
         public void Dispose()
         {

@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -34,8 +35,9 @@ public class DataPageTests
         var repo = new SqliteCalibrationRepository(db); var corrector = new OrthogonalityCorrector();
         var config = new AppConfigService(db);
         using var chart = new RealtimeChartViewModel(bus);
-        var connection = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, repo);
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, repo);
+        var engine = new AcquisitionEngine(bus, storage);
+        var connection = new ConnectionViewModel(new ConnectionFactory(), engine, repo);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, repo);
         using var history = new HistoryPlaybackViewModel(storage, bus, corrector, repo);
         var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, bus, storage);
         var commands = new DeviceCommandViewModel(bus, config);

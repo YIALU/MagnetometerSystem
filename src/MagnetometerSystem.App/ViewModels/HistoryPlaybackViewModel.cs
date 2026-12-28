@@ -626,18 +626,30 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
 
     private const string LiveSaveMessage = "实时采集还没有保存完，完成后才能回放。如果保存失败，请先点“重试写入”。";
 
-    private void OnLiveAcquisitionActiveChanged() => RunOnUi(() =>
+    private void OnLiveAcquisitionActiveChanged() => PostToUi(() =>
     {
         PlayCommand.NotifyCanExecuteChanged();
         if (!_dataBus.IsLiveAcquisitionActive && StatusMessage == LiveSaveMessage)
             StatusMessage = "实时采集已保存完成，可以回放。";
     });
 
+    private static void PostToUi(Action action)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess()) action();
+        else dispatcher.BeginInvoke(action);
+    }
+
     private void OnConnectionChanged(IDeviceConnection? connection)
     {
+        if (connection == null)
+        {
+            PostToUi(PlayCommand.NotifyCanExecuteChanged);
+            return;
+        }
         RunOnUi(() =>
         {
-            if (connection != null) StopForLiveAcquisition();
+            StopForLiveAcquisition();
             PlayCommand.NotifyCanExecuteChanged();
         });
     }

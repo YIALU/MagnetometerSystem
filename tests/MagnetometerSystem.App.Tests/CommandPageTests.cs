@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -932,8 +933,9 @@ public sealed class CommandPageTests
             _history = new HistoryPlaybackViewModel(_storage, Bus, corrector, repo);
             var updates = new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }),
                 new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(db));
-            Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), Bus, corrector, repo), _chart,
-                new SessionListViewModel(_storage, new CsvExporter(_storage), Bus, corrector, repo), _history,
+            var engine = new AcquisitionEngine(Bus, _storage);
+            Main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), engine, repo), _chart,
+                new SessionListViewModel(_storage, new CsvExporter(_storage), engine, corrector, repo), _history,
                 new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, Bus, _storage), new SensorCalibrationViewModel(repo),
                 new SettingsViewModel(Config, updates), new DeviceCommandViewModel(Bus, Config, Dialogs), Bus);
         }

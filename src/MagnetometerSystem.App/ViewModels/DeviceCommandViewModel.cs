@@ -852,10 +852,13 @@ public partial class DeviceCommandViewModel : ObservableObject, IDisposable
 
     private void SetResponseStatus(long version, string message) => OnUi(() =>
     {
+        // 同时核对连接上的应答版本和界面当前的发送尝试。PropertyChanged 可能很慢，
+        // 不在接收回调使用的锁里通知界面。
         lock (_responseGate)
         {
-            if (version == _responseVersion && _responseAttempt == _shownAttempt) ResponseStatus = message;
+            if (version != _responseVersion || _responseAttempt != _shownAttempt) return;
         }
+        ResponseStatus = message;
     });
 
     private static void OnUi(Action action)

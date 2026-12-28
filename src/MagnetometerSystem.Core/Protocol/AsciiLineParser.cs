@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using MagnetometerSystem.Core.Helpers;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 
@@ -16,7 +15,7 @@ public class AsciiLineParser : IDataParser
     // 上限与 ConfigurableAsciiParser 相同：单行正文（不含 LF 或 CRLF 行尾），以及调用方一直不取数时未处理的数据。
     private const int MaxLineLength = 131072;
     private const int MaxPendingBytes = 32 * MaxLineLength;
-    private readonly ByteRingBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
+    private readonly ParserBuffer _ringBuffer = new(MaxLineLength + 16 * 1024);
     /// <summary>当前行已因超长（或缓冲溢出）丢弃开头：直到行尾的剩余字节都属于它，不能当成新的一行。</summary>
     private bool _discardingLine;
     private readonly char[] _delimiters;
@@ -39,16 +38,19 @@ public class AsciiLineParser : IDataParser
         _clock = clock ?? new AcquisitionClock();
     }
 
-    public void Feed(byte[] data, int offset, int count)
+    public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+
+    public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
+
+    public void Feed(byte[] data, int offset, int count, DateTime receivedAtUtc)
     {
         // 只在调用方不取数时才会到达上限；正常每次收包后都会取尽，只剩不足一行。
         if (_ringBuffer.Count > MaxPendingBytes)
         {
             _discardingLine = _ringBuffer.Peek(_ringBuffer.Count - 1) != (byte)'\n';
-            _ringBuffer.Clear();
+            _ringBuffer.Skip(_ringBuffer.Count);
         }
-        _ringBuffer.EnsureFreeSpace(count);
-        _ringBuffer.Write(data, offset, count);
+        _ringBuffer.Append(data, offset, count, receivedAtUtc);
     }
 
     public bool TryParse(out MagnetometerReading? reading)
@@ -117,7 +119,7 @@ public class AsciiLineParser : IDataParser
 
         reading = new MagnetometerReading
         {
-            Timestamp = _clock.Now,
+            Timestamp = _ringBuffer.NextReadingTime(),
             ChannelValues = channelValues,
         };
 
@@ -126,7 +128,7 @@ public class AsciiLineParser : IDataParser
 
     public void Reset()
     {
-        _ringBuffer.Clear();
+        _ringBuffer.Reset();
         _discardingLine = false;
     }
 }

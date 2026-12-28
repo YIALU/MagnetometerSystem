@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -28,13 +29,14 @@ public class ProtocolFlowTests
         var storage = new SqliteStorageService(database, bus);
         var corrector = new OrthogonalityCorrector();
         var profiles = new SqliteCalibrationRepository(database);
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, profiles);
+        var engine = new AcquisitionEngine(bus, storage);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles);
         using var chart = new RealtimeChartViewModel(bus);
         var displayReadings = new System.Collections.Concurrent.ConcurrentQueue<MagnetometerReading>();
         bus.ProcessedReadingReceived += displayReadings.Enqueue;
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var vm = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, profiles)
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, profiles)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port, SampleRate = 1000000,
@@ -110,7 +112,12 @@ public class ProtocolFlowTests
         bus.ReadingReceived += reading => raw.TrySetResult(reading);
         bus.ProcessedReadingReceived += reading => processed.TrySetResult(reading);
         bus.AcquisitionStopping += () => { stopping.TrySetResult(); return releaseStorage.Task; };
-        var vm = new ConnectionViewModel(new ConnectionFactory(), bus, new OrthogonalityCorrector(), new NoCalibrationRepository())
+        var dbPath = Path.Combine(Path.GetTempPath(), $"command-storage-{Guid.NewGuid():N}.db");
+        var db = new DatabaseInitializer(dbPath);
+        await db.InitializeAsync();
+        using var storage = new SqliteStorageService(db, bus);
+        var engine = new AcquisitionEngine(bus, storage);
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, new NoCalibrationRepository())
         {
             SelectedConnectionType = ConnectionType.Tcp,
             IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -131,6 +138,7 @@ public class ProtocolFlowTests
             Assert.Equal("°C", capturedConfig.ChannelUnits[3]);
             // 修改编辑草稿不影响当前会话已冻结的解析规则。
             vm.ProtocolConfig.FieldMappings[0].Scale = 100;
+            vm.ActiveOrthogonalityProfile!.Offset[0] = 100; // 正在使用的改正参数也已冻结。
             await peer.GetStream().WriteAsync("0,,0,0\n10,20,"u8.ToArray());
             await peer.GetStream().WriteAsync("30,24\n"u8.ToArray());
             var original = await raw.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -139,7 +147,7 @@ public class ProtocolFlowTests
             Assert.Null(original.OriginalChannelValues);
             Assert.Equal(new[] { 9d, 19d, 29d, 24d }, corrected.ChannelValues);
             Assert.Equal(original.ChannelValues, corrected.OriginalChannelValues);
-            await WpfTestHost.PumpAsync();
+            await WaitForAsync(() => vm.ParseErrorCount == 1);
             Assert.Equal(1, vm.ParseErrorCount);
             var stop = vm.StopAcquisitionAsync();
             await stopping.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -155,6 +163,9 @@ public class ProtocolFlowTests
             releaseStorage.TrySetResult();
             await vm.StopAcquisitionAsync();
             listener.Stop();
+            storage.Dispose();
+            SqliteConnection.ClearAllPools();
+            foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(dbPath + suffix);
         }
     });
 
@@ -199,6 +210,145 @@ public class ProtocolFlowTests
             await send.WaitAsync(TimeSpan.FromSeconds(3));
         }
         finally { bus.PublishConnectionChanged(null); listener.Stop(); }
+    });
+
+    private sealed class FailedRecording : IBlockRecorder
+    {
+        public string Location => "rx-0001.bin";
+        public ValueTask AppendAsync(ReceivedBlock block) => throw new IOException("测试空间不足");
+    }
+
+    [Fact]
+    public Task FailedRecordingStaysVisibleAfterTheDatabaseTailIsSaved() => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"failed-recording-{Guid.NewGuid():N}.db");
+        var db = new DatabaseInitializer(path);
+        await db.InitializeAsync();
+        var bus = new DataBus();
+        using var storage = new SqliteStorageService(db, bus);
+        var engine = new AcquisitionEngine(bus, storage);
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, new NoCalibrationRepository());
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var accept = listener.AcceptTcpClientAsync();
+            await engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+            {
+                Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
+                AutoReconnect = false
+            }, ProtocolConfig.CreateDefaultAsciiTriaxial(), 100, new FailedRecording());
+            using var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3));
+            await peer.GetStream().WriteAsync("1,2,3\n"u8.ToArray());
+            await WaitForAsync(() => !engine.IsActive && !vm.IsAcquiring && vm.StatusMessage.Contains("写入失败"));
+            Assert.Contains("rx-0001.bin", vm.LastError);
+            Assert.Contains("测试空间不足", vm.LastError);
+            Assert.Contains("第 1 块", vm.StatusMessage);
+            Assert.DoesNotContain("会话已保存", vm.StatusMessage);
+            Assert.Equal(0, Assert.Single(await storage.GetSessionsAsync()).TotalReadings);
+        }
+        finally
+        {
+            await engine.StopAsync();
+            storage.Dispose();
+            using (var connection = new SqliteConnection(db.ConnectionString)) SqliteConnection.ClearPool(connection);
+            foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(path + suffix);
+        }
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DeviceCommandVm_ReceivesAckWhileMeasurementWorkerIsBlocked(bool afterTimeout) => WpfTestHost.RunAsync(async () =>
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"command-ack-{Guid.NewGuid():N}.db");
+        var db = new DatabaseInitializer(path);
+        await db.InitializeAsync();
+        var bus = new DataBus();
+        using var storage = new SqliteStorageService(db, bus);
+        var engine = new AcquisitionEngine(bus, storage);
+        using var vm = new DeviceCommandViewModel(bus, new EmptyCommandConfig());
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        bus.ReadingReceived += _ =>
+        {
+            entered.TrySetResult();
+            resume.Wait(TimeSpan.FromSeconds(10));
+        };
+        try
+        {
+            var accept = listener.AcceptTcpClientAsync();
+            await engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+            {
+                Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
+                AutoReconnect = false
+            }, ProtocolConfig.CreateDefaultAsciiTriaxial(), 100);
+            using var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3));
+            var stream = peer.GetStream();
+            await stream.WriteAsync("1,2,3\n"u8.ToArray());
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var command = ProtocolConfig.CreateCtmbs3X2000().Commands[0].Commands[1];
+            vm.SetProtocolCommands([new CommandGroup { Name = "CTMBS", Commands = [command] }]);
+            vm.SelectedCommand = command;
+            var expected = Ctmbs3X2000FrameBuilder.BuildRequestBytes(command, command.Parameters.ToDictionary(p => p.Key, p => p.DefaultValue));
+            var transmitted = new byte[expected.Length];
+            if (afterTimeout)
+            {
+                Assert.Equal(TimeSpan.FromSeconds(30), vm.LateReplyWindow);
+                vm.LateReplyWindow = TimeSpan.FromSeconds(2);
+                vm.ResponseTimeoutMs = 50;
+                var unanswered = vm.SendSelectedCommandCommand.ExecuteAsync(null);
+                await stream.ReadExactlyAsync(transmitted).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.Equal(expected, transmitted);
+                await unanswered.WaitAsync(TimeSpan.FromSeconds(3));
+                await WaitForAsync(() => vm.ResponseStatus.Contains("响应超时"));
+                vm.ResponseTimeoutMs = 10000;
+            }
+            var send = vm.SendSelectedCommandCommand.ExecuteAsync(null);
+            await stream.ReadExactlyAsync(transmitted).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(expected, transmitted);
+            // 在 ACK 通知里卡住界面。接收回调仍应能判定并交付接下来的数据。
+            using var nextBlock = new ManualResetEventSlim();
+            var whileBusy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bus.CurrentConnection!.DataReceived += (_, data) =>
+            {
+                if (data.Contains((byte)'6')) nextBlock.Set();
+            };
+            vm.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName != nameof(vm.ResponseStatus) || !vm.ResponseStatus.Contains("收到设备 ACK")
+                    || whileBusy.Task.IsCompleted) return;
+                stream.Write("4,5,6\n"u8);
+                whileBusy.TrySetResult(nextBlock.Wait(TimeSpan.FromSeconds(2)));
+            };
+            if (afterTimeout)
+            {
+                // 只有首字节在归属不明的窗口内。此时测量任务仍被慢订阅者阻塞。
+                await stream.WriteAsync("$"u8.ToArray());
+                await WaitForAsync(() => vm.ResponseStatus.Contains("尚未匹配命令响应"));
+                await Task.Delay(vm.LateReplyWindow + TimeSpan.FromMilliseconds(100));
+                await stream.WriteAsync("ack\n"u8.ToArray());
+            }
+            else await stream.WriteAsync("$ack\n"u8.ToArray());
+            await send.WaitAsync(TimeSpan.FromSeconds(3));
+            await WaitForAsync(() => vm.ResponseStatus.Contains("收到设备 ACK"));
+            Assert.Equal(afterTimeout, vm.ResponseStatus.Contains("不能确定属于哪一条"));
+            Assert.True(await whileBusy.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Equal(1, engine.SaveState.Accepted);
+            resume.Set();
+            await engine.StopAsync();
+            Assert.Equal(2, engine.SaveState.Saved);
+        }
+        finally
+        {
+            resume.Set();
+            await engine.StopAsync();
+            storage.Dispose();
+            SqliteConnection.ClearAllPools();
+            foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(path + suffix);
+        }
     });
 
     [Fact]

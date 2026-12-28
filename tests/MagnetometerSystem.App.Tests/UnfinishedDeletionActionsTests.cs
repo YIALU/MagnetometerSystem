@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -304,7 +305,7 @@ public class UnfinishedDeletionActionsTests
             Database = new DatabaseInitializer(path);
             Storage = new SqliteStorageService(Database, bus);
             var repository = new SqliteCalibrationRepository(Database);
-            Sessions = new SessionListViewModel(Storage, new CsvExporter(Storage), bus, new OrthogonalityCorrector(), repository, Dialogs);
+            Sessions = new SessionListViewModel(Storage, new CsvExporter(Storage), new AcquisitionEngine(bus, Storage), new OrthogonalityCorrector(), repository, Dialogs);
             Playback = new HistoryPlaybackViewModel(Storage, bus, new OrthogonalityCorrector(), repository);
             Page = new DataPageViewModel(Sessions, Playback, bus);
             Sessions.PlaybackRequested += id => _ = Page.OpenPlaybackAsync(id); // 与 MainViewModel 的接法相同

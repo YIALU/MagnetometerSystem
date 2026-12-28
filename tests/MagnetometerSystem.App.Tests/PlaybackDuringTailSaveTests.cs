@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Text;
 using Dapper;
@@ -140,8 +141,10 @@ public class PlaybackDuringTailSaveTests
             // 与正式程序相同的订阅顺序：会话保存先于回放和图表。
             var corrector = new OrthogonalityCorrector();
             var profiles = new SqliteCalibrationRepository(f.Database);
-            f.Sessions = new SessionListViewModel(failStart ? new FailingStart(f.Storage) : f.Storage, new CsvExporter(f.Storage), f.Bus, corrector, profiles);
-            f.Connection = new ConnectionViewModel(new Factory(f.Transport), f.Bus, corrector, profiles);
+            IDataStorageService liveStorage = failStart ? new FailingStart(f.Storage) : f.Storage;
+            var engine = new AcquisitionEngine(f.Bus, liveStorage);
+            f.Sessions = new SessionListViewModel(liveStorage, new CsvExporter(f.Storage), engine, corrector, profiles);
+            f.Connection = new ConnectionViewModel(new Factory(f.Transport), engine, profiles);
             f.Chart = new RealtimeChartViewModel(f.Bus);
             f.History = new HistoryPlaybackViewModel(f.Storage, f.Bus, corrector, profiles) { PlaybackSpeed = 0.001 };
             await f.History.LoadSessionByIdAsync(f._historyId);

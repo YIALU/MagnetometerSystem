@@ -105,21 +105,32 @@ public class DataBus
     {
         if (_isLiveAcquisitionActive == active) return;
         _isLiveAcquisitionActive = active;
-        LiveAcquisitionActiveChanged?.Invoke();
+        Notify(LiveAcquisitionActiveChanged);
     }
 
     /// <summary>采集关键消费者失败；同步通知生产端停止接收，再异步清理连接及尾批。</summary>
     public event Action<Exception>? AcquisitionFaulted;
 
-    public void PublishAcquisitionFault(Exception error)
+    // 接纳关闭时记录代次。普通故障订阅者可以延迟，不能让上一场的故障落到下一场。
+    internal long AcceptanceGeneration => Interlocked.Read(ref _acquisitionAcceptanceGeneration);
+    internal event Action<Exception, long>? AcceptanceFaulted;
+
+    public void PublishAcquisitionFault(Exception error) => PublishAcquisitionFault(error, null);
+
+    // 迟到的写入结果要在接纳锁内核对会话身份，不能先检查再关闭下一次采集。
+    internal void PublishAcquisitionFault(Exception error, Func<bool>? applies)
     {
         ArgumentNullException.ThrowIfNull(error);
+        long generation;
         lock (_acquisitionAcceptanceGate)
         {
+            if (applies != null && !applies()) return;
+            generation = _acquisitionAcceptanceGeneration;
             _acceptAcquisitionReadings = false;
             _acquisitionAcceptanceFault ??= error;
         }
         // Fault handlers may stop transports or schedule UI work. Never invoke them under the acceptance gate.
+        AcceptanceFaulted?.Invoke(error, generation);
         if (AcquisitionFaulted is not { } handlers) return;
         foreach (Action<Exception> handler in handlers.GetInvocationList())
         {
@@ -130,9 +141,6 @@ public class DataBus
 
     /// <summary>数据源停止后，等待存储消费者将尾批落库并结束会话。</summary>
     public event Func<Task>? AcquisitionStopping;
-
-    /// <summary>显式重试已保存并结束指定会话；在会话生命周期锁外等待连接完成停止。</summary>
-    public event Func<string, Task>? AcquisitionRecoveryCompleted;
 
     public ConnectionConfig? AcquisitionConnectionConfig { get; private set; }
 
@@ -147,6 +155,16 @@ public class DataBus
 
     /// <summary>当前活跃连接</summary>
     public IDeviceConnection? CurrentConnection { get; private set; }
+
+    // 物理接收可以领先解析多段。手动取样只能用当前段，连续取样按读数的段号分组。
+    private long _receivingSegment, _readingSegment;
+    public long ReadingSegment
+    {
+        get => Interlocked.Read(ref _readingSegment);
+        internal set => Interlocked.Exchange(ref _readingSegment, value);
+    }
+    public bool IsCurrentReadingSegment => ReadingSegment == Interlocked.Read(ref _receivingSegment);
+    internal void SetReceivingSegment(long segment) => Interlocked.Exchange(ref _receivingSegment, segment);
 
     private IReadOnlyList<string> _acquisitionChannelUnits = Array.AsReadOnly(Array.Empty<string>());
     /// <summary>连接准备时冻结的采集通道单位；只读，不包含回放配置。</summary>
@@ -255,10 +273,12 @@ public class DataBus
     public void PublishAcquisitionStopped()
     {
         CloseAcquisitionAcceptance();
+        SetReceivingSegment(0);
+        ReadingSegment = 0;
         _acquisitionChannelUnits = Array.AsReadOnly(Array.Empty<string>());
         _acquisitionChannelNames = Array.AsReadOnly(Array.Empty<string>());
         // 曲线正由历史回放使用时（例如连接准备失败，回放没有让出），实时采集的停止不能停掉回放的显示。
-        if (!IsPlaybackMode) AcquisitionStopped?.Invoke();
+        if (!IsPlaybackMode) Notify(AcquisitionStopped);
         // 停止通知发出之后才允许回放开始，两者不会交错。
         SetLiveAcquisitionActive(false);
     }
@@ -270,14 +290,6 @@ public class DataBus
         if (handlers == null) return;
         foreach (Func<Task> handler in handlers.GetInvocationList())
             await handler();
-    }
-
-    public async Task PublishAcquisitionRecoveryCompletedAsync(string sessionId)
-    {
-        var handlers = AcquisitionRecoveryCompleted;
-        if (handlers == null) return;
-        foreach (Func<string, Task> handler in handlers.GetInvocationList())
-            await handler(sessionId);
     }
 
     public void PublishSessionStarted(string sessionId)
@@ -293,6 +305,17 @@ public class DataBus
     public void PublishConnectionChanged(IDeviceConnection? connection)
     {
         CurrentConnection = connection;
-        ConnectionChanged?.Invoke(connection);
+        if (ConnectionChanged is not { } handlers) return;
+        foreach (Action<IDeviceConnection?> handler in handlers.GetInvocationList())
+            try { handler(connection); }
+            catch (Exception ex) { System.Diagnostics.Trace.TraceError($"连接状态订阅者异常: {ex}"); }
+    }
+
+    private static void Notify(Action? handlers)
+    {
+        if (handlers == null) return;
+        foreach (Action handler in handlers.GetInvocationList())
+            try { handler(); }
+            catch (Exception ex) { System.Diagnostics.Trace.TraceError($"采集状态订阅者异常: {ex}"); }
     }
 }

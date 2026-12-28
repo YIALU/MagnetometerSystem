@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -190,8 +191,9 @@ public class RealtimeWorkspaceTests
         var repo = new SqliteCalibrationRepository(db); var corrector = new OrthogonalityCorrector();
         var config = new AppConfigService(db);
         using var chart = new RealtimeChartViewModel(bus);
-        var connection = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, repo);
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, repo);
+        var engine = new AcquisitionEngine(bus, storage);
+        var connection = new ConnectionViewModel(new ConnectionFactory(), engine, repo);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, repo);
         using var history = new HistoryPlaybackViewModel(storage, bus, corrector, repo);
         var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, bus, storage);
         var commands = new DeviceCommandViewModel(bus, config);
@@ -332,7 +334,8 @@ public class RealtimeWorkspaceTests
         var config = new AppConfigService(db);
         using var chart = new RealtimeChartViewModel(bus);
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
-        var connection = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, repo)
+        var engine = new AcquisitionEngine(bus, storage);
+        var connection = new ConnectionViewModel(new ConnectionFactory(), engine, repo)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -341,7 +344,7 @@ public class RealtimeWorkspaceTests
                 FieldMappings = Enumerable.Range(0, 3).Select(i => new FieldMapping { Name = $"CH{i}", Unit = "nT", ByteOffset = i, ChannelIndex = i }).ToList(),
             },
         };
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, repo);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, repo);
         using var history = new HistoryPlaybackViewModel(storage, bus, corrector, repo);
         var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, bus, storage);
         var settings = new SettingsViewModel(config, new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }), new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(db)));
@@ -414,12 +417,13 @@ public class RealtimeWorkspaceTests
             ],
         };
         protocol.ComputeSegmentOffsets();
-        var connection = new ConnectionViewModel(new ConnectionFactory(), bus, corrector, repo)
+        var engine = new AcquisitionEngine(bus, storage);
+        var connection = new ConnectionViewModel(new ConnectionFactory(), engine, repo)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port, ProtocolConfig = protocol,
         };
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, corrector, repo);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, repo);
         using var history = new HistoryPlaybackViewModel(storage, bus, corrector, repo);
         var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), repo, bus, storage);
         var settings = new SettingsViewModel(config, new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }), new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(db)));

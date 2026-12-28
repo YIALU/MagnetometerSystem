@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -15,7 +16,7 @@ using Microsoft.Data.Sqlite;
 namespace MagnetometerSystem.App.Tests;
 
 /// <summary>
-/// 真实 TCP → ConnectionViewModel → SessionListViewModel → SQLite 的两条用户链路：
+/// 真实 TCP → AcquisitionEngine → SQLite 的两条用户链路：
 /// 用配置库读回的拟合参数做实时改正；以及对端断开、自动重连后数据继续落入同一会话。
 /// </summary>
 public class LiveChainContinuityTests
@@ -55,12 +56,13 @@ public class LiveChainContinuityTests
         var profile = await new SqliteCalibrationRepository(fixture.Database).GetOrthogonalityProfileAsync(fit.Parameters.Id);
         Assert.NotNull(profile);
 
-        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
+        var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
+        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), engine,
             new OrthogonalityCorrector(), fixture.Profiles);
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         // 通道：温度 0、X 1、Y 2、辅助 3、Z 4；改正只作用于 1,2,4。
-        var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, fixture.Profiles)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -128,14 +130,15 @@ public class LiveChainContinuityTests
         WpfTestHost.RunAsync(async () =>
     {
         using var fixture = await Fixture.CreateAsync();
-        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), fixture.Bus,
+        var engine = new AcquisitionEngine(fixture.Bus, fixture.Storage);
+        var sessions = new SessionListViewModel(fixture.Storage, new CsvExporter(fixture.Storage), engine,
             new OrthogonalityCorrector(), fixture.Profiles);
         using var chart = new RealtimeChartViewModel(fixture.Bus);
         int cleared = 0;
         chart.ChartStarted += () => cleared++; // 各张图只在这时清空
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var vm = new ConnectionViewModel(new ConnectionFactory(), fixture.Bus, new OrthogonalityCorrector(), fixture.Profiles)
+        var vm = new ConnectionViewModel(new ConnectionFactory(), engine, fixture.Profiles)
         {
             SelectedConnectionType = ConnectionType.Tcp, IpAddress = "127.0.0.1",
             Port = ((IPEndPoint)listener.LocalEndpoint).Port,
@@ -157,9 +160,10 @@ public class LiveChainContinuityTests
             using (var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3)))
             {
                 // 断开前留下半帧：重连后必须丢弃，不能和新连接的首帧拼成一条错误读数。
-                var tail = Encoding.ASCII.GetBytes("9999,88");
-                await peer.GetStream().WriteAsync(Frames(0, 3).Concat(tail).ToArray());
-                await WaitForAsync(() => vm.ParsedReadingCount == 3);
+                var firstSegment = Frames(0, 3).Concat("9999,"u8.ToArray()).ToArray();
+                await peer.GetStream().WriteAsync(firstSegment);
+                // 等到半帧也实际送达，不能只凭前三条已解析就断开。
+                await WaitForAsync(() => vm.ReceivedByteCount == firstSegment.Length && vm.ParsedReadingCount == 3);
                 firstSession = Assert.IsType<string>(sessions.ActiveSessionId);
                 chart.RefreshPlot();
                 Assert.Equal("1002 nT", chart.ChannelConfigs[0].LatestValue);
@@ -174,7 +178,8 @@ public class LiveChainContinuityTests
                 Assert.Equal("1002 nT", chart.ChannelConfigs[0].LatestValue); // 仍是同一次采集，不清空最新值和统计。
                 Assert.Equal(3, chart.StatisticsRows[0].Count);
                 Assert.Equal(1, cleared);
-                await peer.GetStream().WriteAsync(Frames(3, 6));
+                // 前三个字段恰好能和上段残片拼成一条貌似合法的读数。
+                await peer.GetStream().WriteAsync("88,77,66\n"u8.ToArray().Concat(Frames(3, 6)).ToArray());
                 await WaitForAsync(() => vm.ParsedReadingCount == 6);
             }
             await vm.StopAcquisitionAsync();

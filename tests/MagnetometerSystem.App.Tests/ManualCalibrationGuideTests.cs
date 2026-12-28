@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
@@ -76,8 +77,9 @@ public class ManualCalibrationGuideTests
             _disposables.Add(history);
             var updates = new UpdateCoordinator(new GiteeUpdateService(new UpdateOptions { CurrentVersion = "1.0.0", PackageKind = AppPackageKind.Portable }),
                 new UserPreferencesService(_database));
-            var main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), Bus, corrector, repo), chart,
-                new SessionListViewModel(_storage, new CsvExporter(_storage), Bus, corrector, repo), history, ortho, new SensorCalibrationViewModel(repo),
+            var engine = new AcquisitionEngine(Bus, _storage);
+            var main = new MainViewModel(new ConnectionViewModel(new ConnectionFactory(), engine, repo), chart,
+                new SessionListViewModel(_storage, new CsvExporter(_storage), engine, corrector, repo), history, ortho, new SensorCalibrationViewModel(repo),
                 new SettingsViewModel(config, updates), new DeviceCommandViewModel(Bus, config), Bus, new AnalysisViewModel(_storage))
             { IsInitialized = true, CurrentPage = AppPage.Calibration };
             return new MainWindow { DataContext = main, Left = -10000, Top = -10000, ShowActivated = false, ShowInTaskbar = false };

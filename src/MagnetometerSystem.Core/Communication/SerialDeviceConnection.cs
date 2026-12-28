@@ -8,11 +8,14 @@ public sealed class SerialDeviceConnection : IDeviceConnection
 {
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly object _ioGate = new();
+    private readonly object _receiveGate = new();
+    private Func<byte[]?>? _deferredRead;
     private SerialPort? _serialPort;
     private bool _disposed;
     public event EventHandler<byte[]>? DataReceived;
     public event EventHandler<string>? ErrorOccurred;
     public event EventHandler<bool>? ConnectionStateChanged;
+    public event EventHandler<bool>? ReceiveSegmentChanged;
     public bool IsConnected { get { lock (_ioGate) return _serialPort?.IsOpen == true; } }
     public ConnectionConfig Config { get; }
     public SerialDeviceConnection(ConnectionConfig config) => Config = config ?? throw new ArgumentNullException(nameof(config));
@@ -24,6 +27,7 @@ public sealed class SerialDeviceConnection : IDeviceConnection
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (IsConnected) return;
+            if (_serialPort != null) await CloseAsync().ConfigureAwait(false);
             await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -35,60 +39,88 @@ public sealed class SerialDeviceConnection : IDeviceConnection
                     ReadBufferSize = 65536, ReceivedBytesThreshold = 1,
                     ReadTimeout = 1000, WriteTimeout = Config.SendTimeoutMs,
                 };
-                try
-                {
-                    lock (_ioGate)
-                    {
-                        _serialPort = port;
-                        port.DataReceived += OnSerialDataReceived;
-                        port.ErrorReceived += OnSerialErrorReceived;
-                        port.Open();
-                        // 不清空输入缓冲：Open 后到达的首帧同样必须解析和保存。
-                    }
-                    Raise(ConnectionStateChanged, true);
-                }
-                catch
-                {
-                    lock (_ioGate) _serialPort = null;
-                    port.DataReceived -= OnSerialDataReceived;
-                    port.ErrorReceived -= OnSerialErrorReceived;
-                    port.Dispose();
-                    throw;
-                }
+                OpenAndStartReceiving(port, port.Open);
             }, ct).ConfigureAwait(false);
         }
         finally { _lifecycle.Release(); }
     }
 
-    private void OnSerialDataReceived(object sender, SerialDataReceivedEventArgs args)
-    {
-        ReadAndPublishData(() =>
-        {
-            var port = _serialPort;
-            if (!ReferenceEquals(sender, port) || port?.IsOpen != true) return null;
-            int count = port.BytesToRead;
-            if (count == 0) return null;
-            var data = new byte[count];
-            int read = port.Read(data, 0, data.Length);
-            return read > 0 ? (read == data.Length ? data : data[..read]) : null;
-        });
-    }
-
-    private void ReadAndPublishData(Func<byte[]?> readAvailable)
+    internal void OpenAndStartReceiving(SerialPort port, Action open)
     {
         try
         {
-            byte[]? data;
-            // Only port access and copying belong under the I/O gate. A subscriber may
-            // synchronously dispatch to the UI, where DisconnectAsync also needs this gate.
-            lock (_ioGate) data = readAvailable();
-            if (data is { Length: > 0 }) Raise(DataReceived, data);
+            lock (_receiveGate)
+            {
+                _deferredRead = null;
+                lock (_ioGate)
+                {
+                    port.DataReceived += OnSerialDataReceived;
+                    port.ErrorReceived += OnSerialErrorReceived;
+                    open();
+                    _serialPort = port;
+                }
+                Raise(ReceiveSegmentChanged, true);
+                Raise(ConnectionStateChanged, true);
+                // Open 时设备可能已经送来首块，主动检查一次，不等下一个串口事件。
+                DrainReads(() => ReadAvailable(port));
+            }
         }
-        catch (Exception ex)
+        catch
         {
-            // The I/O gate has been released before any external error/state callback.
-            Raise(ErrorOccurred, $"串口读取失败: {ex.Message}");
-            Raise(ConnectionStateChanged, false);
+            lock (_ioGate) _serialPort = null;
+            port.DataReceived -= OnSerialDataReceived;
+            port.ErrorReceived -= OnSerialErrorReceived;
+            port.Dispose();
+            throw;
+        }
+    }
+
+    private void OnSerialDataReceived(object sender, SerialDataReceivedEventArgs args) =>
+        ReadAndPublishData(() => ReadAvailable(sender));
+
+    private byte[]? ReadAvailable(object sender)
+    {
+        var port = _serialPort;
+        if (!ReferenceEquals(sender, port) || port?.IsOpen != true) return null;
+        int count = port.BytesToRead;
+        if (count == 0) return null;
+        var data = new byte[count];
+        int read = port.Read(data, 0, data.Length);
+        return read > 0 ? (read == data.Length ? data : data[..read]) : null;
+    }
+
+    // 串行化的是读取到通知返回的整个过程。上层按通知顺序编号和取时；
+    // 若只锁读取，两次回调可以读完后倒序通知。I/O 锁仍只保护端口操作。
+    private void ReadAndPublishData(Func<byte[]?> readAvailable)
+    {
+        if (Monitor.IsEntered(_receiveGate))
+        {
+            // 同线程重入只合并可读通知，尚未读取任何字节。每次按 BytesToRead 读取当前积压。
+            _deferredRead = readAvailable;
+            return;
+        }
+        lock (_receiveGate) DrainReads(readAvailable);
+    }
+
+    private void DrainReads(Func<byte[]?> readAvailable)
+    {
+        while (true)
+        {
+            try
+            {
+                byte[]? data;
+                lock (_ioGate) data = readAvailable();
+                if (data is { Length: > 0 }) Raise(DataReceived, data);
+            }
+            catch (Exception ex)
+            {
+                // 读错没有关闭端口。后续收到的字节仍在本段内。
+                Raise(ErrorOccurred, $"串口读取失败: {ex.Message}");
+                Raise(ConnectionStateChanged, false);
+            }
+            if (_deferredRead is not { } next) return;
+            _deferredRead = null;
+            readAvailable = next;
         }
     }
 
@@ -132,7 +164,18 @@ public sealed class SerialDeviceConnection : IDeviceConnection
             }
         }
         // SerialPort.Close 等待内部事件完成，不能持有事件也需要的 I/O 锁。
-        if (port != null) await Task.Run(port.Dispose).ConfigureAwait(false);
+        if (port != null)
+        {
+            await Task.Run(() =>
+            {
+                try { port.Dispose(); }
+                finally
+                {
+                    // 先脱离端口再等已经读到的最后一次通知返回，不依赖驱动等待托管回调。
+                    lock (_receiveGate) Raise(ReceiveSegmentChanged, false);
+                }
+            }).ConfigureAwait(false);
+        }
         Raise(ConnectionStateChanged, false);
     }
 

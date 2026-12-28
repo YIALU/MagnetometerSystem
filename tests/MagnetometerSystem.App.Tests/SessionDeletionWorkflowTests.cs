@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -95,7 +96,7 @@ public class SessionDeletionWorkflowTests
         var storage = new GatedDeletion(f.Storage);
         var bus = new DataBus(); // 一条总线只能有一个会话页
         var repository = new SqliteCalibrationRepository(new DatabaseInitializer(f.DatabasePath));
-        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(), repository, f.Dialogs);
+        var sessions = new SessionListViewModel(storage, new CsvExporter(storage), new AcquisitionEngine(bus, storage), new OrthogonalityCorrector(), repository, f.Dialogs);
         using var playback = new HistoryPlaybackViewModel(storage, bus, new OrthogonalityCorrector(), repository);
         var page = new DataPageViewModel(sessions, playback, bus);
         var view = new DataPageView { DataContext = page };
@@ -318,7 +319,7 @@ public class SessionDeletionWorkflowTests
             return new Fixture
             {
                 DatabasePath = path, Bus = bus, Storage = storage, Other = new SqliteStorageService(otherDatabase, new DataBus()), Dialogs = dialogs,
-                Sessions = new SessionListViewModel(storage, new CsvExporter(storage), bus, new OrthogonalityCorrector(),
+                Sessions = new SessionListViewModel(storage, new CsvExporter(storage), new AcquisitionEngine(bus, storage), new OrthogonalityCorrector(),
                     new SqliteCalibrationRepository(database), dialogs)
             };
         }

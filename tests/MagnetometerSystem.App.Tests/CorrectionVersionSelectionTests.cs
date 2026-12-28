@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
@@ -119,7 +120,7 @@ public class CorrectionVersionSelectionTests
     });
 
     private static SessionListViewModel CreateViewModel(DelayedVersionStorage storage) => new(
-        storage, new CsvExporter(storage), new DataBus(), new OrthogonalityCorrector(), new UnusedCalibrationRepository());
+        storage, new CsvExporter(storage), new AcquisitionEngine(new DataBus(), storage), new OrthogonalityCorrector(), new UnusedCalibrationRepository());
 
     private sealed class VersionRequest(string sessionId)
     {

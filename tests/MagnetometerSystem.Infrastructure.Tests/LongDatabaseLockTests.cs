@@ -8,7 +8,9 @@ using Microsoft.Data.Sqlite;
 
 namespace MagnetometerSystem.Infrastructure.Tests;
 
-/// <summary>另一个程序长时间占着数据库写锁时的实时保存。</summary>
+/// <summary>另一个程序长时间占着数据库写锁或写入跟不上采集时的实时保存。</summary>
+// 结束会话的总时限包含排队时间。保留本组并发写入和真实锁竞争，避免其他测试库的磁盘排队干扰计时。
+[Collection(ExclusiveTests.Name)]
 public sealed class LongDatabaseLockTests : IAsyncLifetime
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "long-lock-" + Guid.NewGuid().ToString("N"));
@@ -75,7 +77,10 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
         _bus.AcquisitionFaulted += _ => Observe(SaveNext(3));
         using (Occupy())
         {
-            for (int i = 0; i < 20; i++) Observe(SaveNext(2));
+            Observe(SaveNext(2));
+            // 内存上限也在交接批次时检查。先让 SQLite 确实报告占用，再追加到上限，核对原占用错误。
+            if (!timeLimit) await WaitUntilAsync(() => _storage.WriteStatus.IsDatabaseBusy);
+            for (int i = 1; i < 20; i++) Observe(SaveNext(2));
             await WaitUntilAsync(() => _storage.WriteStatus.LastError != null);
             await WaitUntilAsync(() => _storage.WriteStatus.PendingReadings == 43);
             Assert.False(_storage.WriteStatus.IsDatabaseBusy);
@@ -89,6 +94,54 @@ public sealed class LongDatabaseLockTests : IAsyncLifetime
         var session = Assert.Single(await _storage.GetSessionsAsync());
         Assert.Equal(43, session.TotalReadings);
         Assert.NotNull(session.EndedAt);
+    }
+
+    [Theory]
+    [InlineData(1)] // 正好达到上限
+    [InlineData(2)] // 跨过上限，整批都要保留
+    public async Task SlowWriterWithoutBusy_StopsAtTheByteLimitAndRetriesOnlyUncommittedRows(int arriving)
+    {
+        long one = StorageBusyLimits.EstimateBytes(new MagnetometerReading { ChannelValues = [0] });
+        await StartAsync(new StorageBusyLimits(TimeSpan.Zero, 3 * one));
+        // 没有被占用，即便占用等待上限为零也允许继续写；已提交的读数不再占用待写额度。
+        await SaveNext(2);
+        await SaveNext(2);
+        Task queued;
+        var turn = _database.WriteTurns.Turn;
+        await turn.WaitAsync(); // 卡住下一次写入，不持有 SQLite 写锁。
+        try
+        {
+            queued = SaveNext(2);
+            Assert.False(queued.IsCompleted);
+            Assert.True(_bus.TryPublishAcquisitionReading(new MagnetometerReading()));
+            Assert.Null(_storage.WriteStatus.LastError);
+            Assert.Equal(2, _storage.WriteStatus.PendingReadings);
+
+            var reachingLimit = SaveNext(arriving);
+            Assert.False(_bus.TryPublishAcquisitionReading(new MagnetometerReading()));
+            var error = Assert.IsType<IOException>(Assert.Single(_faults));
+            Assert.Contains("内存上限", error.Message);
+            Assert.False(_storage.WriteStatus.IsDatabaseBusy);
+            Assert.Equal(error.Message, _storage.WriteStatus.LastError);
+            Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => reachingLimit.WaitAsync(TimeSpan.FromSeconds(3))));
+            // 在故障前已接纳、此时才交来的尾批也必须重试，不能再次通知停收。
+            await Assert.ThrowsAsync<IOException>(() => SaveNext(1).WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Single(_faults);
+            Assert.Equal(4, _storage.WriteStatus.SavedReadings);
+            Assert.Equal(3 + arriving, _storage.WriteStatus.PendingReadings);
+            await Assert.ThrowsAsync<IOException>(() => _storage.WaitForPendingWritesAsync());
+        }
+        finally { turn.Release(); }
+
+        await Assert.ThrowsAsync<IOException>(() => queued.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(4, (await _storage.GetReadingsAsync(_session)).Count);
+        await _storage.RetryPendingWritesAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await _storage.EndSessionAsync(_session);
+        Assert.Single(_faults);
+        Assert.Null(_storage.WriteStatus.LastError);
+        Assert.Equal(_next, _storage.WriteStatus.SavedReadings);
+        Assert.Equal(_next, Assert.Single(await _storage.GetSessionsAsync()).TotalReadings);
+        await AssertAllSavedInOrderAsync();
     }
 
     [Fact]
