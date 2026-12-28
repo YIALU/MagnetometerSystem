@@ -1,9 +1,11 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Offline;
 using MagnetometerSystem.Infrastructure.Recording;
+using Microsoft.Win32.SafeHandles;
 
 namespace MagnetometerSystem.Infrastructure.Export;
 
@@ -72,10 +74,12 @@ public static class OfflineCsvExporter
             || target.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("请在原始报文目录以外另存。");
+        output = Path.Combine(target, Path.GetFileName(output));
         if (File.Exists(output)) throw new IOException("目标已存在，请另选文件名。");
         void Check()
         {
-            if (source.Fingerprint(ct, progress) != fingerprint)
+            if (source.Fingerprint(ct, progress) != fingerprint ||
+                Canonical(source.Root) != root || Canonical(folder) != target)
                 throw new RecordingChangedException();
             ct.ThrowIfCancellationRequested();
         }
@@ -91,20 +95,65 @@ public static class OfflineCsvExporter
                 file.Flush(true);
             }
             Check();
-            File.Move(temp, Path.Combine(target, Path.GetFileName(output)));
+            File.Move(temp, output);
             created = false;
         }
-        finally { if (created) File.Delete(temp); }
+        finally
+        {
+            if (created)
+            {
+                // 拔盘或权限变化可能同时阻止清理，保留导致另存失败的首次异常。
+                try { File.Delete(temp); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private static string Canonical(string directory)
     {
-        var info = new DirectoryInfo(directory);
-        if (!info.Exists) throw new DirectoryNotFoundException("输出目录不可用。");
-        // 不允许利用目录联接或符号链接把临时文件放回源目录。
-        for (var ancestor = info; ancestor != null; ancestor = ancestor.Parent)
-            if (ancestor.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                throw new InvalidDataException("请选择实际目录，不能通过目录链接另存。");
-        return Path.TrimEndingDirectorySeparator(info.FullName);
+        const string error = "无法确认目录的实际位置，请检查路径和访问权限。";
+        if (!OperatingSystem.IsWindows())
+        {
+            // realpath 也处理祖先中的多层链接，例如 macOS 的临时目录。
+            var path = RealPath(directory, IntPtr.Zero);
+            if (path == IntPtr.Zero) throw new IOException(error);
+            try { return Marshal.PtrToStringUTF8(path) ?? throw new IOException(error); }
+            finally { Free(path); }
+        }
+
+        // 通过目录句柄取得规范长名。卷 GUID 不受盘符、SUBST、挂载点或联接影响。
+        const uint backupSemantics = 0x02000000, volumeNameGuid = 1;
+        using var handle = CreateFileW(directory, 0, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, backupSemantics, IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException(error);
+        var buffer = new char[512];
+        uint flags = volumeNameGuid;
+        while (true)
+        {
+            uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, flags);
+            if (length == 0)
+            {
+                // 网络共享没有卷 GUID，改取规范 UNC 路径。
+                if (flags != volumeNameGuid || Marshal.GetLastPInvokeError() != 3) throw new IOException(error);
+                flags = 0;
+                continue;
+            }
+            if (length < buffer.Length)
+                return Path.TrimEndingDirectorySeparator(new string(buffer, 0, (int)length));
+            buffer = new char[checked(length + 1)];
+        }
     }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr security, FileMode mode, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, [Out] char[] buffer, uint size, uint flags);
+
+    [DllImport("libc", EntryPoint = "realpath")]
+    private static extern IntPtr RealPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolved);
+
+    [DllImport("libc", EntryPoint = "free")]
+    private static extern void Free(IntPtr address);
 }

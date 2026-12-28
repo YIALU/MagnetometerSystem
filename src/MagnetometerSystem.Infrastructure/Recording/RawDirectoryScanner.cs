@@ -22,7 +22,7 @@ public static class RawDirectoryScanner
             if (IsActiveDirectory(path, activeId) || !paths.Add(path)) return;
             try
             {
-                if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) return;
+                if (new DirectoryInfo(path).LinkTarget != null) return;
                 var reader = new RawRecordingReader(path);
                 if (!File.Exists(Path.Combine(path, "manifest.json")) && !File.Exists(Path.Combine(path, "blocks.idx")) &&
                     !Directory.EnumerateFiles(path, "rx-*.bin").Any()) return;
@@ -38,7 +38,7 @@ public static class RawDirectoryScanner
         {
             try
             {
-                if (!Directory.Exists(root) || File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint)) continue;
+                if (!Directory.Exists(root) || new DirectoryInfo(root).LinkTarget != null) continue;
                 foreach (var folder in Directory.EnumerateDirectories(root)) Inspect(folder);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { result.Add(new(root, "暂不可查")); }

@@ -31,7 +31,8 @@ public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
     internal FileStream Open(string name)
     {
         string path = Path.Combine(Root, name);
-        if (Path.GetFileName(name) != name || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+        // 云占位文件也带 ReparsePoint。只拒绝实际重定向到其他文件的链接。
+        if (Path.GetFileName(name) != name || new FileInfo(path).LinkTarget != null)
             throw new InvalidDataException("原始报文目录内不允许链接。");
         return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
     }
