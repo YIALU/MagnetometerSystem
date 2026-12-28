@@ -80,7 +80,7 @@ public sealed partial class OfflineRestoreTests
         Assert.ThrowsAny<IOException>(() => OfflineCsvExporter.Save(Source, preview, path));
         Unchanged(original);
         Corrupt(FileAt("rx-0001.bin"), 32); // 同长度，且篡改的是未索引尾部。
-        Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.Save(Source, preview, path + ".csv"));
+        Assert.Throws<RecordingChangedException>(() => OfflineCsvExporter.Save(Source, preview, path + ".csv"));
         Assert.False(File.Exists(path + ".csv"));
         Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
     }
@@ -101,7 +101,7 @@ public sealed partial class OfflineRestoreTests
             Corrupt(snapshot, 22);
             File.SetLastWriteTimeUtc(snapshot, modified);
         });
-        Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.Save(Source, preview, path, progress: progress));
+        Assert.Throws<RecordingChangedException>(() => OfflineCsvExporter.Save(Source, preview, path, progress: progress));
         Assert.True(changed);
         Assert.False(File.Exists(path));
         Assert.Empty(Directory.GetFiles(_root, "*.tmp"));

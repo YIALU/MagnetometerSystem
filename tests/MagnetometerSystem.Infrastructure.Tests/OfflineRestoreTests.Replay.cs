@@ -39,6 +39,44 @@ public sealed partial class OfflineRestoreTests
     }
 
     [Fact]
+    public async Task ARelocatedReadOnlyCopyReplaysSingleBytesAndRandomSplitsAtTheRightTick()
+    {
+        var rng = new Random(214);
+        var blocks = new List<ReceivedBlock>();
+        var bytes = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(Lines, 12)));
+        for (int at = 0; at < bytes.Length;)
+        {
+            int n = Math.Min(at < Lines.Length ? 1 : rng.Next(1, 25), bytes.Length - at);
+            blocks.Add(new(blocks.Count + 1, 1, Start.AddSeconds(blocks.Count), bytes[at..(at + n)], at));
+            at += n;
+        }
+        await MakeAsync(null, blocks.ToArray());
+        var moved = Path.Combine(_root, "moved");
+        Directory.Move(_dir, moved);
+        _dir = moved;
+        var before = Snapshot();
+        try
+        {
+            foreach (string path in before.Keys) File.SetAttributes(path, FileAttributes.ReadOnly);
+            var replay = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+            Assert.True(replay.Report.Complete);
+            Assert.Equal(24, replay.Valid);
+            Assert.Equal(12, replay.Rejected);
+            foreach (var row in replay.Rows)
+            {
+                long end = row.Offset + row.Length;
+                var stamp = blocks.First(b => b.ElapsedTicks + b.Data.Length >= end);
+                Assert.Equal(stamp.Sequence, row.BlockSequence);
+                Assert.Equal(stamp.ReceivedAtUtc, row.ReceivedUtc);
+                Assert.Equal(stamp.ElapsedTicks, row.ElapsedTicks);
+                Assert.Equal([100d, 2, 3], row.Values);
+            }
+            Unchanged(before);
+        }
+        finally { foreach (string path in before.Keys) File.SetAttributes(path, FileAttributes.Normal); }
+    }
+
+    [Fact]
     public async Task PreviewUsesBlockContainingLastByteAndCannotJoinAcrossDisconnect()
     {
         await MakeAsync(null, new(1, 1, Start, "1,2,"u8.ToArray(), 5),

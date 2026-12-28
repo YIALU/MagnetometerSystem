@@ -35,6 +35,16 @@ public partial class ShutdownUpdateTests
             Assert.Equal(10, Assert.Single(model.Result!.Rows).Values[0]);
             Assert.Equal(snapshot, File.ReadAllBytes(Path.Combine(raw, "protocol.json")));
             Assert.Empty(await fixture.Storage.GetSessionsAsync());
+            File.AppendAllText(Path.Combine(raw, "rx-0001.bin"), "4,5,6\n");
+            await model.RestoreCommand.ExecuteAsync(null);
+            Assert.Null(model.Result);
+            Assert.Null(model.Report);
+            Assert.Empty(model.Summary);
+            Assert.Empty(model.Readings);
+            Assert.Empty(model.Original);
+            Assert.Empty(model.Hex);
+            Assert.False(model.CanExport);
+            Assert.Contains("已变化", model.Status);
             await model.OpenAsync(raw, Guid.NewGuid().ToString());
             Assert.Null(model.Result);
             Assert.Contains("编号", model.Status);
