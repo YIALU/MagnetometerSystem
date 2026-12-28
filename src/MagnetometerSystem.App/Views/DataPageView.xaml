@@ -40,6 +40,24 @@
                             <TextBlock Style="{StaticResource PanelTitle}"><Run Text="会话 "/><Run Text="{Binding Sessions.SessionsView.Count, Mode=OneWay}" FontWeight="Normal" Foreground="{DynamicResource MutedBrush}"/></TextBlock>
                         </DockPanel>
                     </Border>
+                    <StackPanel DockPanel.Dock="Top" Margin="12,8,12,0">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Content="重扫" Style="{StaticResource SmallGhostButton}" Command="{Binding Sessions.DiscoverCommand}"/>
+                            <Button Content="打开原始报文目录…" Margin="0,0,6,0" Style="{StaticResource SmallGhostButton}" Click="OpenExternal"/>
+                        </DockPanel>
+                        <Expander Header="{Binding Sessions.ScanNotice}" Margin="0,6,0,0">
+                            <ListBox ItemsSource="{Binding Sessions.Candidates}" MaxHeight="144" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Click="OpenCandidate" HorizontalContentAlignment="Left" Style="{StaticResource SmallGhostButton}"
+                                                ToolTip="{Binding DirectoryPath}">
+                                            <TextBlock Text="{Binding Display}" TextTrimming="CharacterEllipsis"/>
+                                        </Button>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Expander>
+                    </StackPanel>
                     <Border DockPanel.Dock="Top" Style="{StaticResource Callout}" Margin="12,10,12,0"
                             Visibility="{Binding Sessions.DeletionStatus, Converter={StaticResource NullToCollapsed}}">
                         <TextBlock Text="{Binding Sessions.DeletionStatus}" TextWrapping="Wrap"/>
@@ -151,9 +169,12 @@
                                 </Grid>
 
                                 <StackPanel Margin="0,0,0,12">
-                                    <WrapPanel>
+                                    <WrapPanel IsEnabled="{Binding IsSelectedUsable}">
                                         <TextBlock Text="原始报文" VerticalAlignment="Center" Margin="0,0,12,0" FontWeight="SemiBold"/>
-                                        <TextBlock Text="{Binding Sessions.SelectedRaw.State}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                        <TextBlock Text="{Binding Sessions.SelectedRaw.DisplayState}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                        <Button Content="离线还原" Style="{StaticResource SmallGhostButton}" Margin="0,0,6,0" Click="OpenSelected"
+                                                Visibility="{Binding Sessions.SelectedRaw.Directory, Converter={StaticResource NullToCollapsed}}"
+                                                IsEnabled="{Binding IsSelectedActive, Converter={StaticResource InverseBool}}"/>
                                         <Button Content="打开目录" Style="{StaticResource SmallGhostButton}" Command="{Binding Sessions.OpenAttachmentCommand}"
                                                 Visibility="{Binding Sessions.SelectedRaw.Directory, Converter={StaticResource NullToCollapsed}}"/>
                                         <Button Content="重新定位…" Style="{StaticResource SmallGhostButton}" Margin="6,0,0,0" Command="{Binding Sessions.RelinkRawCommand}"

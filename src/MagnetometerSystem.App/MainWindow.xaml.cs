@@ -11,6 +11,8 @@ namespace MagnetometerSystem.App;
 
 public partial class MainWindow : Window
 {
+    private async void OpenOffline(object sender, RoutedEventArgs e) => await OfflineRestoreWindow.OpenAsync(this);
+
     private bool _closeReady;
     private bool _closing;
     private readonly IAppConfigService? _exitConfigService;

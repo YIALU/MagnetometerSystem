@@ -21,6 +21,7 @@
 | 协议 / 命令定义 | `Core/Models/ProtocolConfig.cs`、`Core/Models/DeviceCommand.cs` |
 | 命令发送 | `App/ViewModels/DeviceCommandViewModel.cs`、`Core/Communication/CommandFrameBuilder.cs` |
 | 分发与采集生命周期 | `Core/Acquisition/`、`Core/Services/DataBus.cs` |
+| 离线还原 / 异常恢复 | `Core/Offline/`、`Infrastructure/Recording/RawRecordingReader.cs`、`RawRecordingVerifier.cs`、`RawDirectoryScanner.cs`、`Infrastructure/Export/OfflineCsvExporter.cs`、`App/ViewModels/OfflineRestoreViewModel.cs` |
 | 原始报文 / 索引 | `Core/Acquisition/AcquisitionEngine.Recording.cs`、`Infrastructure/Recording/` |
 | 会话 / 保存 | `Core/Acquisition/AcquisitionSession.cs`、`App/ViewModels/SessionListViewModel.cs`、`Infrastructure/Database/SqliteStorageService.cs` |
 | 图表 / 分析 | `App/ViewModels/RealtimeChartViewModel.cs`、`App/Views/RealtimeChartView.xaml.cs`、`Core/Processing/` |
@@ -31,7 +32,7 @@
 
 表中 `App/`、`Core/`、`Infrastructure/` 是 `src/MagnetometerSystem.*` 的简称。
 
-数据主线由 Core 的 `AcquisitionEngine` 统一协调。启用原始报文时先写原文和块索引再解析，接纳原始副本后才发布读数，显示和改正使用独立副本。各步骤的线程、计数和故障边界见[采集架构与数据流](docs/采集架构与数据流.md)，后续每一步的 PR 都要同步更新这份图文。
+数据主线由 Core 的 `AcquisitionEngine` 统一协调。启用原始报文时先写原文和块索引再解析，接纳原始副本后才发布读数，显示和改正使用独立副本。离线还原只读核验后的连续字节，不依赖设备、实时事件或原数据库。缺时间索引的尾部仅供查看。各步骤的线程、计数和故障边界见[采集架构与数据流](docs/采集架构与数据流.md)，后续每一步的 PR 都要同步更新这份图文。
 
 ## 架构边界与不变量
 

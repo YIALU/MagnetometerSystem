@@ -6,6 +6,7 @@ using Dapper;
 using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Offline;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Recording;
 using Xunit.Abstractions;
@@ -151,6 +152,14 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
             RawFrameKind.Accepted, RawFrameKind.Partial }, Frames(file.Location, session.Id).Select(f => f.Kind));
         var last = Frames(file.Location, session.Id)[4];
         Assert.Equal(new RawFrame(RawFrameKind.Accepted, 2, 8, 6, 2, ""), last);
+        var source = new RawRecordingReader(file.Location);
+        var replay = OfflineRestoreEngine.Restore(source, source.ReadProtocol()!);
+        Assert.True(replay.Report.Complete);
+        Assert.Equal(2, replay.Partial);
+        Assert.Equal(1, replay.Rejected);
+        Assert.Equal(_accepted.Select(r => r.TimestampUtc), replay.Rows.Select(r => r.TimestampUtc));
+        Assert.Equal(_accepted.Select(r => r.ChannelValues).ToArray(), replay.Rows.Select(r => r.Values).ToArray());
+        Assert.Equal(TimeSpan.FromHours(-8).Ticks, Assert.Single(replay.Report.ClockJumps).AdjustmentTicks);
     }
 
     [Theory]
@@ -555,6 +564,13 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         Assert.True(file.Progress.Complete);
         var contents = Directory.GetFiles(file.Location).ToDictionary(p => p, File.ReadAllBytes);
         Assert.Equal("1,2,3\n4,5,6\n7,8,9\n"u8.ToArray(), contents[Path.Combine(file.Location, "rx-0001.bin")]);
+        var source = new RawRecordingReader(file.Location);
+        var replay = OfflineRestoreEngine.Restore(source, source.ReadProtocol()!);
+        Assert.Equal(2, replay.Report.Accepted);
+        Assert.Equal(3, replay.Valid);
+        Assert.Equal([7d, 8, 9], replay.Rows[2].Values);
+        Assert.Equal(12, replay.Rows[2].Offset);
+        Assert.Equal(2, _accepted.Count);
         await db.ExecuteAsync("DROP TRIGGER fail_live;");
         await Engine.RetryAsync().WaitAsync(Limit);
         await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
