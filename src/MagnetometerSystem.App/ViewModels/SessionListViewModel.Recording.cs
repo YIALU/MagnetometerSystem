@@ -34,11 +34,11 @@ public partial class SessionListViewModel
         _scan = scan;
         string[] roots = [_rawCatalog.DefaultDirectory, _configuredRoot ?? ""];
         var active = BusyRecordingId;
-        var catalog = _rawCatalog;
+        var catalogs = _rawCatalog.ScanCatalogs;
         ScanNotice = "正在检查原始报文目录…";
         try
         {
-            var candidates = await Task.Run(() => RawDirectoryScanner.Discover(roots, catalog.ScanCatalogs, active, scan.Token))
+            var candidates = await Task.Run(() => RawDirectoryScanner.Discover(roots, catalogs, active, scan.Token))
                 .WaitAsync(TimeSpan.FromSeconds(15));
             if (scan.IsCancellationRequested) return;
             Candidates = candidates.Where(c => !RawDirectoryScanner.IsActiveDirectory(c.DirectoryPath, BusyRecordingId)).ToArray();

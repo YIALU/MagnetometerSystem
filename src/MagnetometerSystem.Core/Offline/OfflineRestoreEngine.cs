@@ -80,6 +80,12 @@ public sealed class OfflineRestoreEngine
     private void Diagnose(string kind, string reason, long offset, int length)
     {
         if (_diagnostics.Count >= PageSize || _rejected + _skipped + _partial <= _start) return;
+        // 固定长度二进制帧可能只到齐帧头和类型就已判错。候选帧长不能越过实际收到的末端。
+        if (length > _end - offset)
+        {
+            length = checked((int)(_end - offset));
+            reason += "（仅列出已收到的部分）";
+        }
         // 拒收的候选区间可与下一帧重叠，不能因读取诊断而移动时间游标。
         var stamp = _stamps.First(s => s.End >= offset + length);
         _diagnostics.Add(new(kind, reason, _segment, stamp.Sequence, offset, length));
