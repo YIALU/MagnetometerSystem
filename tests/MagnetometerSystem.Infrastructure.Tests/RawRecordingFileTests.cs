@@ -51,12 +51,17 @@ public class RawRecordingFileTests
         {
             // 只禁止在本次新建的空目录里创建文件，不影响读取、删除和父目录权限。
             using var user = WindowsIdentity.GetCurrent();
-            var original = root.GetAccessControl();
             var restricted = root.GetAccessControl();
-            restricted.AddAccessRule(new FileSystemAccessRule(user.User!, FileSystemRights.CreateFiles, AccessControlType.Deny));
+            var deny = new FileSystemAccessRule(user.User!, FileSystemRights.CreateFiles, AccessControlType.Deny);
+            restricted.AddAccessRule(deny);
             root.SetAccessControl(restricted);
             try { await Assert.ThrowsAsync<UnauthorizedAccessException>(() => directory.Catalog.CheckAsync(root.FullName)); }
-            finally { root.SetAccessControl(original); }
+            finally
+            {
+                // SetAccessControl 只持久化发生过修改的部分，传回未修改的旧快照不会撤销拒绝规则。
+                restricted.RemoveAccessRuleSpecific(deny);
+                root.SetAccessControl(restricted);
+            }
         }
         else
         {
