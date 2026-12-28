@@ -63,6 +63,7 @@ public sealed partial class OfflineRestoreTests(ITestOutputHelper output) : IDis
     [InlineData("crash", 31, 0, 0)]
     [InlineData("stop", 31, 0, 0)]
     [InlineData("noIndex", 0, 31, 0)]
+    [InlineData("beginCut", 0, 31, 0)]
     [InlineData("header", 0, 0, 31)]
     [InlineData("shortIndex", 14, 17, 0)]
     [InlineData("extra", 31, 6, 0)]
@@ -90,6 +91,7 @@ public sealed partial class OfflineRestoreTests(ITestOutputHelper output) : IDis
             case "crash": File.WriteAllBytes(manifest, _initial); break;
             case "stop": Cut(blocks, new FileInfo(blocks).Length - 64); break;
             case "noIndex": File.Delete(blocks); break;
+            case "beginCut": Cut(blocks, RawIndex.HeaderSize + 7); break;
             case "header": Cut(blocks, 31); break;
             case "shortIndex": Cut(blocks, 32 + 2 * 64 + 33); break;
             case "extra": File.AppendAllText(rx, "4,5,6\n"); break;
@@ -128,6 +130,28 @@ public sealed partial class OfflineRestoreTests(ITestOutputHelper output) : IDis
         var bytes = File.ReadAllBytes(file);
         bytes[index] ^= 1;
         File.WriteAllBytes(file, bytes);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("wrongRule")]
+    [InlineData("unknownRule")]
+    public async Task InvalidSnapshotOrUnsupportedTimeRuleRequiresExplicitProtocol(string fault)
+    {
+        await MakeAsync();
+        if (fault == "empty") File.WriteAllText(FileAt("protocol.json"), "{}");
+        else
+        {
+            var file = FileAt("manifest.json");
+            File.WriteAllText(file, File.ReadAllText(file).Replace("host-receipt-v1",
+                fault == "wrongRule" ? "ctmbs-device-v1" : "host-receipt-v2"));
+        }
+        var before = Snapshot();
+        Assert.Null(Source.ReadProtocol());
+        var result = Core.Offline.OfflineRestoreEngine.Restore(Source, ProtocolConfig.CreateDefaultAsciiTriaxial());
+        Assert.False(result.Report.Complete);
+        Assert.Equal(2, result.Valid);
+        Unchanged(before);
     }
 
     [Fact]

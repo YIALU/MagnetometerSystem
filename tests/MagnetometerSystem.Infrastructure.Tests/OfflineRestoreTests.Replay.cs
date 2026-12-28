@@ -64,6 +64,7 @@ public sealed partial class OfflineRestoreTests
     [InlineData("235959", 0, -1)]
     [InlineData("000000", -1, 0)]
     [InlineData("120000", 0, 43200)]
+    [InlineData("000000", 43200, 0)]
     public async Task DeviceDateIsResolvedRelativeToFrameEndNotAnalysisDay(string clock, int delta, int expected)
     {
         var payload = $" {clock} SC01 STATION 07 4 3125 3124 3123 3129 1.23 2.34 3.45 4.56";

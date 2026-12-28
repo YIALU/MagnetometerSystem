@@ -44,6 +44,29 @@ public sealed partial class OfflineRestoreTests
     }
 
     [Fact]
+    public async Task ExportEscapesCustomHeadingsAndReportOmitsSourcePathsAndProtocolText()
+    {
+        var config = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        config.FieldMappings[0].Name = "X,\"北\"";
+        config.FieldMappings[1].Name = "Y;东";
+        await MakeAsync(config, new ReceivedBlock(1, 1, Start, "1,2,3\n"u8.ToArray()));
+        var before = Snapshot();
+        var result = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        var csv = Path.Combine(_root, "quoted.csv");
+        var report = Path.Combine(_root, "check.json");
+        OfflineCsvExporter.Save(Source, result, csv);
+        OfflineCsvExporter.SaveReport(Source, result.Report, report);
+        byte[] bytes = File.ReadAllBytes(csv);
+        Assert.True(bytes.AsSpan().StartsWith(Encoding.UTF8.GetPreamble()));
+        Assert.StartsWith("Timestamp,\"X,\"\"北\"\" [nT]\",\"Y;东 [nT]\",Z [nT]\r\n", File.ReadAllText(csv));
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(report));
+        Assert.Equal(result.Report.Fingerprint, doc.RootElement.GetProperty("Fingerprint").GetString());
+        Assert.DoesNotContain(Path.GetFileName(_root), doc.RootElement.GetRawText());
+        Assert.DoesNotContain("FieldMappings", doc.RootElement.GetRawText());
+        Unchanged(before);
+    }
+
+    [Fact]
     public async Task TailNeverEntersCsvAndInvalidDestinationsOrChangedInputAreRefused()
     {
         await MakeAsync();
