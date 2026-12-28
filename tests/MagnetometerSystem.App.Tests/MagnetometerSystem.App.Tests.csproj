@@ -14,6 +14,8 @@
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
     <Using Include="Xunit" />
     <Compile Include="../MagnetometerSystem.Infrastructure.Tests/ManualClock.cs" Link="ManualClock.cs" />
+    <Compile Include="../MagnetometerSystem.Infrastructure.Tests/RecordingAcceptance.cs" Link="RecordingAcceptance.cs" />
+    <Compile Include="../MagnetometerSystem.Infrastructure.Tests/ConcurrentHistory.cs" Link="ConcurrentHistory.cs" />
     <ProjectReference Include="../../src/MagnetometerSystem.App/MagnetometerSystem.App.csproj" />
   </ItemGroup>
 </Project>

@@ -1,6 +1,12 @@
 using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Offline;
+using MagnetometerSystem.Infrastructure.Export;
+using MagnetometerSystem.Tests;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Recording;
 
@@ -37,6 +43,33 @@ public class RawRecordingFileTests
     }
 
     [Fact]
+    public async Task PreflightRefusesAnExistingDirectoryWithoutCreatePermission()
+    {
+        using var directory = new Scratch();
+        var root = Directory.CreateDirectory(directory.Root);
+        if (OperatingSystem.IsWindows())
+        {
+            // 只禁止在本次新建的空目录里创建文件，不影响读取、删除和父目录权限。
+            using var user = WindowsIdentity.GetCurrent();
+            var original = root.GetAccessControl();
+            var restricted = root.GetAccessControl();
+            restricted.AddAccessRule(new FileSystemAccessRule(user.User!, FileSystemRights.CreateFiles, AccessControlType.Deny));
+            root.SetAccessControl(restricted);
+            try { await Assert.ThrowsAsync<UnauthorizedAccessException>(() => directory.Catalog.CheckAsync(root.FullName)); }
+            finally { root.SetAccessControl(original); }
+        }
+        else
+        {
+            var original = File.GetUnixFileMode(root.FullName);
+            File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try { await Assert.ThrowsAsync<UnauthorizedAccessException>(() => directory.Catalog.CheckAsync(root.FullName)); }
+            finally { File.SetUnixFileMode(root.FullName, original); }
+        }
+        Assert.Empty(root.GetFileSystemInfos());
+        await directory.Catalog.CheckAsync(root.FullName);
+    }
+
+    [Fact]
     public async Task PreflightCannotCreateMissingCustomDirectories()
     {
         using var directory = new Scratch();
@@ -48,7 +81,7 @@ public class RawRecordingFileTests
     }
 
     [Fact]
-    public async Task AFailedLookupLogsTheSessionButNotItsPath()
+    public void AFailedLookupLogsTheSessionButNotItsPath()
     {
         using var directory = new Scratch();
         var session = Session();
@@ -97,6 +130,49 @@ public class RawRecordingFileTests
         Assert.True(file.Progress.Complete);
         Assert.Equal("完整", directory.Catalog.Lookup(session.Id).State);
         Assert.Empty(Directory.GetFiles(file.Location, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task TimedOutCheckpointCannotChangeTheClosedSessionWhenItFinallyReturns()
+    {
+        using var directory = new Scratch();
+        var file = directory.Catalog.Create();
+        await file.PrepareAsync(Session());
+        await file.AppendAsync(new(1, 1, DateTime.UtcNow, [0x42]));
+        using var release = new ManualResetEventSlim();
+        file.BeforeIo = stage =>
+        {
+            if (stage == "flush") release.Wait(TimeSpan.FromSeconds(15));
+        };
+        file.IoTimeout = TimeSpan.FromSeconds(1);
+        RawProgress stopped;
+        try
+        {
+            var error = await Assert.ThrowsAsync<RawRecordingException>(() => file.CheckpointAsync().AsTask());
+            Assert.True(error.DuringFlush);
+            Assert.IsType<TimeoutException>(error.InnerException);
+            file.EndWriting();
+            await file.CloseAsync(new(1, 0, 0, 0, error.Message, null));
+            stopped = file.Progress;
+            Assert.False(stopped.Complete);
+            Assert.Equal(0, stopped.Flushed);
+            Assert.Equal(0, stopped.FlushedSequence);
+
+            var next = directory.Catalog.Create();
+            await next.PrepareAsync(Session());
+            await next.AppendAsync(new(1, 1, DateTime.UtcNow, [0x43, 0x44]));
+            next.EndWriting();
+            await next.CloseAsync(new(2, 0, 0, 0, "正常停止", null));
+            Assert.True(next.Progress.Complete);
+            Assert.Equal(2, next.Progress.Flushed);
+            Assert.NotEqual(file.Location, next.Location);
+        }
+        finally
+        {
+            release.Set();
+            await file.Released.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal(stopped, file.Progress);
     }
 
     [Fact]
@@ -230,15 +306,22 @@ public class RawRecordingFileTests
 
     // 用独立测试宿主运行真正的写入器。父进程只终止自己创建的子树，文件不经 Dispose 收尾。
     [Fact]
-    public async Task InterruptedWriteLeavesTheLastCheckpointAndAnIncompleteManifest()
+    public Task InterruptedWriteLeavesTheLastCheckpointAndAnIncompleteManifest() =>
+        InterruptAsync(nameof(InterruptedWriteLeavesTheLastCheckpointAndAnIncompleteManifest), "abc"u8.ToArray(), "xyz"u8.ToArray());
+
+    [Fact]
+    public Task InterruptedWriteCanOnlyExportTheIndexedLine() =>
+        InterruptAsync(nameof(InterruptedWriteCanOnlyExportTheIndexedLine), "1,2,3\n"u8.ToArray(), "4,5,6\n"u8.ToArray());
+
+    private static async Task InterruptAsync(string test, byte[] prefix, byte[] tail)
     {
         const string key = "MAGNETOMETER_TEST_RAW_CHILD";
         if (Guid.TryParse(Environment.GetEnvironmentVariable(key), out var token))
         {
             var root = Scratch.PathFor(token);
             var file = Scratch.Open(root).Create();
-            await file.PrepareAsync(Session());
-            await file.AppendAsync(new(1, 1, DateTime.UtcNow, "abc"u8.ToArray()));
+            await file.PrepareAsync(Session() with { ProtocolJson = ProtocolConfig.CreateDefaultAsciiTriaxial().ToJson() });
+            await file.AppendAsync(new(1, 1, DateTime.UtcNow, prefix));
             await file.CheckpointAsync();
             file.BeforeIo = stage =>
             {
@@ -247,7 +330,7 @@ public class RawRecordingFileTests
                 File.Move(Path.Combine(root, "pid.tmp"), Path.Combine(root, "ready"));
                 Thread.Sleep(TimeSpan.FromSeconds(60));
             };
-            await file.AppendAsync(new(2, 1, DateTime.UtcNow, "xyz"u8.ToArray()));
+            await file.AppendAsync(new(2, 1, DateTime.UtcNow, tail));
             throw new InvalidOperationException("父进程未按期终止测试写入器");
         }
 
@@ -256,7 +339,7 @@ public class RawRecordingFileTests
         {
             UseShellExecute = false,
             ArgumentList = { "vstest", typeof(RawRecordingFileTests).Assembly.Location,
-                "--Tests:" + nameof(InterruptedWriteLeavesTheLastCheckpointAndAnIncompleteManifest) }
+                "--Tests:" + test }
         };
         start.Environment[key] = directory.Token.ToString();
         using var child = Process.Start(start)!;
@@ -286,12 +369,35 @@ public class RawRecordingFileTests
         var manifest = JsonSerializer.Deserialize<RawManifest>(File.ReadAllBytes(Path.Combine(folder, "manifest.json")))!;
         Assert.Equal("未完成", manifest.State);
         Assert.Null(manifest.End);
-        Assert.Equal("abcxyz"u8.ToArray(), File.ReadAllBytes(Path.Combine(folder, "rx-0001.bin")));
+        Assert.Equal(prefix.Concat(tail), File.ReadAllBytes(Path.Combine(folder, "rx-0001.bin")));
         var index = File.ReadAllBytes(Path.Combine(folder, "blocks.idx"));
         var last = BlockRow.Read(index[^BlockRow.Size..]);
         Assert.Equal(BlockKind.Checkpoint, last.Kind);
         Assert.Equal(1, last.Sequence);
-        Assert.Equal(3, last.Offset);
+        Assert.Equal(prefix.Length, last.Offset);
+
+        var snapshot = RecordingAcceptance.Snapshot(folder);
+        var candidate = Assert.Single(RawDirectoryScanner.Discover([directory.Catalog.DefaultDirectory], [], null));
+        Assert.Equal("未正常结束", candidate.State);
+        var reader = new RawRecordingReader(folder);
+        var replay = OfflineRestoreEngine.Restore(reader, reader.ReadProtocol()!);
+        Assert.False(replay.Report.Complete);
+        Assert.Equal(prefix.Length, replay.Report.VerifiedBytes);
+        Assert.Equal(tail.Length, replay.Report.UnindexedBytes);
+        Assert.Equal(0, replay.Report.UncertainBytes);
+        var view = reader.ReadBytes(1, prefix.Length, tail.Length);
+        Assert.Equal(Convert.ToHexString(tail), view.Hex.Replace(" ", ""));
+        OfflineCsvExporter.SaveReport(reader, replay.Report, Path.Combine(directory.Root, "report.json"));
+        if (prefix[^1] == '\n')
+        {
+            Assert.Equal(@"4,5,6\n", view.Text);
+            Assert.Equal([1d, 2, 3], Assert.Single(replay.Rows).Values);
+            string csv = Path.Combine(directory.Root, "restored.csv");
+            OfflineCsvExporter.Save(reader, replay, csv);
+            Assert.EndsWith(",1,2,3", Assert.Single(File.ReadLines(csv).Skip(1)));
+        }
+        else Assert.Empty(replay.Rows);
+        RecordingAcceptance.Unchanged(folder, snapshot);
     }
 
     private sealed class Scratch : IDisposable

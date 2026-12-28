@@ -526,7 +526,8 @@ public partial class ShutdownUpdateTests
         public void ClickUpdate() => ((Button)Dialog.FindName("UpdateButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
         public static async Task<Fixture> CreateAsync(TimeProvider? clock = null, bool raw = false,
-            FakeDialogService? dialogs = null, Func<string, RawVolume>? inspect = null)
+            FakeDialogService? dialogs = null, Func<string, RawVolume>? inspect = null,
+            IConnectionFactory? factory = null)
         {
             string path = Path.Combine(Path.GetTempPath(), $"shutdown_{Guid.NewGuid():N}.db");
             if (raw)
@@ -546,7 +547,7 @@ public partial class ShutdownUpdateTests
             var engine = new AcquisitionEngine(bus, storage, clock);
             if (raw) dialogs ??= new FakeDialogService { ConfirmAnswer = true };
             var catalog = raw ? new RawRecordingCatalog(database) { Inspect = inspect ?? RawVolume.Inspect } : null;
-            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles, catalog, dialogs);
+            var connectionVm = new ConnectionViewModel(factory ?? new TestConnectionFactory(connection), engine, profiles, catalog, dialogs);
             var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles, dialogs, catalog);
             var chart = new RealtimeChartViewModel(bus, new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(database));
             var history = new HistoryPlaybackViewModel(storage, bus, corrector, profiles);
