@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.IO.Hashing;
 using System.Text;
 using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Offline;
+using MagnetometerSystem.Core.Protocol;
 
 namespace MagnetometerSystem.Infrastructure.Recording;
 
@@ -67,7 +69,7 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
         }
         if (_segments.Values.Any(s => !s.Ended || s.Verified != s.Bytes || s.Checkpoint != s.Verified))
             Problem("段界、检查点或原文长度不完整。");
-        ReadFrames(m?.End, frameStart);
+        ReadFrames(m?.End, frameStart, snapshot);
         return new(fingerprint, _id, State(m), m?.TimeRule, _segments.Values.ToArray(), _missing,
             _problems, _frameError, _frames, _frameCount, m?.End?.Received, m?.End?.Accepted, m?.End?.Saved,
             _jumps, _jumpCount);
@@ -209,7 +211,29 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
         finally { rx?.Dispose(); }
     }
 
-    private void ReadFrames(RawEnd? end, long start)
+    // v0.7.1 偶尔把提前拒收的候选长度记为协议帧长。仅当原快照在该位置能复现
+    // 同一拒收原因和长度，才在内存里截至真实段尾，不能把损坏或缺失的原文当成旧格式。
+    private bool ReproducesEarlyRejection(ProtocolConfig? snapshot, SegmentRange range,
+        long offset, int length, ReadOnlySpan<byte> detail)
+    {
+        if (!range.Ended || range.Verified != range.Bytes ||
+            snapshot is not { Category: ProtocolCategory.Binary, ParserKind: ParserKind.Auto, UsesSegments: true } ||
+            snapshot.TotalFrameLength != length || snapshot.Segments.Any(s => s.Type == SegmentType.LengthField))
+            return false;
+
+        using var file = source.Open(RawRecordingReader.SegmentName(range.Segment));
+        file.Position = offset;
+        var bytes = new byte[checked((int)(range.Verified - offset))];
+        file.ReadExactly(bytes);
+        var parser = new ConfigurableBinaryParser(snapshot);
+        parser.Feed(bytes, 0, bytes.Length, range.LastUtc!.Value);
+        parser.TryParse(out _);
+        var first = parser.Records.Drain().FirstOrDefault();
+        return parser.Records.DroppedCount == 0 && first is { Outcome: ParseOutcome.Rejected } &&
+            first.ByteCount == length && detail.SequenceEqual(Encoding.UTF8.GetBytes(first.Detail));
+    }
+
+    private void ReadFrames(RawEnd? end, long start, ProtocolConfig? snapshot)
     {
         void Fail(long at, string reason)
         {
@@ -238,9 +262,16 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
             long index = BinaryPrimitives.ReadInt64LittleEndian(row.AsSpan(24));
             int length = BinaryPrimitives.ReadInt32LittleEndian(row.AsSpan(32));
             if (!Enum.IsDefined(kind) || number < segment || !_segments.TryGetValue(number, out var range)
-                || length <= 0 || offset < 0 || offset > range.Verified - length ||
+                || length <= 0 || offset < 0 || offset >= range.Verified ||
                 index != (kind == RawFrameKind.Accepted ? ordinal + 1 : 0))
             { Fail(at, "类型、段号、范围或接纳次序无效"); return; }
+            if (length > range.Verified - offset)
+            {
+                if (kind != RawFrameKind.Rejected ||
+                    !ReproducesEarlyRejection(snapshot, range, offset, length, row.AsSpan(36, size - 40)))
+                { Fail(at, "帧范围越过已核验原文"); return; }
+                length = checked((int)(range.Verified - offset));
+            }
             while (segment < number)
             {
                 if (_segments.TryGetValue(segment, out var previous)) preceding += previous.Bytes;

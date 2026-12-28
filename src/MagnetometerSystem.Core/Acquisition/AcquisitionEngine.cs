@@ -431,9 +431,14 @@ public sealed partial class AcquisitionEngine
             try
             {
                 if (Recording != null && _parser is IParserDiagnostics { Records: { } log })
-                    log.OnDiscard = (kind, start, length, reason) => Recording.IndexFrame(new(
-                        kind == ParseOutcome.Skipped ? RawFrameKind.Skipped : RawFrameKind.Rejected,
-                        segment, start, length, 0, reason));
+                    log.OnDiscard = (kind, start, length, reason) =>
+                    {
+                        // 定长协议可能看完类型就拒收。候选帧的预计长度不能指向尚未交付的字节。
+                        if (kind == ParseOutcome.Rejected)
+                            length = checked((int)Math.Min(length, offset - segmentStart - start));
+                        Recording.IndexFrame(new(kind == ParseOutcome.Skipped ? RawFrameKind.Skipped : RawFrameKind.Rejected,
+                            segment, start, length, 0, reason));
+                    };
                 var input = Recording?.ReadPublishedAsync() ?? _queue.ReadAllAsync();
                 await foreach (var block in input.ConfigureAwait(false))
                 {
