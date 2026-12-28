@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.IO.Hashing;
 using System.Text;
 using MagnetometerSystem.Core.Acquisition;
-using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Offline;
 
 namespace MagnetometerSystem.Infrastructure.Recording;
@@ -15,6 +14,8 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
     private readonly List<string> _problems = [];
     private readonly SortedDictionary<long, SegmentRange> _segments = [];
     private readonly List<RawFrame> _frames = [];
+    private readonly List<RecordingClockJump> _jumps = [];
+    private long _jumpCount;
     private Guid? _id;
     private long _verified, _missing, _lastSequence, _frameCount, _physical;
     private string? _frameError;
@@ -45,16 +46,16 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
             Problem("缺少块索引，原文时间未知。");
             foreach (var s in _segments.Values.ToArray()) _segments[s.Segment] = s with { Unindexed = s.Bytes };
         }
-        else ReadBlocks(consume, m?.End);
-        var snapshot = source.ReadProtocol();
+        else ReadBlocks(consume, m?.End, frameStart);
+        var snapshot = source.Snapshot();
         if (snapshot == null) Problem("协议快照缺失或无效，请另选协议。");
         if (m != null)
         {
             if (m.State != "完整") Problem($"清单未确认完成（{State(m)}）。");
             if (m.BlockIndexBytes != Size("blocks.idx") || m.FrameIndexBytes != Size("frames.idx") ||
                 m.ProtocolBytes != Size("protocol.json")) Problem("文件长度与清单不一致。");
-            if (m.TimeRule != (snapshot?.ParserKind == ParserKind.Ctmbs3X2000 ? "ctmbs-device-v1" : "host-receipt-v1"))
-                Problem("清单时间规则与协议快照不符。");
+            if (snapshot != null && !RawRecordingReader.MatchesTimeRule(snapshot, m))
+                Problem("时间规则不支持或与协议快照不符，请手动选择协议。");
             if (m.Progress is not { Complete: true } p || p.Segment != _segments.Count ||
                 p.LastSequence != _lastSequence || p.FlushedSequence != _lastSequence ||
                 p.Flushed != _verified || p.Written != _verified || p.FrameIndexPending || p.FrameIndexFailed ||
@@ -68,7 +69,8 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
             Problem("段界、检查点或原文长度不完整。");
         ReadFrames(m?.End, frameStart);
         return new(fingerprint, _id, State(m), m?.TimeRule, _segments.Values.ToArray(), _missing,
-            _problems, _frameError, _frames, _frameCount, m?.End?.Received, m?.End?.Accepted, m?.End?.Saved);
+            _problems, _frameError, _frames, _frameCount, m?.End?.Received, m?.End?.Accepted, m?.End?.Saved,
+            _jumps, _jumpCount);
     }
 
     private static string State(RawManifest? m) => m?.State switch
@@ -89,7 +91,7 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
         return true;
     }
 
-    private void ReadBlocks(Action<RecordingBlock>? consume, RawEnd? end)
+    private void ReadBlocks(Action<RecordingBlock>? consume, RawEnd? end, long start)
     {
         using var blocks = source.Open("blocks.idx");
         if (!Header(blocks, "MSB1"))
@@ -178,6 +180,9 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
                 {
                     // 调整量可以为负值，不能与单调经过时间比较，也不能再叠加到 UTC。
                     if (b.UtcTicks <= 0 || b.UtcTicks > DateTime.MaxValue.Ticks) { Fail("时钟跳变时间无效。"); break; }
+                    if (_jumpCount >= start && _jumps.Count < OfflineRestoreEngine.PageSize)
+                        _jumps.Add(new(segment, offset, new DateTime(b.UtcTicks, DateTimeKind.Utc), b.ElapsedTicks));
+                    _jumpCount++;
                     continue;
                 }
                 if (b.Kind == BlockKind.Checkpoint && segment > 0)
@@ -195,6 +200,10 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
             if (blocks.Position != blocks.Length && !corrupt) Problem($"块索引在位置 {blocks.Position} 未正常结束。");
             if (!corrupt && rx != null && rx.Length > offset)
                 _segments[segment] = _segments[segment] with { Unindexed = rx.Length - offset };
+            // 段起点可能还没写完，原文却已在盘上。只有索引真的到尾，才能认定后续段无索引。
+            if (!corrupt && !stopped && blocks.Length - blocks.Position < row.Length)
+                foreach (var s in _segments.Values.Where(s => s.Segment > segment).ToArray())
+                    _segments[s.Segment] = s with { Unindexed = s.Bytes };
             if (segment != _segments.Count) Problem("段文件数与索引不符。");
         }
         finally { rx?.Dispose(); }
@@ -246,7 +255,7 @@ internal sealed class RawRecordingVerifier(RawRecordingReader source, RawRecordi
             try
             {
                 var detail = row.AsSpan(36, size - 40);
-                if (_frameCount >= start && _frames.Count < 200)
+                if (_frameCount >= start && _frames.Count < OfflineRestoreEngine.PageSize)
                     _frames.Add(new(kind, number, offset, length, index, utf8.GetString(detail)));
                 else utf8.GetCharCount(detail);
             }

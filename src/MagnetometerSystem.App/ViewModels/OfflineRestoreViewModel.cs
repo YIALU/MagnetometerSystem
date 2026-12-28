@@ -80,7 +80,8 @@ public partial class OfflineRestoreViewModel : ObservableObject
     public bool CanExport => !Busy && Result is { Valid: > 0 };
     public bool CanSaveReport => !Busy && Report != null;
     public bool CanNext => !Busy && Result is { } r &&
-        Math.Max(Math.Max(r.Valid, r.Rejected + r.Skipped + r.Partial), r.Report.FrameCount) > _page + OfflineRestoreEngine.PageSize;
+        Math.Max(Math.Max(r.Valid, r.Rejected + r.Skipped + r.Partial),
+            Math.Max(r.Report.FrameCount, r.Report.ClockJumpCount)) > _page + OfflineRestoreEngine.PageSize;
     public bool CanPrevious => !Busy && _page > 0;
     public bool Ready => !Busy;
     private void Buttons()
@@ -193,7 +194,7 @@ public partial class OfflineRestoreViewModel : ObservableObject
                 var report = await Task.Run(() => source.Scan(ct: ct, progress: progress), ct);
                 ct.ThrowIfCancellationRequested();
                 Present(report);
-                Status = "协议快照缺失或无效。可查看原文，或选择其他协议后还原。";
+                Status = "协议快照或时间规则不可用。可查看原文，或选择其他协议后还原。";
             }
         });
         if (Report?.Segments.FirstOrDefault() is { } first)

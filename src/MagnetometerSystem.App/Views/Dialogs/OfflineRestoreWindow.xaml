@@ -81,7 +81,10 @@
                         <Run Text="原接纳 "/><Run Text="{Binding Report.Accepted, Mode=OneWay, TargetNullValue=未知}"/>
                         <Run Text=" · 收尾时已提交 "/><Run Text="{Binding Report.Saved, Mode=OneWay, TargetNullValue=未知}"/>
                         <Run Text=" · 原时间规则 "/><Run Text="{Binding Report.TimeRule, Mode=OneWay, TargetNullValue=未知}"/>
+                        <Run Text=" · 时钟跳变 "/><Run Text="{Binding Report.ClockJumpCount, Mode=OneWay}"/>
                     </TextBlock>
+                    <ListBox DockPanel.Dock="Top" ItemsSource="{Binding Report.ClockJumps}" MaxHeight="64" BorderThickness="0"
+                             DisplayMemberPath="Description" ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
                     <ListBox ItemsSource="{Binding Report.Segments}" SelectionChanged="SelectSegment" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate>

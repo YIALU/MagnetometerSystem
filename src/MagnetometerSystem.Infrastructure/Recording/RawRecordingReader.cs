@@ -52,11 +52,22 @@ public sealed class RawRecordingReader(string directory) : IReadOnlyRecording
         catch (JsonException) { return null; }
     }
 
-    public ProtocolConfig? ReadProtocol()
+    internal static bool MatchesTimeRule(ProtocolConfig snapshot, RawManifest? manifest) =>
+        manifest == null || manifest.Version == RawIndex.Version && manifest.TimeRule ==
+            (snapshot.ParserKind == ParserKind.Ctmbs3X2000 ? "ctmbs-device-v1" : "host-receipt-v1");
+
+    public ProtocolConfig? ReadProtocol() =>
+        Snapshot() is { } snapshot && MatchesTimeRule(snapshot, Manifest()) ? snapshot : null;
+
+    internal ProtocolConfig? Snapshot()
     {
         try
         {
             if (ReadJson("protocol.json") is not { } text) return null;
+            // v1 写入冻结后的完整配置。不能把空对象或缺少类型的片段解释成默认 ASCII。
+            using var doc = JsonDocument.Parse(text);
+            if (!doc.RootElement.TryGetProperty(nameof(ProtocolConfig.Category), out _) ||
+                !doc.RootElement.TryGetProperty(nameof(ProtocolConfig.ParserKind), out _)) return null;
             var snapshot = ProtocolConfig.FromJson(text);
             snapshot?.Validate();
             return snapshot;

@@ -8,6 +8,11 @@ public readonly record struct RecordingBlock(long Segment, long Sequence, long O
 
 public readonly record struct RestoreProgress(string Phase, long Current, long Total);
 
+public sealed record RecordingClockJump(long Segment, long Offset, DateTime AtUtc, long AdjustmentTicks)
+{
+    public string Description => $"第 {Segment} 段，偏移 {Offset}  ·  {AtUtc:O}  ·  时钟调整 {TimeSpan.FromTicks(AdjustmentTicks):c}";
+}
+
 public sealed record SegmentRange(long Segment, long Bytes, long Verified, long Unindexed,
     long Checkpoint, long LastSequence, DateTime? LastUtc, bool Ended)
 {
@@ -20,7 +25,8 @@ public sealed record SegmentRange(long Segment, long Bytes, long Verified, long 
 
 public sealed record RecordingReport(string Fingerprint, Guid? SessionId, string OriginalState, string? TimeRule,
     IReadOnlyList<SegmentRange> Segments, long MissingBytes, IReadOnlyList<string> Problems, string? FrameError,
-    IReadOnlyList<RawFrame> OriginalFrames, long FrameCount, long? Received, long? Accepted, long? Saved)
+    IReadOnlyList<RawFrame> OriginalFrames, long FrameCount, long? Received, long? Accepted, long? Saved,
+    IReadOnlyList<RecordingClockJump> ClockJumps, long ClockJumpCount)
 {
     public long TotalBytes => Segments.Sum(s => s.Bytes);
     public long VerifiedBytes => Segments.Sum(s => s.Verified);

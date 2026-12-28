@@ -58,7 +58,7 @@ public static class OfflineCsvExporter
                 Version = 1, report.SessionId, report.Fingerprint, report.State, report.TimeRule, report.TotalBytes,
                 report.VerifiedBytes, report.UnindexedBytes, report.UncertainBytes, report.MissingBytes,
                 report.Received, report.Accepted, report.Saved, report.Segments, report.FrameCount,
-                report.FrameError, report.Problems
+                report.FrameError, report.ClockJumpCount, report.Problems
             }, new JsonSerializerOptions { WriteIndented = true }));
 
     private static void Publish(RawRecordingReader source, string fingerprint, string path, CancellationToken ct,
