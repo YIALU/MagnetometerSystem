@@ -30,6 +30,27 @@ public sealed partial class OfflineRestoreTests
     }
 
     [Fact]
+    public async Task TemporaryCleanupFailurePreservesCancellation()
+    {
+        await MakeAsync();
+        var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        var path = Path.Combine(_root, "cancelled.json");
+        using var cancel = new CancellationTokenSource();
+        var progress = new InlineProgress(_ =>
+        {
+            // JSON 在发布前再核对来源，此时临时文件已关闭。让清理遇到同名目录。
+            if (Directory.GetFiles(_root, "*.tmp") is not [var temp]) return;
+            File.Delete(temp);
+            Directory.CreateDirectory(temp);
+            cancel.Cancel();
+        });
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            OfflineCsvExporter.SaveReport(Source, preview.Report, path, cancel.Token, progress));
+        Assert.True(cancel.IsCancellationRequested);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public async Task ExportViaUnrelatedLinkedAncestorAllowsCsvAndReport()
     {
         await MakeAsync();
