@@ -36,6 +36,24 @@ public class ComputedChannelEvaluatorTests
     }
 
     [Fact]
+    public void FormulaWithUnrecognizedText_IsKeptAndExplained()
+    {
+        var channel = new MagnetometerSystem.Core.Models.ComputedChannelDefinition { Formula = "CH0" };
+        Assert.Null(channel.FormulaError);
+        var changed = new List<string?>();
+        channel.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        channel.Formula = "CH0 # 1";
+        Assert.Contains("第 5 个字符", channel.FormulaError);
+        Assert.Equal("CH0 # 1", channel.Formula);
+        Assert.Contains(nameof(channel.FormulaError), changed);
+        Assert.Null(new ComputedChannelEvaluator().Evaluate(channel.Formula, [[1, 2]], 0, 2, missing: 0));
+
+        channel.Formula = "\u2212CH0";
+        Assert.Null(channel.FormulaError);
+    }
+
+    [Fact]
     public void ParsedFormulasAreCachedUntilForgottenOrCleared()
     {
         var evaluator = new ComputedChannelEvaluator();

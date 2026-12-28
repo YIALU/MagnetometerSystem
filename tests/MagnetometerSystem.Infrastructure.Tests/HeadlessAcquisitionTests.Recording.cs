@@ -95,6 +95,21 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task CrProtocolPartialIndexStartsAfterThePairedLf()
+    {
+        var file = Catalog.Create();
+        var protocol = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        protocol.AsciiLineEnding = "\r";
+        using var peer = await StartAsync("1,2,3\r\n7,8"u8.ToArray(), protocol, file);
+        await Engine.StopAsync().WaitAsync(Limit);
+
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        var partial = Assert.Single(Frames(file.Location, session.Id), f => f.Kind == RawFrameKind.Partial);
+        var bytes = File.ReadAllBytes(Path.Combine(file.Location, "rx-0001.bin"));
+        Assert.Equal("7,8"u8.ToArray(), bytes.AsSpan((int)partial.Offset, partial.Length).ToArray());
+    }
+
+    [Fact]
     public async Task SlowParserDoesNotBlockFileOrJoinFramesAcrossTcpReconnect()
     {
         var file = Catalog.Create();

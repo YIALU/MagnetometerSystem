@@ -171,4 +171,24 @@ public class ChartFrameBuilderTests
         Assert.All(frame.Panels, p => Assert.NotNull(p.Curve));
         Assert.All(frame.Panels, p => Assert.Null(p.Statistics));
     }
+
+    /// <summary>视图给每个启用的计算通道建一张图：没有公式或公式有误的也要占位，后面的图才不会错位。</summary>
+    [Fact]
+    public void MultiPlotKeepsAPanelForComputedChannelsWithoutAUsableFormula()
+    {
+        ComputedChannelDefinition[] computed =
+        [
+            new() { Name = "空", Formula = " ", Unit = "nT" },
+            new() { Name = "错", Formula = "CH0 # 1", Unit = "nT" },
+            new() { Name = "关", Formula = "CH0", Unit = "nT", Enabled = false },
+            new() { Name = "和", Formula = "CH0 + CH1", Unit = "nT" },
+        ];
+
+        var frame = Builder().Build(Window(), Axes, Display(multiPlot: true, panelStatistics: true), [], computed);
+
+        Assert.Equal(["空 (nT)", "错 (nT)", "和 (nT)"], frame.Panels.Select(p => p.AxisLabel));
+        Assert.Null(frame.Panels[0].Curve);
+        Assert.Null(frame.Panels[1].Curve);
+        Assert.NotNull(frame.Panels[2].Curve);
+    }
 }

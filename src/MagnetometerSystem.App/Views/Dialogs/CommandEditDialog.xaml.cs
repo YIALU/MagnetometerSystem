@@ -22,7 +22,7 @@ public partial class CommandEditDialog : Window
     {
         _command = command;
         Title = title;
-        Parameters = new ObservableCollection<CommandParameter>(command.Parameters.Select(Clone));
+        Parameters = new ObservableCollection<CommandParameter>((command.Parameters ?? []).Where(p => p is not null).Select(Clone));
 
         InitializeComponent();
         DataContext = this;
@@ -34,8 +34,13 @@ public partial class CommandEditDialog : Window
 
         if (command.Encoding == CommandEncoding.AsciiTemplate)
             AsciiRadio.IsChecked = true;
-        else
-            BinaryRadio.IsChecked = true;
+        else if (command.Encoding == CommandEncoding.CtmbsRequest)
+        {
+            CtmbsRadio.Visibility = Visibility.Visible; // 只有原来就是 CTMBS 的命令才提供，直接确定时保持不变
+            CtmbsRadio.IsChecked = true;
+        }
+        else if (Enum.IsDefined(command.Encoding))
+            BinaryRadio.IsChecked = true; // 编码方式无法识别时两个都不选，由用户决定
 
         TemplateBox.Text = command.Template;
         AppendNewlineCheckBox.IsChecked = command.AppendNewline;
@@ -47,6 +52,7 @@ public partial class CommandEditDialog : Window
         UpdateModeVisibility();
     }
 
+    // 已保存的命令可能带有写成 null 的选项：去掉后仍可打开编辑，改好再保存。
     private static CommandParameter Clone(CommandParameter p) => new()
     {
         Name = p.Name,
@@ -56,8 +62,8 @@ public partial class CommandEditDialog : Window
         Unit = p.Unit,
         Min = p.Min,
         Max = p.Max,
-        EnumOptions = new List<string>(p.EnumOptions),
-        EnumMap = p.EnumMap.Select(c => new EnumChoice(c.Label, c.Value)).ToList(),
+        EnumOptions = (p.EnumOptions ?? []).Where(o => o is not null).ToList(),
+        EnumMap = (p.EnumMap ?? []).Where(c => c is not null).Select(c => new EnumChoice { Label = c.Label ?? "", DeclaredValue = c.DeclaredValue }).ToList(),
         Endian = p.Endian,
         ByteLength = p.ByteLength,
     };
@@ -67,9 +73,14 @@ public partial class CommandEditDialog : Window
     private void UpdateModeVisibility()
     {
         if (AsciiPanel == null || BinaryPanel == null) return;
-        bool isAscii = AsciiRadio.IsChecked == true;
-        AsciiPanel.Visibility = isAscii ? Visibility.Visible : Visibility.Collapsed;
-        BinaryPanel.Visibility = isAscii ? Visibility.Collapsed : Visibility.Visible;
+        bool isCtmbs = CtmbsRadio.IsChecked == true;
+        bool isText = AsciiRadio.IsChecked == true || isCtmbs; // CTMBS 同样只用模板
+        AsciiPanel.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
+        BinaryPanel.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
+        TemplateLabel.Text = isCtmbs ? "命令字:" : "模板:";
+        TemplateBox.ToolTip = isCtmbs ? "CTMBS 命令字，例：stp。设备 ID 自动写在前面，其余参数按列出的顺序用 + 接在后面，不替换占位符"
+            : "占位符 {key} 会被参数值替换。例：SET_RATE {rate}";
+        AppendNewlineCheckBox.Content = isCtmbs ? @"自动追加 \n" : @"自动追加 \r\n";
     }
 
     private void AddParameter_Click(object sender, RoutedEventArgs e)
@@ -98,6 +109,19 @@ public partial class CommandEditDialog : Window
             return;
         }
 
+        if (AsciiRadio.IsChecked != true && BinaryRadio.IsChecked != true && CtmbsRadio.IsChecked != true)
+        {
+            MessageBox.Show("请选择编码方式", "校验");
+            return;
+        }
+
+        if (BinaryRadio.IsChecked == true && ChecksumBox.SelectedItem is null)
+        {
+            // 原来的值无法识别时下拉框是空的，不能替用户改成“无校验”。
+            MessageBox.Show("请选择校验方式", "校验");
+            return;
+        }
+
         var keys = new HashSet<string>();
         foreach (var p in Parameters)
         {
@@ -111,6 +135,11 @@ public partial class CommandEditDialog : Window
                 MessageBox.Show($"参数 key '{p.Key}' 重复", "校验");
                 return;
             }
+            if (p.Min is { } min && !double.IsFinite(min) || p.Max is { } max && !double.IsFinite(max))
+            {
+                MessageBox.Show($"参数 '{p.Key}' 的 Min / Max 必须是有限的数值，没有限制时留空", "校验");
+                return;
+            }
         }
 
         _command.Name = NameBox.Text.Trim();
@@ -119,7 +148,7 @@ public partial class CommandEditDialog : Window
         _command.ExpectedResponseIsHex = ExpectedResponseHex.IsChecked == true;
         _command.Encoding = (AsciiRadio.IsChecked == true)
             ? CommandEncoding.AsciiTemplate
-            : CommandEncoding.BinaryFrame;
+            : CtmbsRadio.IsChecked == true ? CommandEncoding.CtmbsRequest : CommandEncoding.BinaryFrame;
         _command.Template = TemplateBox.Text ?? "";
         _command.AppendNewline = AppendNewlineCheckBox.IsChecked ?? true;
         _command.FrameHeader = FrameHeaderBox.Text ?? "";

@@ -31,6 +31,8 @@ public partial class ShutdownUpdateTests
         await fixture.Main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
         await WpfTestHost.PumpAsync();
         Assert.Single(fixture.Main.Events, e => e.Text == "已断开");
+        Assert.Single(fixture.Main.Events, e => e.Text.StartsWith("正在连接"));
+        Assert.DoesNotContain(fixture.Main.Events, e => e.Text.StartsWith("连接中断"));
     });
 
     [Theory]
@@ -131,6 +133,25 @@ public partial class ShutdownUpdateTests
     });
 
     [Fact]
+    public Task AutomaticStopDoesNotReportAnInterruptionOrReconnect() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var main = fixture.Main;
+        await main.ConnectionVM.ConnectCommand.ExecuteAsync(null);
+        await WpfTestHost.PumpAsync();
+        // 尾批仍能保存，自动断开应直接回到空闲。保留真正中断与恢复的事件。
+        fixture.Connection.ChangeState(false);
+        Assert.Equal(LinkState.Interrupted, main.LinkState);
+        fixture.Connection.ChangeState(true);
+        Assert.Equal(LinkState.Acquiring, main.LinkState);
+        main.Events.Clear();
+        fixture.Bus.PublishAcquisitionFault(new IOException("停止接纳"));
+        await WaitForAsync(() => main.LinkState == LinkState.Idle);
+        Assert.Single(main.Events, e => e.Text == "已断开");
+        Assert.DoesNotContain(main.Events, e => e.Text.StartsWith("连接中断") || e.Text.StartsWith("正在连接"));
+    });
+
+    [Fact]
     public Task DatabaseFailureNoticeSurvivesRetryUntilANewConnectionStarts() => WpfTestHost.RunAsync(async () =>
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -159,9 +180,12 @@ public partial class ShutdownUpdateTests
             command.CommandText = "DROP TRIGGER refuse;";
             command.ExecuteNonQuery();
         }
+        main.Events.Clear();
         await main.SessionListVM.RetryStorageCommand.ExecuteAsync(null);
         await WpfTestHost.PumpAsync();
         Assert.False(main.HasStorageError);
+        Assert.Single(main.Events, e => e.Text == "已断开");
+        Assert.DoesNotContain(main.Events, e => e.Text.StartsWith("连接中断") || e.Text.StartsWith("正在连接"));
         Assert.Equal(Visibility.Visible, notice.Visibility);
         Assert.Contains("6 字节", notice.Text);
         Assert.Equal(1, Assert.Single(await fixture.Storage.GetSessionsAsync()).TotalReadings);

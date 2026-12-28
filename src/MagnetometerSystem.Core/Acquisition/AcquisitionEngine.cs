@@ -45,6 +45,7 @@ public sealed partial class AcquisitionEngine
     public AcquisitionSaveState SaveState => _session.State;
     public bool IsActive => _current is { Finished: false };
     public bool IsConnected => _current is { Disconnected: false, Connected: true };
+    public bool IsDisconnecting => _current is { Disconnecting: true };
     public bool IsStoppedUnsaved => _current is { Disconnected: true, Finished: false };
     public long ReceivedBytes => _current?.Bytes ?? 0;
     public long UnacceptedBytes => _current?.Unaccepted ?? 0;
@@ -159,6 +160,7 @@ public sealed partial class AcquisitionEngine
         {
             if (!receiver.Disconnected)
             {
+                receiver.Disconnecting = true;
                 try { await receiver.DisconnectAsync().ConfigureAwait(false); }
                 catch (Exception first)
                 {
@@ -166,6 +168,7 @@ public sealed partial class AcquisitionEngine
                     Trace.TraceWarning($"首次断开失败，正在重试: {first}");
                     await receiver.DisconnectAsync().ConfigureAwait(false);
                 }
+                finally { receiver.Disconnecting = false; }
                 Notify(StateChanged);
             }
             await receiver.DrainAsync().ConfigureAwait(false);
@@ -220,6 +223,7 @@ public sealed partial class AcquisitionEngine
     {
         var receiver = _current;
         if (generation != _bus.AcceptanceGeneration || receiver == null || receiver.Finished || receiver.Faulted) return;
+        // 接收、解析都已结束时，仍记录尾批写入错误，但无需再次发起自动停止。
         bool stopInput = !receiver.InputCompleted;
         if (stopInput) receiver.Faulted = true;
         receiver.DatabaseFailed(error);
@@ -257,7 +261,7 @@ public sealed partial class AcquisitionEngine
         private bool _disposed;
         private long _unaccepted;
         public IDeviceConnection Device => device;
-        public volatile bool Connected, Disconnected, Finished, Faulted;
+        public volatile bool Connected, Disconnecting, Disconnected, Finished, Faulted;
         public bool InputCompleted => Disconnected && _worker.IsCompleted;
         public volatile AcquisitionFault? ReceiveFault, DatabaseFault, ConnectionFault;
         public volatile string? LastDiagnostic;
@@ -487,11 +491,12 @@ public sealed partial class AcquisitionEngine
             void FinishSegment()
             {
                 if (segment == 0) return;
-                long remaining = offset - segmentStart - _parser.ConsumedBytes;
+                long partialOffset = _parser.IncompleteFrameOffset;
+                long remaining = offset - segmentStart - partialOffset;
                 // 数据库故障后没有交给解析器的字节单独计入未接纳量，不能误报为残帧。
                 if (!ParsingStopped && remaining > 0)
                 {
-                    Recording?.IndexFrame(new(RawFrameKind.Partial, segment, _parser.ConsumedBytes,
+                    Recording?.IndexFrame(new(RawFrameKind.Partial, segment, partialOffset,
                         checked((int)remaining), 0, "段尾残帧"));
                     _preview.IncompleteFrame(segment, remaining);
                     Interlocked.Increment(ref _errors);

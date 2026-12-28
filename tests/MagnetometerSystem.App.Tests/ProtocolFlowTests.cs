@@ -256,8 +256,10 @@ public class ProtocolFlowTests
         }
     });
 
-    [Fact]
-    public Task DeviceCommandVm_ReceivesAckWhileMeasurementWorkerIsBlocked() => WpfTestHost.RunAsync(async () =>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DeviceCommandVm_ReceivesAckWhileMeasurementWorkerIsBlocked(bool afterTimeout) => WpfTestHost.RunAsync(async () =>
     {
         var path = Path.Combine(Path.GetTempPath(), $"command-ack-{Guid.NewGuid():N}.db");
         var db = new DatabaseInitializer(path);
@@ -291,8 +293,20 @@ public class ProtocolFlowTests
             vm.SetProtocolCommands([new CommandGroup { Name = "CTMBS", Commands = [command] }]);
             vm.SelectedCommand = command;
             var expected = Ctmbs3X2000FrameBuilder.BuildRequestBytes(command, command.Parameters.ToDictionary(p => p.Key, p => p.DefaultValue));
-            var send = vm.SendSelectedCommandCommand.ExecuteAsync(null);
             var transmitted = new byte[expected.Length];
+            if (afterTimeout)
+            {
+                Assert.Equal(TimeSpan.FromSeconds(30), vm.LateReplyWindow);
+                vm.LateReplyWindow = TimeSpan.FromSeconds(2);
+                vm.ResponseTimeoutMs = 50;
+                var unanswered = vm.SendSelectedCommandCommand.ExecuteAsync(null);
+                await stream.ReadExactlyAsync(transmitted).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.Equal(expected, transmitted);
+                await unanswered.WaitAsync(TimeSpan.FromSeconds(3));
+                await WaitForAsync(() => vm.ResponseStatus.Contains("响应超时"));
+                vm.ResponseTimeoutMs = 10000;
+            }
+            var send = vm.SendSelectedCommandCommand.ExecuteAsync(null);
             await stream.ReadExactlyAsync(transmitted).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(expected, transmitted);
             // 在 ACK 通知里卡住界面。接收回调仍应能判定并交付接下来的数据。
@@ -309,9 +323,18 @@ public class ProtocolFlowTests
                 stream.Write("4,5,6\n"u8);
                 whileBusy.TrySetResult(nextBlock.Wait(TimeSpan.FromSeconds(2)));
             };
-            await stream.WriteAsync("$ack\n"u8.ToArray());
+            if (afterTimeout)
+            {
+                // 只有首字节在归属不明的窗口内。此时测量任务仍被慢订阅者阻塞。
+                await stream.WriteAsync("$"u8.ToArray());
+                await WaitForAsync(() => vm.ResponseStatus.Contains("尚未匹配命令响应"));
+                await Task.Delay(vm.LateReplyWindow + TimeSpan.FromMilliseconds(100));
+                await stream.WriteAsync("ack\n"u8.ToArray());
+            }
+            else await stream.WriteAsync("$ack\n"u8.ToArray());
             await send.WaitAsync(TimeSpan.FromSeconds(3));
             await WaitForAsync(() => vm.ResponseStatus.Contains("收到设备 ACK"));
+            Assert.Equal(afterTimeout, vm.ResponseStatus.Contains("不能确定属于哪一条"));
             Assert.True(await whileBusy.Task.WaitAsync(TimeSpan.FromSeconds(3)));
             Assert.Equal(1, engine.SaveState.Accepted);
             resume.Set();
@@ -427,6 +450,7 @@ public class ProtocolFlowTests
 
     [Theory]
     [InlineData("dat", "0", true)]
+    [InlineData("dat", "实时", true)] // 自定义命令的可选项：显示名对应数值 0
     [InlineData("dat", "5", false)]
     [InlineData("stp", "", false)]
     public Task DeviceCommandVm_OnlyDatZeroObservesCompleteRealtimeFrames(string mnemonic, string mode, bool observesRealtime) => WpfTestHost.RunAsync(async () =>
@@ -453,10 +477,11 @@ public class ProtocolFlowTests
             using var peer = await accept.WaitAsync(TimeSpan.FromSeconds(3));
             var commands = ProtocolConfig.CreateCtmbs3X2000().Commands;
             var command = commands.SelectMany(g => g.Commands).Single(c => c.Template == mnemonic);
+            if (mode == "实时") command.Parameters.Single(p => p.Key == "mode").EnumMap = [new EnumChoice("实时", 0)];
             vm.SetProtocolCommands(commands);
             vm.SelectedCommand = command;
             if (mnemonic == "dat") vm.CurrentParameters.Single(p => p.Definition.Key == "mode").Value = mode;
-            var values = vm.CurrentParameters.ToDictionary(p => p.Definition.Key, p => p.Value);
+            var values = vm.CurrentParameters.ToDictionary(p => p.Definition.Key, p => p.Value ?? "");
             var expected = Ctmbs3X2000FrameBuilder.BuildRequestBytes(command, values);
             var send = vm.SendSelectedCommandCommand.ExecuteAsync(null);
             byte[] transmitted = new byte[expected.Length];

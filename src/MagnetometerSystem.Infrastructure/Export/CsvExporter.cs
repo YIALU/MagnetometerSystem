@@ -77,6 +77,8 @@ public class CsvExporter(IDataStorageService storageService) : IDataExporter
         foreach (var index in indices)
         {
             var name = index < session.ChannelNames.Length ? session.ChannelNames[index] : $"CH{index}";
+            // 与界面上没有名称的通道显示的一致。不能写成 CH0～CH5：校正导入会把它们当成轴名。
+            if (string.IsNullOrWhiteSpace(name)) name = $"通道 {index}";
             var unit = options.IncludeUnits && index < session.ChannelUnits.Length && !string.IsNullOrEmpty(session.ChannelUnits[index])
                 ? $" [{session.ChannelUnits[index]}]" : "";
             if (options.Source == ExportDataSource.RawAndCorrected)
@@ -115,6 +117,7 @@ public class CsvExporter(IDataStorageService storageService) : IDataExporter
         return string.Join(",", fields.Select(Escape));
     }
 
-    private static string Escape(string text) => text.IndexOfAny([',', '"', '\r', '\n']) >= 0
+    /// <summary>分号和 Tab 也加引号：别的软件和校正导入可能把它们当成列分隔符。</summary>
+    private static string Escape(string text) => text.IndexOfAny([',', ';', '\t', '"', '\r', '\n']) >= 0
         ? '"' + text.Replace("\"", "\"\"") + '"' : text;
 }

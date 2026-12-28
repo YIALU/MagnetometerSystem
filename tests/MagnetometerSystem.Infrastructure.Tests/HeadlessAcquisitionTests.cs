@@ -143,6 +143,31 @@ public sealed partial class HeadlessAcquisitionTests : IAsyncLifetime
         Assert.Equal(new[] { start, completed, completed.AddTicks(1) }, _accepted.Select(r => r.TimestampUtc));
     }
 
+    [Theory]
+    [InlineData("", 0)]
+    [InlineData("7,8", 3)]
+    [InlineData("\n", 1)]
+    public async Task CrProtocolOnlyIgnoresThePairedLfAtSegmentEnd(string tail, int expectedPartial)
+    {
+        var protocol = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        protocol.AsciiLineEnding = "\r";
+        Engine.DiagnosticsChanged += () => { }; // 保留分段诊断，检查实际字节数。
+        using (var peer = await StartAsync("1,2,3\r"u8.ToArray(), protocol, reconnect: true))
+        {
+            await peer.GetStream().WriteAsync("\n"u8.ToArray());
+            await WaitForBytesAsync(7);
+        }
+        using var again = await _listener.AcceptTcpClientAsync().WaitAsync(Limit);
+        await again.GetStream().WriteAsync(System.Text.Encoding.ASCII.GetBytes("4,5,6\r\n" + tail));
+        await WaitForBytesAsync(14 + tail.Length);
+        await Engine.StopAsync().WaitAsync(Limit);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
+        var partials = Engine.DrainDiagnostics().Records.Where(r => r.Detail.Contains("残帧")).ToArray();
+        Assert.Equal(expectedPartial == 0 ? 0 : 1, Engine.ParseErrors);
+        if (expectedPartial == 0) Assert.Empty(partials);
+        else Assert.Equal(expectedPartial, Assert.Single(partials).ByteCount);
+    }
+
     [Fact]
     public async Task DisconnectAndStopReportEachPartialFrameBeforeAnotherBlockArrives()
     {
@@ -205,6 +230,84 @@ public sealed partial class HeadlessAcquisitionTests : IAsyncLifetime
         Assert.Equal(_time.UtcNow, Assert.Single(_accepted).TimestampUtc);
         Assert.Equal(2, _ended);
         Assert.Equal(2, _stopped);
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(false, 3)]
+    [InlineData(true, 2)]
+    [InlineData(true, 3)]
+    public async Task RefusedFramesRemainVisibleAcrossStopAndRetry(bool drainFirst, int frames)
+    {
+        var bytes = "1,2,3\n4,5,6\n7,8,9\n"u8[..(6 * frames)].ToArray();
+        var recorder = new PausedRecorder();
+        recorder.Release.TrySetResult();
+        using var peer = await StartAsync([], recorder: recorder);
+        using var db = SqliteConnections.Open(_database.ConnectionString);
+        await db.ExecuteAsync("CREATE TRIGGER refuse BEFORE INSERT ON readings BEGIN SELECT RAISE(FAIL, 'test fault'); END;");
+        using var allowParser = new ManualResetEventSlim();
+        using var allowNotification = new ManualResetEventSlim();
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _bus.ReadingReceived += _ =>
+        {
+            first.TrySetResult();
+            allowParser.Wait(Limit + Limit);
+        };
+        // 会话先收到停收通知。暂缓返回，让解析在引擎收到同一通知之前完成。
+        Engine.SaveChanged += () =>
+        {
+            if (Engine.SaveState.Failure != null && failure.TrySetResult() && drainFirst)
+                allowNotification.Wait(Limit + Limit);
+        };
+        _bus.ConnectionChanged += connection =>
+        {
+            if (connection == null) drained.TrySetResult(Engine.DatabaseFault == null);
+        };
+        try
+        {
+            Task stopping;
+            var turn = _database.WriteTurns.Turn;
+            await turn.WaitAsync();
+            try
+            {
+                await peer.GetStream().WriteAsync(bytes);
+                await WaitForBytesAsync(bytes.Length);
+                await first.Task.WaitAsync(Limit);
+                stopping = Engine.StopAsync();
+                await WaitUntilAsync(() => Engine.IsStoppedUnsaved);
+            }
+            finally { turn.Release(); }
+            await failure.Task.WaitAsync(Limit);
+            if (!drainFirst) await WaitUntilAsync(() => Engine.DatabaseFault != null);
+            allowParser.Set();
+            Assert.Equal(drainFirst, await drained.Task.WaitAsync(Limit));
+            allowNotification.Set();
+            await Assert.ThrowsAsync<IOException>(() => stopping.WaitAsync(Limit));
+            Assert.Equal(1, Engine.SaveState.Pending);
+            Assert.Equal(bytes.Length - 6, Engine.UnacceptedBytes);
+            Assert.Equal(0, Engine.ParseErrors);
+            recorder.CheckSegments([bytes]);
+        }
+        finally
+        {
+            allowParser.Set();
+            allowNotification.Set();
+            await db.ExecuteAsync("DROP TRIGGER refuse;");
+            await Engine.RetryAsync().WaitAsync(Limit);
+        }
+        Assert.Equal(bytes.Length - 6, Engine.UnacceptedBytes);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3]]);
+    }
+
+    [Fact]
+    public async Task NormalStopWithoutRefusedFramesReportsNoMissingBytes()
+    {
+        using var peer = await StartAsync("1,2,3\n4,5,6\n"u8.ToArray());
+        await Engine.StopAsync().WaitAsync(Limit);
+        Assert.Equal(0, Engine.UnacceptedBytes);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), [[1, 2, 3], [4, 5, 6]]);
     }
 
     [Fact]
@@ -293,6 +396,7 @@ public sealed partial class HeadlessAcquisitionTests : IAsyncLifetime
             Assert.Equal(7, fault.BlockSequence);
             Assert.Equal(6, fault.ByteOffset);
             Assert.Empty(_accepted);
+            Assert.Equal(0, Engine.UnacceptedBytes); // 仍在排队的 6 字节不能提前报成损失。
         }
         finally { recorder.Release.TrySetResult(); }
         await Engine.StopAsync().WaitAsync(Limit);

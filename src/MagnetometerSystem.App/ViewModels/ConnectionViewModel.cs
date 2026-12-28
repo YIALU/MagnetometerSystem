@@ -220,6 +220,14 @@ public partial class ConnectionViewModel : ObservableObject
         }
     }
 
+    // 链路事件只使用整组状态更新后的结果，避免断开和重试时观察到中间值。
+    private LinkState _captureState;
+    internal LinkState CaptureState
+    {
+        get => _captureState;
+        private set => SetProperty(ref _captureState, value);
+    }
+
     [ObservableProperty] private bool _isStoppedUnsaved;
     [ObservableProperty] private string? _unacceptedNotice;
     private string? _startError;
@@ -315,17 +323,26 @@ public partial class ConnectionViewModel : ObservableObject
 
     private void ShowState()
     {
-        var receiveError = ReceiveFailure(_engine.ReceiveFault);
+        var receiveFault = _engine.ReceiveFault;
+        var receiveError = ReceiveFailure(receiveFault);
         bool wasAcquiring = IsAcquiring;
-        // 连接时先进入采集，停止时最后退出，避免各属性通知之间插入一条虚假的断开事件。
-        var active = _engine.IsActive;
-        if (active) IsAcquiring = true;
-        IsStoppedUnsaved = _engine.IsStoppedUnsaved;
-        IsConnected = _engine.IsConnected;
-        if (!active) IsAcquiring = false;
+        // 后台可在本次刷新期间完成断开或收尾，以更晚读到的结束状态为准。
+        var connected = _engine.IsConnected;
+        var disconnecting = _engine.IsDisconnecting;
+        var stoppedUnsaved = _engine.IsStoppedUnsaved;
+        IsAcquiring = _engine.IsActive;
+        IsStoppedUnsaved = IsAcquiring && stoppedUnsaved;
+        IsConnected = IsAcquiring && !IsStoppedUnsaved && connected;
+        CaptureState = !IsAcquiring ? LinkState.Idle
+            : IsStoppedUnsaved ? LinkState.StoppedUnsaved
+            : IsConnected ? LinkState.Acquiring
+            : disconnecting ? LinkState.Stopping : LinkState.Interrupted;
         var missing = _engine.UnacceptedBytes;
-        UnacceptedNotice = missing > 0 && (_engine.DatabaseFault != null || receiveError == null)
+        // 原始报文写入故障已有分项提示，其他停收原因也要说明未接纳字节的去向。
+        bool recordingFailed = receiveFault?.Source == AcquisitionFaultSource.Recording;
+        UnacceptedNotice = missing > 0 && (!recordingFailed || _engine.DatabaseFault != null)
             ? DescribeUnaccepted(missing, _engine.ReceivedBytes, _engine.RawProgress) : null;
+        if (!recordingFailed && receiveError != null) receiveError += UnacceptedNotice;
         ShowRecordingState();
         if (!IsAcquiring || IsStoppedUnsaved) FlushReceiveStatus();
         if (!IsAcquiring)
@@ -345,7 +362,7 @@ public partial class ConnectionViewModel : ObservableObject
         else if (_engine.SaveState.Failure is { } fault)
             ReportError("保存失败，采集已停止接收，已接纳的读数保留待重试: " + DatabaseErrorText.Describe(fault) + UnacceptedNotice);
         else if (receiveError != null) ReportError(receiveError);
-        else StatusMessage = IsStoppedUnsaved ? "正在保存尾批数据..." :
+        else StatusMessage = IsStoppedUnsaved || disconnecting ? "正在保存尾批数据..." :
             IsConnected ? "已连接 · 原始数据自动保存" : "连接中断 · 停止后可结束当前会话";
     }
 

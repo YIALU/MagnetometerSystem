@@ -253,6 +253,14 @@ public class RealtimeWorkspaceTests
             // 展开的总场、梯度向导和算出的区间统计也渲染一遍，其中的下拉框和列表项绑定同样要检查。
             chart.Wizard.StartAddTotalFieldCommand.Execute(null);
             main.WorkspaceLayout.SideTab = 0; window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            // 公式里有无法识别的字符：公式下方说明位置，改正后消失。
+            chart.ComputedChannels[0].Formula = "CH0 # 1";
+            window.UpdateLayout(); await WpfTestHost.PumpAsync();
+            var formulaError = FindVisualChild<TextBlock>(view, t => t.Text.StartsWith("公式未计算：第 5 个字符"));
+            Assert.NotNull(formulaError);
+            Assert.Equal(Visibility.Visible, formulaError.Visibility);
+            chart.ComputedChannels[0].Formula = "CH0";
+            Assert.Equal(Visibility.Collapsed, formulaError.Visibility);
             chart.Wizard.StartAddGradientCommand.Execute(null);
             window.UpdateLayout(); await WpfTestHost.PumpAsync();
             chart.Interval.IntervalStartInput = "0"; chart.Interval.IntervalEndInput = "60";

@@ -514,10 +514,14 @@ public class StorageFaultAcquisitionTests
         DateTime stopped;
         using (fixture.OccupyDatabase())
         {
-            fixture.Transport.Feed("0,0,0\n1,0,0\n");
+            fixture.Transport.Feed("0,0,0\n1,0,0\n2,0"); // 末尾是正常停止时的残帧
             stopped = DateTime.UtcNow;
             await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null); // 已连接时这个按钮是“停止并断开”
             for (var until = DateTime.UtcNow.AddSeconds(10); fixture.Sessions.StorageError?.Contains("占用") != true && DateTime.UtcNow < until;) await Task.Delay(20);
+            Assert.Equal(1, fixture.Engine.ParseErrors);
+            Assert.Equal(0, fixture.Engine.UnacceptedBytes);
+            Assert.Null(fixture.ConnectionVm.UnacceptedNotice);
+            Assert.DoesNotContain(shown, text => text.Contains("没有保存"));
             Assert.DoesNotContain(shown, text => text.Contains("连接失败"));
             Assert.Contains(shown, text => text.Contains("停止时保存没有完成") && text.Contains("数据仍保留") && text.Contains("重试"));
             Assert.Contains("占用", fixture.Sessions.StorageError);
@@ -528,6 +532,7 @@ public class StorageFaultAcquisitionTests
         await fixture.Sessions.RetryStorageCommand.ExecuteAsync(null);
         await WpfTestHost.PumpAsync();
         await fixture.AssertSessionCompleteAsync(2);
+        Assert.Null(fixture.ConnectionVm.UnacceptedNotice);
         Assert.Contains("会话已保存", fixture.ConnectionVm.StatusMessage);
         Assert.Empty(fixture.ConnectionVm.LastError);
         var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
@@ -711,6 +716,24 @@ public class StorageFaultAcquisitionTests
     });
 
     [Fact]
+    public Task OversizedBlockShowsTheTotalUnacceptedBytesAfterTheFinalCallback() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync(receiveCapacity: ReceiveQueue.BlockOverhead + 6);
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        fixture.Transport.Feed("10,0,0\n"); // 7 字节，无法入队
+        await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Transport.Feed("2,0,0\n"); // 断开前仍有 6 字节到达
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.Engine.StopAsync();
+        await WpfTestHost.PumpAsync();
+        Assert.Equal(AcquisitionFaultSource.ReceiveBacklog, fixture.Engine.ReceiveFault?.Source);
+        Assert.Equal(13, fixture.Engine.UnacceptedBytes);
+        Assert.Contains("13 字节", fixture.ConnectionVm.StatusMessage);
+        Assert.Contains("13 字节", fixture.ConnectionVm.UnacceptedNotice);
+        await fixture.AssertSessionCompleteAsync(0);
+    });
+
+    [Fact]
     public Task PreviewExceptionStopsAndStillClosesTheAcceptedTail() => WpfTestHost.RunAsync(async () =>
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -718,10 +741,13 @@ public class StorageFaultAcquisitionTests
         await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
         var field = fixture.Receiver.GetType().GetField("_parser", BindingFlags.Instance | BindingFlags.NonPublic)!;
         field.SetValue(fixture.Receiver, new BrokenPreview((IDataParser)field.GetValue(fixture.Receiver)!));
-        fixture.Transport.Feed("0,1,2\n");
+        fixture.Transport.Feed("0,1,2\n3,4");
         await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await fixture.Engine.StopAsync();
         await WpfTestHost.PumpAsync();
+        Assert.Equal(3, fixture.Engine.UnacceptedBytes);
+        Assert.Contains("3 字节", fixture.ConnectionVm.StatusMessage);
+        Assert.Contains("3 字节", fixture.ConnectionVm.UnacceptedNotice);
         Assert.Contains("诊断读取异常", fixture.Engine.ReceiveFault?.Reason);
         Assert.Contains("诊断读取异常", fixture.ConnectionVm.StatusMessage);
         Assert.False(fixture.Engine.IsActive);
@@ -753,7 +779,7 @@ public class StorageFaultAcquisitionTests
         private string DatabasePath { get; init; } = "";
 
         public static async Task<Fixture> CreateAsync(Func<SqliteStorageService, IDataStorageService>? decorateStorage = null,
-            TimeProvider? clock = null)
+            TimeProvider? clock = null, long receiveCapacity = ReceiveQueue.DefaultCapacity)
         {
             string path = Path.Combine(Path.GetTempPath(), $"acquisition-fault-{Guid.NewGuid():N}.db");
             var database = new DatabaseInitializer(path);
@@ -763,7 +789,7 @@ public class StorageFaultAcquisitionTests
             var profiles = new SqliteCalibrationRepository(database);
             var corrector = new OrthogonalityCorrector();
             var decorated = decorateStorage?.Invoke(storage) ?? storage;
-            var engine = new AcquisitionEngine(bus, decorated, clock);
+            var engine = new AcquisitionEngine(bus, decorated, clock ?? TimeProvider.System, receiveCapacity, TimeSpan.FromSeconds(10));
             var sessions = new SessionListViewModel(decorated, new CsvExporter(storage), engine, corrector, profiles);
             var transport = new DelayedDisconnectConnection();
             var connectionVm = new ConnectionViewModel(new Factory(transport), engine, profiles);
