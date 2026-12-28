@@ -1,0 +1,155 @@
+using System.Diagnostics;
+using System.IO.Hashing;
+using System.Text;
+using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Core.Calibration;
+using MagnetometerSystem.Core.Models;
+using MagnetometerSystem.Core.Offline;
+using MagnetometerSystem.Infrastructure.Export;
+using MagnetometerSystem.Infrastructure.Recording;
+
+namespace MagnetometerSystem.Infrastructure.Tests;
+
+public sealed partial class OfflineRestoreTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task CsvRoundTripsCalibrationAndPreservesEverySourceByte(bool dual, bool provenance)
+    {
+        var config = dual ? ProtocolConfig.CreateDefaultAsciiDualTriaxial() : ProtocolConfig.CreateDefaultAsciiTriaxial();
+        string line = dual ? "1.25,2,-3,4,5,6\n" : "1.25,2,-3\n";
+        await MakeAsync(config, new ReceivedBlock(1, 1, Start, Encoding.ASCII.GetBytes(line + line), 43));
+        var original = Snapshot();
+        var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        string path = Path.Combine(_root, "export.csv");
+        OfflineCsvExporter.Save(Source, preview, path, provenance);
+        var lines = File.ReadAllLines(path);
+        Assert.Equal(3, lines.Length);
+        Assert.StartsWith("2026-12-28T00:00:00.2000001Z,", lines[2]);
+        Assert.Equal(provenance, lines[0].EndsWith(",ReceivedUtc,ElapsedTicks,DeviceUtc,Segment,BlockSequence,Offset,Length"));
+        if (provenance) Assert.EndsWith($",2026-12-28T00:00:00.2000000Z,43,,1,1,{line.Length},{line.Length}", lines[2]);
+        var csv = CalibrationCsvImporter.Parse(lines, dual);
+        Assert.Null(csv.Error);
+        Assert.Equal("nT", csv.Unit);
+        Assert.Equal(0, csv.SkippedLines);
+        Assert.Equal(2, csv.First.Count);
+        Assert.All(csv.First, a => Assert.Equal([1.25, 2, -3], a));
+        Assert.Equal(dual ? 2 : 0, csv.Second.Count);
+        Assert.All(csv.Second, a => Assert.Equal([4d, 5, 6], a));
+        Unchanged(original);
+        output.WriteLine($"OFFLINE-CSV dual={dual} sources={provenance} first={csv.First.Count} second={csv.Second.Count} skipped={csv.SkippedLines} unchanged={original.Count}");
+    }
+
+    [Fact]
+    public async Task TailNeverEntersCsvAndInvalidDestinationsOrChangedInputAreRefused()
+    {
+        await MakeAsync();
+        File.AppendAllText(FileAt("rx-0001.bin"), "4,5,6\n");
+        var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        var original = Snapshot();
+        string path = Path.Combine(_root, "partial.csv");
+        Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.Save(Source, preview, FileAt("out.csv")));
+        OfflineCsvExporter.Save(Source, preview, path);
+        Assert.Equal(3, File.ReadAllLines(path).Length);
+        Assert.ThrowsAny<IOException>(() => OfflineCsvExporter.Save(Source, preview, path));
+        Unchanged(original);
+        Corrupt(FileAt("rx-0001.bin"), 32); // 同长度，且篡改的是未索引尾部。
+        Assert.Throws<InvalidDataException>(() => OfflineCsvExporter.Save(Source, preview, path + ".csv"));
+        Assert.False(File.Exists(path + ".csv"));
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task PreviewIsBoundedAndCancelledExportDoesNotPublish()
+    {
+        await MakeAsync(null, new ReceivedBlock(1, 1, Start, Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(Lines, 500)))));
+        var original = Snapshot();
+        var preview = OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!);
+        Assert.Equal(1000, preview.Valid);
+        Assert.Equal(500, preview.Rejected);
+        Assert.Equal(200, preview.Rows.Count);
+        Assert.Equal(200, preview.Diagnostics.Count);
+        Assert.Equal(201, OfflineRestoreEngine.Restore(Source, Source.ReadProtocol()!, start: 200).Rows[0].Ordinal);
+        string path = Path.Combine(_root, "all.csv");
+        using var cancellation = new CancellationTokenSource();
+        var progress = new InlineProgress(p => { if (p.Phase == "核验原文并还原") cancellation.Cancel(); });
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            OfflineCsvExporter.Save(Source, preview, path, false, cancellation.Token, progress));
+        Assert.False(File.Exists(path));
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+        OfflineCsvExporter.Save(Source, preview, path);
+        Assert.Equal(1001, File.ReadLines(path).Count());
+        Unchanged(original);
+    }
+
+    private sealed class InlineProgress(Action<RestoreProgress> update) : IProgress<RestoreProgress>
+    {
+        public void Report(RestoreProgress value) => update(value);
+    }
+
+    [Fact]
+    public async Task DiscoveryFindsDeletedSessionAndSkipsActiveAndBusyCopies()
+    {
+        await MakeAsync();
+        string root = Path.GetDirectoryName(_dir)!;
+        string id = Source.Scan().SessionId!.Value.ToString();
+        Assert.Empty(RawDirectoryScanner.Discover([root], [], id));
+        File.WriteAllBytes(FileAt("manifest.json"), _initial);
+        Assert.Equal("未正常结束", Assert.Single(RawDirectoryScanner.Discover([root, root], [], null)).State);
+        if (OperatingSystem.IsWindows())
+        {
+            using var busy = new FileStream(FileAt("blocks.idx"), FileMode.Open, FileAccess.Write, FileShare.Read);
+            Assert.ThrowsAny<IOException>(() => Source.Scan());
+            Assert.Equal("正在使用或暂不可查", Assert.Single(RawDirectoryScanner.Discover([root], [], null)).State);
+        }
+    }
+
+    [Fact]
+    public void MoreThanTwoGiBHasBoundedPreviewAndMemory()
+    {
+        _dir = Path.Combine(_root, "large");
+        Directory.CreateDirectory(_dir);
+        var protocol = ProtocolConfig.CreateDefaultAsciiTriaxial();
+        File.WriteAllText(FileAt("protocol.json"), protocol.ToJson());
+        const int count = 65537, width = 32768;
+        var input = new byte[width];
+        "1,2,3\n1,,3\n#"u8.CopyTo(input);
+        input[^1] = 10;
+        uint crc = Crc32.HashToUInt32(input);
+        using (var raw = File.Create(FileAt("rx-0001.bin")))
+        using (var blocks = File.Create(FileAt("blocks.idx")))
+        {
+            blocks.Write(RawIndex.Header("MSB1", Guid.NewGuid()));
+            byte[] row = new byte[64];
+            new BlockRow(BlockKind.Begin, 0, 1, 0, Start.Ticks).Write(row);
+            blocks.Write(row);
+            for (int n = 0; n < count; ++n)
+            {
+                raw.Write(input);
+                new BlockRow(BlockKind.Data, n + 1, 1, (long)n * width, Start.Ticks + n, n, width, crc).Write(row);
+                blocks.Write(row);
+            }
+        }
+        using var process = Process.GetCurrentProcess();
+        long baseline = GC.GetTotalMemory(true), peak = baseline, working = process.WorkingSet64;
+        var progress = new InlineProgress(_ =>
+        {
+            peak = Math.Max(peak, GC.GetTotalMemory(false));
+            process.Refresh();
+            working = Math.Max(working, process.WorkingSet64);
+        });
+        var watch = Stopwatch.StartNew();
+        var result = OfflineRestoreEngine.Restore(Source, protocol, progress: progress);
+        output.WriteLine($"OFFLINE-LARGE bytes={result.Report.VerifiedBytes} elapsedMs={watch.ElapsedMilliseconds} managedStart={baseline} managedPeak={peak} workingSetPeak={working} valid={result.Valid} rejected={result.Rejected} rows={result.Rows.Count}");
+        Assert.False(result.Report.Complete);
+        Assert.Equal((long)width * count, result.Report.VerifiedBytes);
+        Assert.Equal(count, result.Valid);
+        Assert.Equal(count, result.Rejected);
+        Assert.Equal(200, result.Rows.Count);
+        Assert.Equal(200, result.Diagnostics.Count);
+        Assert.True(peak - baseline < 384L * 1024 * 1024);
+    }
+}
