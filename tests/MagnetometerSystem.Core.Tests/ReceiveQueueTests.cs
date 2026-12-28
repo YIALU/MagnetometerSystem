@@ -17,6 +17,28 @@ public class ReceiveQueueTests
     }
 
     [Fact]
+    public async Task FirstQueuedBlockHasNoBatchingDelayAndLaterBatchesRespectBytesAndSegments()
+    {
+        var queue = new ReceiveQueue(1024 * 1024, TimeSpan.Zero);
+        Assert.True(queue.Enqueue(Block(1)));
+        await using var reader = queue.ReadBatchesAsync().GetAsyncEnumerator();
+        var first = reader.MoveNextAsync();
+        Assert.True(first.IsCompletedSuccessfully);
+        Assert.True(await first);
+        Assert.Equal(1, Assert.Single(reader.Current).Sequence);
+
+        Assert.True(queue.Enqueue(Block(2, 128 * 1024)));
+        Assert.True(queue.Enqueue(Block(3, 128 * 1024)));
+        Assert.True(queue.Enqueue(Block(4)));
+        queue.EndSegment(1);
+        Assert.True(queue.Enqueue(new(5, 2, Start.AddTicks(5), [5])));
+        queue.Complete();
+        var batches = new List<long[]>();
+        while (await reader.MoveNextAsync()) batches.Add(reader.Current.Select(b => b.Sequence).ToArray());
+        Assert.Equal(new long[][] { [2, 3], [4], [0], [5] }, batches.ToArray());
+    }
+
+    [Fact]
     public async Task BudgetIncludesBlockOverheadAndNeverEvictsOlderData()
     {
         var queue = new ReceiveQueue(2 * ReceiveQueue.BlockOverhead + 8, TimeSpan.Zero);

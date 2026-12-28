@@ -8,6 +8,7 @@ namespace MagnetometerSystem.Core.Storage;
 /// </summary>
 public interface IDataStorageService
 {
+    DateTime? GetSessionStartUtc(string sessionId) => null;
     StorageWriteStatus WriteStatus { get; }
     event Action<StorageWriteStatus>? WriteStatusChanged;
 

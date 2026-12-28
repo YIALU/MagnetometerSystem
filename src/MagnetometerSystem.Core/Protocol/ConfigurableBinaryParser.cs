@@ -133,7 +133,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
         // 剩余超过一帧说明调用方没有取数：丢弃旧数据，内存占用不超过一帧加一次收包。
         if (_ringBuffer.Count > MaxFrameLength)
         {
-            Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未成帧的数据");
+            Records.Skipped(_ringBuffer.Count, "接收缓冲区溢出，丢弃未成帧的数据", offset: ConsumedBytes);
             _ringBuffer.Skip(_ringBuffer.Count);
             RejectedFrameCount++;
             LastError = "二进制接收缓冲区溢出，已丢弃不完整帧";
@@ -147,12 +147,13 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
         // 坏候选消耗字节后继续找帧，让同一收包中的有效帧立即输出。
         while (true)
         {
+            long offset = ConsumedBytes;
             var before = _ringBuffer.Count;
             _noiseSkipped = 0;
             _rejectReason = null;
             _rejectBytes = _acceptedFrame = null;
             var parsed = _useSegments ? TryParseSegments(out reading) : TryParseLegacy(out reading);
-            if (_noiseSkipped > 0) Records.Skipped(_noiseSkipped, "未对齐帧头，丢弃");
+            if (_noiseSkipped > 0) Records.Skipped(_noiseSkipped, "未对齐帧头，丢弃", offset: offset);
             if (parsed)
             {
                 ExpectHeader();
@@ -164,7 +165,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             if (_rejectReason is not { } reason) continue;
             RejectedFrameCount++;
             LastError = $"二进制帧{reason}，已重新同步";
-            Records.Rejected(_rejectLength, reason, _rejectBytes, hex: true);
+            Records.Rejected(_rejectLength, reason, _rejectBytes, hex: true, offset: offset + _noiseSkipped);
         }
     }
 

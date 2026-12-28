@@ -47,6 +47,8 @@ public class AppSettings
     public string? DefaultIpAddress { get; set; }
     public int DefaultPort { get; set; } = 5000;
     public string DataStoragePath { get; set; } = "";
+    public bool SaveRawMessages { get; set; } = true;
+    public string RawDirectory { get; set; } = "";
     public bool AutoSaveEnabled { get; set; } = true;
     public int ChartRefreshRate { get; set; } = 30;
     public string ThemeName { get; set; } = "Default";

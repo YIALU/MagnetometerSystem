@@ -79,6 +79,8 @@ public class AppConfigService : IAppConfigService
                 "connection.defaultIpAddress",
                 "connection.defaultPort",
                 "storage.dataPath",
+                "storage.saveRawMessages",
+                "storage.rawDirectory",
                 "storage.autoSave",
                 "chart.refreshRate",
                 "ui.theme",
@@ -106,6 +108,9 @@ public class AppConfigService : IAppConfigService
 
         settings.DataStoragePath = Get<string>("storage.dataPath") ?? "";
 
+        settings.SaveRawMessages = Get<bool?>("storage.saveRawMessages") ?? true;
+        settings.RawDirectory = Get<string>("storage.rawDirectory") ?? "";
+
         var autoSave = Get<bool?>("storage.autoSave");
         if (autoSave.HasValue) settings.AutoSaveEnabled = autoSave.Value;
 
@@ -124,6 +129,8 @@ public class AppConfigService : IAppConfigService
         ("connection.defaultIpAddress", JsonSerializer.Serialize(settings.DefaultIpAddress)),
         ("connection.defaultPort", JsonSerializer.Serialize(settings.DefaultPort)),
         ("storage.dataPath", JsonSerializer.Serialize(settings.DataStoragePath)),
+        ("storage.saveRawMessages", JsonSerializer.Serialize(settings.SaveRawMessages)),
+        ("storage.rawDirectory", JsonSerializer.Serialize(settings.RawDirectory)),
         ("storage.autoSave", JsonSerializer.Serialize(settings.AutoSaveEnabled)),
         ("chart.refreshRate", JsonSerializer.Serialize(settings.ChartRefreshRate)),
         ("ui.theme", JsonSerializer.Serialize(settings.ThemeName)),

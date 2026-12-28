@@ -3,11 +3,13 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:views="clr-namespace:MagnetometerSystem.App.Views"
              xmlns:vm="clr-namespace:MagnetometerSystem.App.ViewModels"
+             xmlns:converters="clr-namespace:MagnetometerSystem.App.Converters"
              xmlns:storage="clr-namespace:MagnetometerSystem.Core.Storage;assembly=MagnetometerSystem.Core"
              xmlns:core="clr-namespace:MagnetometerSystem.Core.Models;assembly=MagnetometerSystem.Core"
              Background="{DynamicResource EnclosureBrush}">
     <!-- 数据页。DataContext = DataPageViewModel。列表模式与回放模式二选一。 -->
     <UserControl.Resources>
+        <converters:RawAttachmentConverter x:Key="RawAttachmentState"/>
         <Style x:Key="InfoLabel" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
             <Setter Property="Margin" Value="0,0,16,8"/>
@@ -32,6 +34,8 @@
                 <DockPanel>
                     <Border DockPanel.Dock="Top" Style="{StaticResource PanelHeader}">
                         <DockPanel VerticalAlignment="Center">
+                            <Button DockPanel.Dock="Right" Content="原始报文登记" Margin="4,0,0,0" Style="{StaticResource SmallGhostButton}"
+                                    ToolTip="打开原始报文位置登记目录，包括已删除会话保留的登记" Command="{Binding Sessions.OpenCatalogCommand}"/>
                             <Button DockPanel.Dock="Right" Content="刷新" Style="{StaticResource SmallGhostButton}" Command="{Binding Sessions.RefreshSessionsCommand}"/>
                             <TextBlock Style="{StaticResource PanelTitle}"><Run Text="会话 "/><Run Text="{Binding Sessions.SessionsView.Count, Mode=OneWay}" FontWeight="Normal" Foreground="{DynamicResource MutedBrush}"/></TextBlock>
                         </DockPanel>
@@ -65,7 +69,7 @@
                                                             <Binding Path="DataContext.Sessions.ActiveSessionId" RelativeSource="{RelativeSource AncestorType=UserControl}"/>
                                                         </MultiBinding>
                                                     </Border.Visibility>
-                                                    <TextBlock Text="录制中" FontSize="11"/>
+                                                    <TextBlock Text="采集中" FontSize="11"/>
                                                 </Border>
                                                 <Border Style="{StaticResource WarnBadge}" Margin="6,0,0,0"
                                                         Visibility="{Binding LegacyDataTable, Converter={StaticResource NullToCollapsed}}">
@@ -76,6 +80,14 @@
                                         </DockPanel>
                                         <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,3,0,0">
                                             <Run Text="{Binding StartedAt, Mode=OneWay, StringFormat=yyyy-MM-dd HH:mm:ss}" FontFamily="{DynamicResource MonoFont}"/><Run Text="　"/><Run Text="{Binding ReadingsText, Mode=OneWay}"/><Run Text="　"/><Run Text="{Binding ChannelCount, Mode=OneWay, StringFormat={}{0} 通道}"/>
+                                        </TextBlock>
+                                        <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,3,0,0">
+                                            <TextBlock.Text>
+                                                <MultiBinding Converter="{StaticResource RawAttachmentState}">
+                                                    <Binding Path="Id"/>
+                                                    <Binding Path="DataContext.Sessions.RawAttachments" RelativeSource="{RelativeSource AncestorType=UserControl}"/>
+                                                </MultiBinding>
+                                            </TextBlock.Text>
                                         </TextBlock>
                                         <TextBlock Text="{Binding Notes}" Foreground="{DynamicResource Ink2Brush}" FontSize="12" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"
                                                    Visibility="{Binding Notes, Converter={StaticResource NullToCollapsed}}"/>
@@ -137,6 +149,20 @@
                                     <TextBlock Grid.Row="3" Text="备注" Style="{StaticResource InfoLabel}"/>
                                     <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource InfoValue}" Text="{Binding Selected.Notes, TargetNullValue=—}"/>
                                 </Grid>
+
+                                <StackPanel Margin="0,0,0,12">
+                                    <WrapPanel>
+                                        <TextBlock Text="原始报文" VerticalAlignment="Center" Margin="0,0,12,0" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{Binding Sessions.SelectedRaw.State}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                        <Button Content="打开目录" Style="{StaticResource SmallGhostButton}" Command="{Binding Sessions.OpenAttachmentCommand}"
+                                                Visibility="{Binding Sessions.SelectedRaw.Directory, Converter={StaticResource NullToCollapsed}}"/>
+                                        <Button Content="重新定位…" Style="{StaticResource SmallGhostButton}" Margin="6,0,0,0" Command="{Binding Sessions.RelinkRawCommand}"
+                                                IsEnabled="{Binding IsSelectedActive, Converter={StaticResource InverseBool}}"/>
+                                    </WrapPanel>
+                                    <TextBlock Text="{Binding Sessions.SelectedRaw.Directory}" Foreground="{DynamicResource MutedBrush}"
+                                               Visibility="{Binding Sessions.SelectedRaw.Directory, Converter={StaticResource NullToCollapsed}}"
+                                               TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                </StackPanel>
 
                                 <!-- 采集途中调过电脑时间 -->
                                 <TextBlock x:Name="ClockJumpLine" Text="{Binding SelectedClockJumpText}" Foreground="{DynamicResource Ink2Brush}" TextWrapping="Wrap" Margin="0,0,0,12"

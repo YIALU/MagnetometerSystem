@@ -29,6 +29,8 @@ internal sealed class AcquisitionSession
     private Exception? _error;
     private string? _writeError;
 
+    public string Name { get; private set; } = "";
+    public DateTime StartedUtc { get; private set; }
     public event Action? Changed;
     public Exception? CreationFailure { get; private set; }
 
@@ -91,9 +93,11 @@ internal sealed class AcquisitionSession
         {
             if (_id != null) throw new InvalidOperationException("上一个会话尚未完成保存，请先重试存储。");
             CreationFailure = null;
-            var name = AcquisitionEngine.DefaultSessionName(config.ProtocolType, _bus.Clock.Now);
+            StartedUtc = _bus.Clock.UtcNow;
+            var name = Name = AcquisitionEngine.DefaultSessionName(config.ProtocolType, StartedUtc.ToLocalTime());
             long baseline = _storage.WriteStatus.SavedReadings;
             var id = await _storage.StartSessionAsync(name, config, _bus.AcquisitionConnectionConfig ?? new()).ConfigureAwait(false);
+            StartedUtc = _storage.GetSessionStartUtc(id) ?? StartedUtc;
             lock (_buffer)
             {
                 _id = id;

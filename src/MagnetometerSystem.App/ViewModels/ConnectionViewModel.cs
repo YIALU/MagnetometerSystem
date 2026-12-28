@@ -11,6 +11,8 @@ using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Protocol;
 using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.App.Services;
+using MagnetometerSystem.Infrastructure.Recording;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Infrastructure.Database;
 
@@ -113,8 +115,8 @@ public partial class ConnectionViewModel : ObservableObject
     [ObservableProperty]
     private bool _isConnected;
 
-    [ObservableProperty] private bool _isConnecting;
-    [ObservableProperty] private bool _isAcquiring;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(CanConfigureRaw))] private bool _isConnecting;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(CanConfigureRaw))] private bool _isAcquiring;
     [ObservableProperty] private long _receivedByteCount;
     [ObservableProperty] private long _parsedReadingCount;
     [ObservableProperty] private long _parseErrorCount;
@@ -166,8 +168,10 @@ public partial class ConnectionViewModel : ObservableObject
         AppDomain.CurrentDomain.BaseDirectory, "Protocols");
 
     public ConnectionViewModel(IConnectionFactory connectionFactory, AcquisitionEngine engine,
-        ICalibrationRepository calibrationRepository)
+        ICalibrationRepository calibrationRepository, RawRecordingCatalog? rawCatalog = null, IDialogService? dialogs = null)
     {
+        _rawCatalog = rawCatalog;
+        _rawDialogs = dialogs ?? new WpfDialogService();
         _connectionFactory = connectionFactory;
         _engine = engine;
         _calibrationRepository = calibrationRepository;
@@ -250,6 +254,9 @@ public partial class ConnectionViewModel : ObservableObject
                 await _engine.StopAsync();
                 return;
             }
+            int version = _stopVersion;
+            var raw = await PrepareRawAsync(version);
+            if (version != _stopVersion || (_rawCatalog != null && raw == null)) return;
             var config = new ConnectionConfig
             {
                 Type = SelectedConnectionType, PortName = SelectedPort, BaudRate = BaudRate,
@@ -264,7 +271,7 @@ public partial class ConnectionViewModel : ObservableObject
             StatusMessage = "正在准备采集会话...";
             Serilog.Log.Information("开始采集: {Endpoint}，协议 {Protocol}，标称采样率 {SampleRate} Hz",
                 DescribeEndpoint(config), ProtocolConfig.Name, SampleRate);
-            await _engine.StartAsync(_connectionFactory, config, ProtocolConfig, SampleRate);
+            await _engine.StartAsync(_connectionFactory, config, ProtocolConfig, SampleRate, raw);
             ShowState();
         }
         catch (Exception ex) when (stopping)
@@ -273,7 +280,7 @@ public partial class ConnectionViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            _startError = "连接失败: " + DatabaseErrorText.Describe(ex);
+            _startError = RawFailure ?? "连接失败: " + DatabaseErrorText.Describe(ex);
             ReportError(_startError);
         }
         finally { IsConnecting = false; }
@@ -293,15 +300,20 @@ public partial class ConnectionViewModel : ObservableObject
 
     public async Task StopAcquisitionAsync()
     {
+        // 退出或更新可能发生在异步磁盘检查期间。先作废本次连接请求，禁止检查完成后再打开设备。
+        _stopVersion++;
         IsConnecting = true;
-        try { await _engine.StopAsync(); }
+        try
+        {
+            await _engine.StopAsync();
+            ShowRecordingState();
+        }
         finally { IsConnecting = false; }
     }
 
-    private static string? ReceiveFailure(AcquisitionFault? fault) => fault?.Source switch
+    private string? ReceiveFailure(AcquisitionFault? fault) => fault?.Source switch
     {
-        AcquisitionFaultSource.Recording =>
-            $"原始报文写入失败，已停止接收。{fault.Location}，第 {fault.Segment} 段，第 {fault.BlockSequence} 块，字节位置 {fault.ByteOffset}。{fault.Reason}",
+        AcquisitionFaultSource.Recording => RecordingFailure(fault),
         AcquisitionFaultSource.Processing =>
             $"接收处理失败，已停止接收。第 {fault.Segment} 段，第 {fault.BlockSequence} 块。{fault.Reason}",
         AcquisitionFaultSource.ReceiveBacklog =>
@@ -311,7 +323,8 @@ public partial class ConnectionViewModel : ObservableObject
 
     private void ShowState()
     {
-        var receiveError = ReceiveFailure(_engine.ReceiveFault);
+        var receiveFault = _engine.ReceiveFault;
+        var receiveError = ReceiveFailure(receiveFault);
         bool wasAcquiring = IsAcquiring;
         // 后台可在本次刷新期间完成断开或收尾，以更晚读到的结束状态为准。
         var connected = _engine.IsConnected;
@@ -325,9 +338,12 @@ public partial class ConnectionViewModel : ObservableObject
             : IsConnected ? LinkState.Acquiring
             : disconnecting ? LinkState.Stopping : LinkState.Interrupted;
         var missing = _engine.UnacceptedBytes;
-        UnacceptedNotice = missing > 0
-            ? $" 另有 {missing:N0} 字节未形成已接纳的读数，没有保存。" : null;
-        if (receiveError != null) receiveError += UnacceptedNotice;
+        // 原始报文写入故障已有分项提示，其他停收原因也要说明未接纳字节的去向。
+        bool recordingFailed = receiveFault?.Source == AcquisitionFaultSource.Recording;
+        UnacceptedNotice = missing > 0 && (!recordingFailed || _engine.DatabaseFault != null)
+            ? DescribeUnaccepted(missing, _engine.ReceivedBytes, _engine.RawProgress) : null;
+        if (!recordingFailed && receiveError != null) receiveError += UnacceptedNotice;
+        ShowRecordingState();
         if (!IsAcquiring || IsStoppedUnsaved) FlushReceiveStatus();
         if (!IsAcquiring)
         {
@@ -386,6 +402,7 @@ public partial class ConnectionViewModel : ObservableObject
         while (ParseRecords.Count > MaxRawDataLines) ParseRecords.RemoveAt(0);
         DroppedParseRecords = snapshot.Dropped;
         ReceivedByteCount = _engine.ReceivedBytes;
+        RefreshRawProgress();
         ParsedReadingCount = _engine.SaveState.Accepted;
         ParseErrorCount = _engine.ParseErrors;
         if (_engine.LastDiagnostic is { } message && _lastDiagnostic != message)

@@ -108,6 +108,8 @@ public class AppConfigServiceTests : IAsyncLifetime
         Assert.Equal(115200, settings.DefaultBaudRate);
         Assert.Equal(5000, settings.DefaultPort);
         Assert.Equal("", settings.DataStoragePath);
+        Assert.True(settings.SaveRawMessages);
+        Assert.Empty(settings.RawDirectory);
         Assert.True(settings.AutoSaveEnabled);
         Assert.Equal(30, settings.ChartRefreshRate);
         Assert.Equal("Default", settings.ThemeName);
@@ -124,6 +126,8 @@ public class AppConfigServiceTests : IAsyncLifetime
             DefaultIpAddress = "10.0.0.1",
             DefaultPort = 8080,
             DataStoragePath = "/tmp/data",
+            SaveRawMessages = false,
+            RawDirectory = "试验报文",
             AutoSaveEnabled = false,
             ChartRefreshRate = 60,
             ThemeName = "Dark",
@@ -140,6 +144,8 @@ public class AppConfigServiceTests : IAsyncLifetime
         Assert.Equal("10.0.0.1", loaded.DefaultIpAddress);
         Assert.Equal(8080, loaded.DefaultPort);
         Assert.Equal("/tmp/data", loaded.DataStoragePath);
+        Assert.False(loaded.SaveRawMessages);
+        Assert.Equal("试验报文", loaded.RawDirectory);
         Assert.False(loaded.AutoSaveEnabled);
         Assert.Equal(60, loaded.ChartRefreshRate);
         Assert.Equal("Dark", loaded.ThemeName);

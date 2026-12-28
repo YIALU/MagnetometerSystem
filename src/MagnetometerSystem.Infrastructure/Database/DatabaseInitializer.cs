@@ -75,6 +75,7 @@ public class DatabaseInitializer
     }
 
     private readonly string? _legacyDbPath;
+    internal string? LegacyDirectory => _legacyDbPath == null ? null : Path.GetDirectoryName(Path.GetFullPath(_legacyDbPath));
 
     /// <summary>
     /// 启动时已有其他程序实例在运行（由 App 根据单实例 mutex 判断）。此时若尚未迁移，

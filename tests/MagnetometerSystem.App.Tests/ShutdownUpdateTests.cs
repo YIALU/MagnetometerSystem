@@ -1,4 +1,5 @@
 using MagnetometerSystem.Core.Acquisition;
+using MagnetometerSystem.Infrastructure.Recording;
 using System.IO;
 using System.Text;
 using System.Windows;
@@ -18,7 +19,7 @@ using AppSettings = MagnetometerSystem.Infrastructure.Configuration.AppSettings;
 
 namespace MagnetometerSystem.App.Tests;
 
-public class ShutdownUpdateTests
+public partial class ShutdownUpdateTests
 {
     [Fact]
     public Task AConnectionReportsOnlyItsActualDisconnection() => WpfTestHost.RunAsync(async () =>
@@ -510,6 +511,7 @@ public class ShutdownUpdateTests
     private sealed class Fixture : IAsyncDisposable
     {
         public required DatabaseInitializer Database { get; init; }
+        public required AcquisitionEngine Engine { get; init; }
         public required DataBus Bus { get; init; }
         public required MainViewModel Main { get; init; }
         public required MainWindow Window { get; init; }
@@ -523,9 +525,15 @@ public class ShutdownUpdateTests
         public string Status => ((TextBlock)Dialog.FindName("StatusText")).Text;
         public void ClickUpdate() => ((Button)Dialog.FindName("UpdateButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
-        public static async Task<Fixture> CreateAsync(TimeProvider? clock = null)
+        public static async Task<Fixture> CreateAsync(TimeProvider? clock = null, bool raw = false,
+            FakeDialogService? dialogs = null, Func<string, RawVolume>? inspect = null)
         {
             string path = Path.Combine(Path.GetTempPath(), $"shutdown_{Guid.NewGuid():N}.db");
+            if (raw)
+            {
+                Directory.CreateDirectory(path);
+                path = Path.Combine(path, "recording.db");
+            }
             var database = new DatabaseInitializer(path);
             await database.InitializeAsync();
             var bus = new DataBus();
@@ -536,8 +544,10 @@ public class ShutdownUpdateTests
             var updates = new RecordingUpdateService();
             var connection = new TestConnection();
             var engine = new AcquisitionEngine(bus, storage, clock);
-            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles);
-            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles);
+            if (raw) dialogs ??= new FakeDialogService { ConfirmAnswer = true };
+            var catalog = raw ? new RawRecordingCatalog(database) { Inspect = inspect ?? RawVolume.Inspect } : null;
+            var connectionVm = new ConnectionViewModel(new TestConnectionFactory(connection), engine, profiles, catalog, dialogs);
+            var sessions = new SessionListViewModel(storage, new CsvExporter(storage), engine, corrector, profiles, dialogs, catalog);
             var chart = new RealtimeChartViewModel(bus, new MagnetometerSystem.Infrastructure.Services.UserPreferencesService(database));
             var history = new HistoryPlaybackViewModel(storage, bus, corrector, profiles);
             var ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), profiles, bus, storage);
@@ -554,7 +564,7 @@ public class ShutdownUpdateTests
             });
             return new Fixture
             {
-                Database = database, Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
+                Database = database, Engine = engine, Bus = bus, Main = main, Window = window, Dialog = dialog, Storage = storage,
                 Connection = connection, Settings = settings, Updates = updates, DatabasePath = path,
                 PreviousMainWindow = previous,
             };
@@ -577,6 +587,8 @@ public class ShutdownUpdateTests
             Storage.Dispose();
             SqliteConnection.ClearAllPools();
             foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(DatabasePath + suffix);
+            if (Path.GetFileName(DatabasePath) == "recording.db")
+                Directory.Delete(Path.GetDirectoryName(DatabasePath)!, recursive: true);
         }
     }
 

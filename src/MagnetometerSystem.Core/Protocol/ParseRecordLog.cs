@@ -58,6 +58,10 @@ public sealed class ParseRecordLog(int capacity = ParseRecordLog.DefaultCapacity
     private string _runDetail = "";
     private string? _runPreview;
 
+    // 文件索引需要合并前的候选范围。拒收长度可能大于重新同步实际跳过的长度。
+    internal Action<ParseOutcome, long, int, string>? OnDiscard { get; set; }
+    internal int AcceptedLength { get; private set; }
+
     public int Capacity { get; } = Math.Max(1, capacity);
 
     /// <summary>因调用方未及时 Drain 而丢弃的记录数。</summary>
@@ -66,6 +70,7 @@ public sealed class ParseRecordLog(int capacity = ParseRecordLog.DefaultCapacity
     /// <summary>一帧通过。只在一段的第一帧生成预览。</summary>
     public void Accepted(int bytes, int channels, ReadOnlySpan<byte> frame, bool hex, string? note = null)
     {
+        AcceptedLength = bytes;
         var detail = note is null ? $"{channels} 通道" : $"{channels} 通道 · {note}";
         if (_runOpen && _runOutcome == ParseOutcome.Accepted && _runDetail == detail)
         {
@@ -78,17 +83,19 @@ public sealed class ParseRecordLog(int capacity = ParseRecordLog.DefaultCapacity
     }
 
     /// <summary>一个候选帧被拒绝。<paramref name="bytes"/> 是候选帧长度（可能大于实际丢弃的字节数）。</summary>
-    public void Rejected(int bytes, string reason, ReadOnlySpan<byte> candidate, bool hex)
+    public void Rejected(int bytes, string reason, ReadOnlySpan<byte> candidate, bool hex, long offset = 0)
     {
+        OnDiscard?.Invoke(ParseOutcome.Rejected, offset, bytes, reason);
         CloseRun();
         var now = DateTime.Now;
         Add(new ParseRecord(ParseOutcome.Rejected, now, now, 1, bytes, reason, Preview(candidate, hex)));
     }
 
     /// <summary>丢弃不属于任何帧的字节；说明相同的连续丢弃合并为一条。</summary>
-    public void Skipped(int bytes, string detail)
+    public void Skipped(int bytes, string detail, long offset = 0)
     {
         if (bytes <= 0) return;
+        OnDiscard?.Invoke(ParseOutcome.Skipped, offset, bytes, detail);
         if (_runOpen && _runOutcome == ParseOutcome.Skipped && _runDetail == detail)
         {
             _runBytes += bytes;
