@@ -227,6 +227,7 @@ public sealed partial class RawFileRecorder : IRawRecording
 
     private void CheckSpace()
     {
+        if (_writerTimedOut) return;
         // 同时最多一个查询。移动盘查询慢或暂时失败时，不能阻止主路径继续写入。
         var elapsed = Stopwatch.GetElapsedTime(_lastCheck);
         if (_spaceQuery == null)
@@ -285,8 +286,10 @@ public sealed partial class RawFileRecorder : IRawRecording
         _rx?.Flush(true);
         WriteRow(new(BlockKind.Checkpoint, Progress.LastSequence, Progress.Segment, Progress.SegmentBytes));
         _blocks.Flush(true);
-        if (!_writerTimedOut) _progress = Progress with { Flushed = Progress.Written, FlushedSequence = Progress.LastSequence };
         _flushing = false;
+        // 超时后会话已经隔离。迟到的检查点不能再改变已报告的刷盘位置或文件大小。
+        if (_writerTimedOut) return;
+        _progress = Progress with { Flushed = Progress.Written, FlushedSequence = Progress.LastSequence };
         RefreshSize();
     }
 

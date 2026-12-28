@@ -39,6 +39,37 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 
 测试数据库、导出文件、监听端口必须由测试独立创建并清理。使用 loopback 地址与动态端口，避免依赖特定外部设备、固定机器路径或用户正在使用的数据库。保存 TRX、覆盖率报告和失败日志；记录实际提交、配置和环境。
 
+## 整体验收
+
+v0.7.3 对应 [Issue #60 第 4 步](https://github.com/YIALU/MagnetometerSystem/issues/60)。下表给出可复现的检查点。运行结果按提交分别记录在 PR 及 Windows CI 的 `windows-test-results` 中。表中的 `I` 是 `tests/MagnetometerSystem.Infrastructure.Tests`，`A` 是 `tests/MagnetometerSystem.App.Tests`。文件名省略 `.cs`。缩写 `H` 指 I 下的 `HeadlessAcquisitionTests`，`W` 指 A 下的 `ShutdownUpdateTests`，点号后的部分是分文件名。
+
+| 验收项 | 文件和测试方法 | 核对结果的依据 |
+| --- | --- | --- |
+| ① 引擎独立 | H.Recording 的 `DatabaseFailureDrainsFileOnceAndRetryLeavesItUntouched`，W.LiveDisplay 的 `DisplayChangesAndFragmentedAckAreIndependentOfRawWrites` | 无 WPF 跑完 TCP、记录、解析、SQLite、重试和停止。另用真实主窗口切页、折叠、暂停、切换 HEX、滤波、触发改正失败和发送命令。 |
+| ② 顺序与计数 | H.Order 的 `OnlyWrittenBlocksReachFeedAndFlushIsIndependent`、`SqliteWriteLockSeparatesAcceptedFromCommittedWhileRecording` | 分别暂停原文追加与块索引写入，观察解析器实际入口。锁库期间接纳 3 条、已提交 1 条、待写 2 条。核对文件字节和数据库条数两组计数。 |
+| ③ 逐字节比对 | H.Acceptance 的 `AsciiDeliveryPreservesEverySegmentAndTrailingPartial`，H.Recording 的 `SingleBytesRandomSplitsAndStickyFramesPreserveBinaryNoise` | 单字节、固定种子分包和一次多帧投送。逐段比对 ASCII、CRLF、二进制、00 FF、应答、坏校验和半帧。TCP 对端写入次数和接收端回调次数可以不同。 |
+| ④ 原文独立于配置 | H.Recording 的 `RxIsIdenticalWithDifferentFrozenScales`，H.Acceptance 的 `ByteOrderAndChannelOrderChangeValuesButNeverWireBytes` | 同一行 14 B 得到 100、10、8，反复还原和错误分隔符拒收后逐字节比对。另用非对称二进制数验证端序、名称、单位和映射。 |
+| ⑤ 错误协议可恢复 | H.Acceptance 的 `WrongLiveProtocolCanBeCorrectedWithoutChangingTheSession` | 由错误倍率或全拒收的实采目录重算，正确协议得到两行 100、2、3，缺列行可定位。核对原会话、目录和另存 CSV。 |
+| ⑥ 首尾及重连 | W.Acceptance 的 `LastTcpByteInFlightReachesDiskBeforeWindowExitOrConcurrentStops`，H.Recording 的 `SlowParserDoesNotBlockFileOrJoinFramesAcrossTcpReconnect`，H.Acceptance 的 `CtmbsAcrossUtcMidnightUsesCapturedReceiptThroughCsv` | 接通即发、断线不拼帧、末字节回调未返回时停止或退出、再开会话不覆盖。跨日按接收 UTC 推算设备日期并核对 CSV。 |
+| ⑦ 独立性 | W.LiveDisplay 的 `DisplayChangesAndFragmentedAckAreIndependentOfRawWrites`，I/OfflineRestoreTests.Replay 的 `SameFileNewMappingsAndAllRejectedNeverTouchSource` | 开关记录时核对 TX、分片 ACK、实时事件、数据库表结构及读数内容。写入阻塞时已交付的应答仍能识别。重解析不写源。 |
+| ⑧ 故障与恢复 | I/RawRecordingFileTests 的 `PreflightRefusesAnExistingDirectoryWithoutCreatePermission`、`InterruptedWriteCanOnlyExportTheIndexedLine`、`TimedOutCheckpointCannotChangeTheClosedSessionWhenItFinallyReturns`，H.Backlog 的 `FullQueueBehindRealFileWriterPreservesExactlyTheDeliveredPrefix`，H.Recording 的 `DiskQuotaOnRxFramesAndSqliteIsRetriedWithoutDuplicates`，I/OfflineRestoreTests 的 `OnlyVerifiedPrefixIsRecoverable` | 预检拒绝、短写、容量耗尽、积压等待与超时、强杀、索引截断、迟到刷盘。连同①②核实未接纳范围、文件完整性与数据库重试。无索引尾部只看原文。 |
+| ⑨ 多任务隔离 | H.Acceptance 的 `LiveCommitOverlapsHistoricalCorrectionPagingExportAndRestore`，W.History 的 `HistoryJobsCannotReplayIntoLiveDataAndPlaybackAfterStopOnlyDisplays`、`ReconnectAndUnsavedTailBothExcludePlayAndSeekUntilRetry` | 用分页、导出、离线重算信号和库中未发布的改正版本证明重叠。检查历史原值、两版改正、通道单位及实时新增量。重连和待重试时拦截播放与定位，结束后只送显示流。 |
+| ⑩ 性能与设备 | H.Throughput 的 `PacedSimulatedThroughput`、`PacedTcpThroughput`，可选串口测试见下表 | 同一组递增帧，开关记录各跑 100 与 1,000 条/秒。按序核对全部接纳和提交值，开启时还核对每个字节。 |
+
+用例共用 I/`RecordingAcceptance.cs` 按发送端样本核对段、块序、接收与刷盘计数、原始读数和 SQLite。I/`ConcurrentHistory.cs` 建立 6,001 条历史数据并核对三份 CSV。WPF 用例由 STA 测试宿主驱动，不能代替人工看图和现场操作。
+
+| 项目 | 可控模拟 | 真实 TCP 回环 | 虚拟串口 | 实体串口与仪器 |
+| --- | --- | --- | --- | --- |
+| 输入 | 每次回调 1 B 或每块 10 帧 | 独立套接字，对端每次写一帧 | 互连端口，需指定收发端 | 单列物理适配器回灌和仪器自然输出 |
+| 证据 | CI 的 `source=byte`、`source=batch` | CI 的 `source=tcp` 及以上断线测试 | 本版待验，`OptionalSerialLoopbackTests` 和 `OptionalSerialChainTests` | 本版待验，需驱动、线速、设备和独立参考记录 |
+
+**性能读法**　每帧 14 B，预热 1 条，按目标节奏发送 5 秒。TRX 的 `RAW-BENCH` 给出预热后的实际回调数、字节/秒、接纳和提交条/秒（含停止耗时）、进程 CPU（100% 为一核）、工作集和托管内存、待写字节与条数采样峰值、原文及两种索引大小和收尾毫秒数。文件大小包含预热帧。关闭时待写报文字节记 0。采样可能错过瞬时峰值。固定机器长测交替开关、每种至少三次，报告中位和最慢值，检查是否持续积压。
+
+**现场确认单**　沿用有版本、环境和输入记录的实机回执，缺项单独补验。
+
+1. 按[串口与设备验收](#可选串口与设备验收)配置收发端。用物理适配器回灌同一输入，再用真实仪器检查首尾、持续小块、USB 拔插重开、获准查询的实际发送和应答。用独立抓取或设备计数对账。115200 8N1 理论上限约 11,520 B/s，14 B × 1,000 条/秒须提高线速或降低频率。
+2. Windows 专用测试卷验证写满和释放空间后重试、拔盘或网络中断、最小化后单次提示音和通知。按使用环境核对 FAT32 单文件上限、OneDrive 桌面另存、跨日异机还原、安装更新卸载保留报文。强杀测试不能证明掉电后设备缓存已落盘。
+
 ## 当前证据与缺口
 
 ### v0.7.2 离线还原与异常恢复
@@ -54,7 +85,7 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 - `HeadlessAcquisitionTests.Recording.cs` 以真实文件、临时 SQLite 与真实 TCP 对端核对 RX、段界、CRC32、时钟跳变、接受和拒收范围、零有效帧及 TX 隔离。阻塞普通订阅者时，后续段仍能先写完。SQLite 插入触发器制造事务失败，重试前后逐字节核对目录内容。
 - `PacedTcpThroughput` 在 Windows 独占测试集合中运行 100 和 1000 条/秒、开关两种模式。每组预热 1 条，发送 5 秒，每条 14 字节。TRX 中的 `RAW-BENCH` 含实际吞吐、测试进程 CPU（单核 100%）、工作集和待写峰值采样、文件大小与停止耗时。TCP 可能合包，不能把每秒读数当成每秒回调数。
 - `RawRecordingFileTests` 核对目录搬迁、同名段独占、检查点及索引长度。独立测试宿主在第二块原文刚写入时被终止，第一块的检查点和未完成清单必须保留。`ShutdownUpdateTests.Recording.cs` 通过真实 WPF 主窗口检查故障横幅、单次提醒、数据库重试提示、删除提示、预检期间退出和停止时写入失败。
-- 限额写入器在真实原文和帧索引上制造短写，SQLite 自增号达到上限产生真实 SQLITE_FULL。验证两者同时失败、帧索引只写半行、读数提交成功但索引仍失败、重试及首错保留。Windows 使用真实文件锁验证清单替换、退出和索引补写。另测空间分级与恢复、CRC 不符、迁移后查找、超时隔离后立即开始新会话。用模拟余量判断阈值，未占满 CI 机器磁盘。另在 Windows 实机用专用测试卷核对真实写满、拔盘、FAT32 单文件限制、网络盘中断、后台通知及提示音。用独立临时目录核对安装、覆盖更新和卸载两种选择都保留报文与登记，详见[发布流程](发布流程.md)。人工强制结束进程后只保留现场，离线恢复见 v0.7.2 验收项。
+- 限额写入器在真实原文和帧索引上制造短写，SQLite 自增号达到上限产生真实 SQLITE_FULL。验证两者同时失败、帧索引只写半行、读数提交成功但索引仍失败、重试及首错保留。Windows 使用真实文件锁验证清单替换、退出和索引补写。另测空间分级与恢复、CRC 不符、迁移后查找、超时隔离后立即开始新会话。用模拟余量判断阈值，未占满 CI 机器磁盘。待在 Windows 实机用专用测试卷核对真实写满、拔盘、FAT32 单文件限制、网络盘中断、后台通知及提示音。用独立临时目录核对安装、覆盖更新和卸载两种选择都保留报文与登记，详见[发布流程](发布流程.md)。人工强制结束进程后只保留现场，离线恢复见 v0.7.2 验收项。
 
 ### v0.7.0 采集引擎
 
@@ -82,7 +113,7 @@ dotnet test MagnetometerSystem.sln -c Debug --collect:"XPlat Code Coverage" --re
 - `SimulatorScriptTests`：运行 `tools/serial_simulator` 的 Python 测试（替身串口），核对正常结束和各种串口异常的退出码；没有 Python 时跳过。
 - `AnalysisPerformanceTests`：只在设置 `MAGNETOMETER_TEST_PERF=1` 时运行，生成约百万条读数的临时库并记录分析耗时与内存（结果见下方记录），默认跳过。
 
-这些条目表示测试代码的覆盖范围。最近一次完整运行结果见下面的日期记录；实体串口、真实设备 ACK/执行结果与长时间稳定性，在没有对应运行记录时一律视为未验证。
+这些条目表示测试代码的覆盖范围。下方日期记录仅对应当时版本，本次记录见对应提交的 CI 和 PR；实体串口、真实设备 ACK/执行结果与长时间稳定性，在没有对应运行记录时一律视为未验证。
 
 历史 `archive/18-TASK-TESTS-单元测试与集成测试.md` 中的“零测试”“目标覆盖率 ≥ 80%”是早期规划，不能用作当前测试结论。
 

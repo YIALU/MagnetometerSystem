@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO.Hashing;
 using System.Net;
 using System.Text.Json;
@@ -9,6 +8,7 @@ using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Offline;
 using MagnetometerSystem.Infrastructure.Database;
 using MagnetometerSystem.Infrastructure.Recording;
+using MagnetometerSystem.Tests;
 using Xunit.Abstractions;
 
 namespace MagnetometerSystem.Infrastructure.Tests;
@@ -81,6 +81,22 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         Assert.Equal(scale, snapshot!.FieldMappings[0].Scale);
         Assert.Equal(14, Assert.Single(Frames(file.Location, session.Id)).Length);
         Assert.Equal(14, Blocks(file.Location, session.Id).Sum(b => b.Count));
+        var before = RecordingAcceptance.Snapshot(file.Location);
+        var reader = new RawRecordingReader(file.Location);
+        foreach (var (factor, shift, value) in new[] { (1d, 0d, 100d), (0.1, 0, 10), (0.1, -2, 8) })
+        {
+            var edited = reader.ReadProtocol()!;
+            edited.FieldMappings[0].Scale = factor;
+            edited.FieldMappings[0].Offset = shift;
+            Assert.Equal(value, Assert.Single(OfflineRestoreEngine.Restore(reader, edited).Rows).Values[0]);
+            RecordingAcceptance.Unchanged(file.Location, before);
+        }
+        var wrong = reader.ReadProtocol()!;
+        wrong.AsciiDelimiter = ";";
+        Assert.Equal(1, OfflineRestoreEngine.Restore(reader, wrong).Rejected);
+        RecordingAcceptance.Unchanged(file.Location, before);
+        Assert.Equal(x, Assert.Single(OfflineRestoreEngine.Restore(reader, reader.ReadProtocol()!).Rows).Values[0]);
+        RecordingAcceptance.Unchanged(file.Location, before);
         Assert.Matches(@"^\d{8}-\d{6}_" + session.Id, Path.GetFileName(file.Location));
         var path = Path.Combine(Catalog.CatalogDirectory, session.Id + ".json");
         var item = JsonSerializer.Deserialize<RawAttachment>(File.ReadAllText(path))!;
@@ -322,6 +338,11 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         Assert.False(file.Progress.Complete);
         Assert.Equal(operation is "frames" or "index" ? 12 : 6, file.Progress.Flushed);
         Assert.NotEqual("完整", Catalog.Lookup(Assert.Single(await _storage.GetSessionsAsync()).Id).State);
+        var report = new RawRecordingReader(file.Location).Scan();
+        Assert.False(report.Complete);
+        Assert.Equal(operation is "rx" or "index" ? 6 : 12, report.VerifiedBytes);
+        Assert.Equal(operation == "index" ? 6 : 0, report.UnindexedBytes);
+        Assert.Equal(operation == "rx" ? 6 : 0, report.MissingBytes);
     }
 
     [Fact]
@@ -521,6 +542,12 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         Assert.Equal(indexStillFull, file.Progress.FrameIndexPending);
         if (!indexStillFull)
             Assert.Equal(new long[] { 1, 2 }, Frames(file.Location, id).Select(row => row.Ordinal));
+        var reader = new RawRecordingReader(file.Location);
+        var replay = OfflineRestoreEngine.Restore(reader, reader.ReadProtocol()!);
+        Assert.False(replay.Report.Complete);
+        Assert.Equal(12, replay.Report.VerifiedBytes);
+        Assert.Equal(6, replay.Report.MissingBytes);
+        Assert.Equal(2, replay.Valid);
 
         static void WriteWithinLimit(FileStream stream, ReadOnlyMemory<byte> data, long limit)
         {
@@ -577,47 +604,4 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         foreach (var (path, before) in contents) Assert.Equal(before, File.ReadAllBytes(path));
     }
 
-    [Theory]
-    [InlineData(100, false)]
-    [InlineData(100, true)]
-    [InlineData(1000, false)]
-    [InlineData(1000, true)]
-    public async Task PacedTcpThroughput(int rate, bool enabled)
-    {
-        var file = Catalog.Create(enabled: enabled);
-        byte[] line = "00100.00,2,3\r\n"u8.ToArray();
-        using var peer = await StartAsync(line, recorder: file);
-        await WaitUntilAsync(() => Engine.SaveState.Accepted == 1);
-        using var process = Process.GetCurrentProcess();
-        var cpu = process.TotalProcessorTime;
-        long peakRx = 0, peakRows = 0, peakRam = 0;
-        var clock = Stopwatch.StartNew();
-        const int seconds = 5;
-        int count = rate * seconds;
-        for (int sent = 1; sent <= count;)
-        {
-            int due = Math.Min(count, (int)(clock.Elapsed.TotalSeconds * rate));
-            if (due < sent) { await Task.Delay(1); continue; }
-            while (sent <= due) { await peer.GetStream().WriteAsync(line); sent++; }
-            peakRx = Math.Max(peakRx, enabled ? Engine.ReceivedBytes - file.Progress.Written : 0);
-            peakRows = Math.Max(peakRows, Engine.SaveState.Pending);
-            peakRam = Math.Max(peakRam, Environment.WorkingSet);
-        }
-        await WaitForBytesAsync((count + 1) * line.Length);
-        var stop = Stopwatch.StartNew();
-        await Engine.StopAsync().WaitAsync(Limit);
-        stop.Stop();
-        var elapsed = clock.Elapsed.TotalSeconds;
-        double cpuPercent = (process.TotalProcessorTime - cpu).TotalSeconds / elapsed * 100;
-        Assert.Equal(count + 1, Engine.SaveState.Saved);
-        Assert.Null(Engine.ReceiveFault);
-        Assert.Equal(enabled, file.Progress.Complete);
-        Assert.Equal(enabled ? (count + 1) * line.Length : 0, file.Progress.Flushed);
-        var session = Assert.Single(await _storage.GetSessionsAsync());
-        Assert.Equal(enabled ? "完整" : "未开启", Catalog.Lookup(session.Id).State);
-        output.WriteLine($"RAW-BENCH rate={rate} enabled={enabled} received={count + 1} rows/s={count / elapsed:F1} " +
-            $"cpuOneCore={cpuPercent:F1}% peakPendingBytes={peakRx} peakPendingRows={peakRows} " +
-            $"peakRssMiB={peakRam / 1048576.0:F1} stopMs={stop.Elapsed.TotalMilliseconds:F1} " +
-            $"fileBytes={(enabled ? Directory.GetFiles(file.Location).Sum(path => new FileInfo(path).Length) : 0)}");
-    }
 }
