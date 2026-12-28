@@ -169,7 +169,7 @@
                                 </Grid>
 
                                 <StackPanel Margin="0,0,0,12">
-                                    <WrapPanel>
+                                    <WrapPanel IsEnabled="{Binding IsSelectedUsable}">
                                         <TextBlock Text="原始报文" VerticalAlignment="Center" Margin="0,0,12,0" FontWeight="SemiBold"/>
                                         <TextBlock Text="{Binding Sessions.SelectedRaw.DisplayState}" VerticalAlignment="Center" Margin="0,0,12,0"/>
                                         <Button Content="离线还原" Style="{StaticResource SmallGhostButton}" Margin="0,0,6,0" Click="OpenSelected"

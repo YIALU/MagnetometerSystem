@@ -24,8 +24,9 @@ public partial class DataPageView : UserControl
 
     private async void OpenSelected(object sender, RoutedEventArgs e)
     {
-        if (Sessions?.SelectedRaw is { Directory: { } directory } item)
-            await OfflineRestoreWindow.OpenAsync(Window.GetWindow(this), directory, item.Id, Sessions.BusyRecordingId);
+        if (DataContext is DataPageViewModel { IsSelectedUsable: true, IsSelectedActive: false } page &&
+            page.Sessions.SelectedRaw is { Directory: { } directory } item)
+            await OfflineRestoreWindow.OpenAsync(Window.GetWindow(this), directory, item.Id, page.Sessions.BusyRecordingId);
     }
 
     private HistoryPlaybackViewModel? Playback => (DataContext as DataPageViewModel)?.Playback;
