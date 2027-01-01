@@ -168,6 +168,7 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
             RawFrameKind.Accepted, RawFrameKind.Partial }, Frames(file.Location, session.Id).Select(f => f.Kind));
         var last = Frames(file.Location, session.Id)[4];
         Assert.Equal(new RawFrame(RawFrameKind.Accepted, 2, 8, 6, 2, ""), last);
+        Assert.Equal(new long[] { 0, first.Length + last.Offset }, _accepted.Select(r => r.ReceiveOffset));
         var source = new RawRecordingReader(file.Location);
         var replay = OfflineRestoreEngine.Restore(source, source.ReadProtocol()!);
         Assert.True(replay.Report.Complete);
@@ -201,6 +202,7 @@ public sealed partial class HeadlessAcquisitionTests(ITestOutputHelper output)
         var good = frames.Where(f => f.Kind == RawFrameKind.Accepted).ToArray();
         Assert.Equal(2, good.Length);
         Assert.Equal(2, session.TotalReadings);
+        Assert.Equal(good.Select(f => f.Offset), _accepted.Select(r => r.ReceiveOffset));
         for (int n = 0; n < good.Length; n++)
         {
             Assert.Equal(n + 1, good[n].Ordinal);

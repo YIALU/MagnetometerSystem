@@ -1,0 +1,165 @@
+<UserControl x:Class="MagnetometerSystem.App.Views.DualProbeResultView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:plot="clr-namespace:ScottPlot.WPF;assembly=ScottPlot.WPF">
+    <UserControl.Resources>
+        <Style x:Key="Verdict" TargetType="Border" BasedOn="{StaticResource WarnCallout}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding JointResult.BatchPassed}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource OkSoftBrush}"/>
+                    <Setter Property="TextElement.Foreground" Value="{DynamicResource OkBrush}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="TableCell" TargetType="TextBlock">
+            <Setter Property="Margin" Value="4,3"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel Margin="0,4,0,16">
+        <Border Style="{StaticResource Verdict}" Margin="0,0,0,8">
+            <WrapPanel>
+                <TextBlock Text="{Binding JointVerdict}" FontWeight="SemiBold" Margin="0,0,18,0"/>
+                <TextBlock Text="{Binding JointReference}"/>
+            </WrapPanel>
+        </Border>
+        <TextBlock Text="{Binding JointResult.PointNumberNotice}" TextWrapping="Wrap" Margin="0,0,0,8"
+                   Foreground="{DynamicResource WarnBrush}" FontWeight="SemiBold"
+                   Visibility="{Binding JointResult.PointNumberNotice, Converter={StaticResource NullToCollapsed}}"/>
+        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,0,0,8"
+                   Text="两路先各自做内参校正，再将探头 2 对齐到探头 1。下表和曲线单位均为 nT。按原点号升序展示，保留原编号。全点按可计算的值统计，缺测或被排除的点均须复测。全批通过要求所有姿态有效且对齐后最大矢量差严格小于 40 nT。"/>
+        <StackPanel Visibility="{Binding JointResult.Success, Converter={StaticResource BoolToVis}}">
+            <UniformGrid Columns="2" Margin="0,0,0,8">
+                <UniformGrid Columns="5" VerticalAlignment="Top" Margin="0,0,10,0">
+                    <UniformGrid.Resources>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource TableCell}"/>
+                    </UniformGrid.Resources>
+                    <TextBlock Text="总场 σ" FontWeight="SemiBold"/>
+                    <TextBlock Text="原始 · 全点" FontWeight="SemiBold"/>
+                    <TextBlock Text="原始 · 有效" FontWeight="SemiBold"/>
+                    <TextBlock Text="内参后 · 全点" FontWeight="SemiBold"/>
+                    <TextBlock Text="内参后 · 有效" FontWeight="SemiBold"/>
+                    <TextBlock Text="探头 1"/>
+                    <TextBlock Text="{Binding JointResult.FirstSigma.RawAll, StringFormat=G6}"/>
+                    <TextBlock Text="{Binding JointResult.FirstSigma.RawValid, StringFormat=G6}"/>
+                    <TextBlock Text="{Binding JointResult.FirstSigma.CorrectedAll, StringFormat=G6}"/>
+                    <TextBlock Text="{Binding JointResult.FirstSigma.CorrectedValid, StringFormat=G6}"/>
+                    <TextBlock Text="探头 2"/>
+                    <TextBlock Text="{Binding JointResult.SecondSigma.RawAll, StringFormat=G6}"/>
+                    <TextBlock Text="{Binding JointResult.SecondSigma.RawValid, StringFormat=G6}"/>
+                    <TextBlock Text="{Binding JointResult.SecondSigma.CorrectedAll, StringFormat=G6}"/>
+                    <TextBlock Text="{Binding JointResult.SecondSigma.CorrectedValid, StringFormat=G6}"/>
+                </UniformGrid>
+                <UniformGrid Columns="5" VerticalAlignment="Top">
+                    <UniformGrid.Resources>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource TableCell}"/>
+                    </UniformGrid.Resources>
+                    <TextBlock Text="矢量差模" FontWeight="SemiBold"/>
+                    <TextBlock Text="均值" FontWeight="SemiBold"/>
+                    <TextBlock Text="最大" FontWeight="SemiBold"/>
+                    <TextBlock Text="超限" FontWeight="SemiBold"/>
+                    <TextBlock Text="可比对数" FontWeight="SemiBold"/>
+                    <TextBlock Text="对齐前 · 全点"/>
+                    <TextBlock Text="{Binding JointResult.BeforeAll.Mean, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.BeforeAll.Maximum, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.BeforeAll.Exceeded, StringFormat=N0}"/>
+                    <TextBlock Text="{Binding JointResult.BeforeAll.Count, StringFormat=N0}"/>
+                    <TextBlock Text="对齐前 · 有效"/>
+                    <TextBlock Text="{Binding JointResult.BeforeValid.Mean, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.BeforeValid.Maximum, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.BeforeValid.Exceeded, StringFormat=N0}"/>
+                    <TextBlock Text="{Binding JointResult.BeforeValid.Count, StringFormat=N0}"/>
+                    <TextBlock Text="对齐后 · 全点"/>
+                    <TextBlock Text="{Binding JointResult.AfterAll.Mean, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.AfterAll.Maximum, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.AfterAll.Exceeded, StringFormat=N0}"/>
+                    <TextBlock Text="{Binding JointResult.AfterAll.Count, StringFormat=N0}"/>
+                    <TextBlock Text="对齐后 · 有效"/>
+                    <TextBlock Text="{Binding JointResult.AfterValid.Mean, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.AfterValid.Maximum, StringFormat=G7}"/>
+                    <TextBlock Text="{Binding JointResult.AfterValid.Exceeded, StringFormat=N0}"/>
+                    <TextBlock Text="{Binding JointResult.AfterValid.Count, StringFormat=N0}"/>
+                </UniformGrid>
+            </UniformGrid>
+            <WrapPanel Margin="0,0,0,6">
+                <ComboBox x:Name="PlotKind" SelectedIndex="0" Width="196" SelectionChanged="OnPlotKindChanged">
+                    <ComboBoxItem Content="总场 · 原始与内参后"/>
+                    <ComboBoxItem Content="矢量差模 · 对齐前后"/>
+                    <ComboBoxItem Content="三轴差 · 对齐前后"/>
+                    <ComboBoxItem Content="探头 2 总场 · 对齐前后"/>
+                </ComboBox>
+                <CheckBox x:Name="OnlyValid" Content="曲线只看有效点" Click="OnScopeChanged" VerticalAlignment="Center" Margin="14,0"/>
+                <TextBlock Style="{StaticResource Hint}" VerticalAlignment="Center" Text="红点标记异常，竖线定位所选点。左右纵轴独立缩放。"/>
+            </WrapPanel>
+            <UniformGrid Columns="2" Height="224">
+                <DockPanel Margin="0,0,5,0">
+                    <TextBlock x:Name="BeforeTitle" DockPanel.Dock="Top" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <plot:WpfPlot x:Name="BeforeChart"/>
+                </DockPanel>
+                <DockPanel Margin="5,0,0,0">
+                    <TextBlock x:Name="AfterTitle" DockPanel.Dock="Top" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <plot:WpfPlot x:Name="AfterChart"/>
+                </DockPanel>
+            </UniformGrid>
+        </StackPanel>
+        <DockPanel Margin="0,10,0,6">
+            <Button DockPanel.Dock="Right" Content="重采所选姿态" Style="{StaticResource PrimaryButton}" Margin="8,0,0,0"
+                    Visibility="{Binding ManualJointResult, Converter={StaticResource BoolToVis}}" Command="{Binding RetakePointCommand}"/>
+            <Button DockPanel.Dock="Right" x:Name="NextIssue" Content="下一异常点" Style="{StaticResource SmallButton}" Click="OnNextIssue"/>
+            <TextBlock VerticalAlignment="Center" FontWeight="SemiBold" TextWrapping="Wrap" Text="逐点差值（探头 1 − 探头 2） · 前 / 后指刚体对齐前 / 后"/>
+        </DockPanel>
+        <DataGrid x:Name="PointTable" ItemsSource="{Binding JointResult.Points}" SelectedItem="{Binding SelectedJointPoint, Mode=TwoWay}"
+                  Height="206" RowHeight="42" IsReadOnly="True" SelectionMode="Single" CanUserAddRows="False" AutoGenerateColumns="False"
+                  FrozenColumnCount="2" EnableRowVirtualization="True" SelectionChanged="OnPointChanged">
+            <DataGrid.RowStyle>
+                <Style TargetType="DataGridRow">
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsAbnormal}" Value="True">
+                            <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </DataGrid.RowStyle>
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="点号" Binding="{Binding Number}" Width="56"/>
+                <DataGridTextColumn Header="异常原因" Binding="{Binding Reason}" Width="204">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="TextWrapping" Value="Wrap"/>
+                            <Setter Property="ToolTip" Value="{Binding Reason}"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+                <DataGridTextColumn Header="后 |Δ|" Binding="{Binding After.Magnitude, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="后 ΔX" Binding="{Binding After.X, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="后 ΔY" Binding="{Binding After.Y, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="后 ΔZ" Binding="{Binding After.Z, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="前 |Δ|" Binding="{Binding Before.Magnitude, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="前 ΔX" Binding="{Binding Before.X, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="前 ΔY" Binding="{Binding Before.Y, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="前 ΔZ" Binding="{Binding Before.Z, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="原始 1" Binding="{Binding RawFirst, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="原始 2" Binding="{Binding RawSecond, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="内参后 1" Binding="{Binding CorrectedFirst, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="内参后 2" Binding="{Binding CorrectedSecond, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+                <DataGridTextColumn Header="对齐后 2" Binding="{Binding AlignedSecond, StringFormat=G7, TargetNullValue=—, FallbackValue=—}" Width="92"/>
+            </DataGrid.Columns>
+        </DataGrid>
+        <Expander Header="刚体对齐参数 · h₂ → R h₂ + t" Margin="0,8,0,0" Visibility="{Binding JointResult.Success, Converter={StaticResource BoolToVis}}">
+            <StackPanel Margin="8">
+                <TextBlock Text="旋转 R（按行）" FontWeight="SemiBold"/>
+                <ItemsControl ItemsSource="{Binding JointResult.Alignment.Rotation}">
+                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="3"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding StringFormat=G10}"/></DataTemplate></ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock FontWeight="SemiBold" Margin="0,6,0,0"><Run Text="平移 t · "/><Run Text="{Binding CollectedUnit, Mode=OneWay}"/></TextBlock>
+                <ItemsControl ItemsSource="{Binding JointResult.Alignment.Translation}">
+                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="3"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding StringFormat=G10}"/></DataTemplate></ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </Expander>
+    </StackPanel>
+</UserControl>

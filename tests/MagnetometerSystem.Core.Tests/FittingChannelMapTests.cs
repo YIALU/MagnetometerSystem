@@ -9,6 +9,70 @@ public class FittingChannelMapTests
         FittingChannelMap.Suggest(protocol.DerivedChannelNames, protocol.DerivedChannelUnits, groups);
 
     [Fact]
+    public void IndependentOrder_UsesActualAxesAndRejectsUncertainIdentities()
+    {
+        string[] reversed = ["Y2", "Z1", "Y1", "X1", "Z2", "X2"];
+        string[] units = Enumerable.Repeat("nT", 6).ToArray();
+        var automatic = FittingChannelMap.Suggest(reversed, units, 2)!;
+        Assert.Equal([5, 0, 4, 3, 2, 1], automatic);
+        var (a, b) = FittingChannelMap.IdentifyProbes(reversed, units, automatic);
+        Assert.Equal(FittedProbe.Probe2, a);
+        Assert.Equal(FittedProbe.Probe1, b);
+        // 手工交换完整分组仍能识别，混选或更换 XYZ 顺序则必须手填。
+        var swapped = FittingChannelMap.IdentifyProbes(reversed, units, [3, 2, 1, 5, 0, 4]);
+        Assert.Equal(FittedProbe.Probe1, swapped.First);
+        Assert.Equal(FittedProbe.Probe2, swapped.Second);
+        var custom = FittingChannelMap.IdentifyProbes(reversed, units, [3, 0, 1, 5, 2, 4]);
+        Assert.Equal(FittedProbe.Manual, custom.First);
+        Assert.Equal(FittedProbe.Manual, custom.Second);
+
+        var first = new OrthogonalityParams { Name = "P", Probe = a };
+        var second = new OrthogonalityParams { Name = "P", Probe = b };
+        var resolved = FittingChannelMap.SuggestCorrection(reversed, units, first, second);
+        Assert.Equal([5, 0, 4], resolved.First);
+        Assert.Equal([3, 2, 1], resolved.Second);
+        var numbered = FittingChannelMap.SuggestCorrection(reversed, units);
+        Assert.Equal(resolved.Second, numbered.First);
+        Assert.Equal(resolved.First, numbered.Second);
+        var manual = FittingChannelMap.SuggestCorrection(reversed, units, new(), new());
+        Assert.Null(manual.First);
+        Assert.Null(manual.Second);
+        var single = FittingChannelMap.SuggestCorrection(reversed, units, first, null);
+        Assert.Equal([5, 0, 4], single.First);
+        Assert.Null(single.Second);
+    }
+
+    [Fact]
+    public void CorrectionOrdersAxesByProbeNumberAndRefusesUncertainMappings()
+    {
+        var cct5 = ProtocolConfig.CreateCct5Gradiometer();
+        var map = FittingChannelMap.SuggestCorrection(cct5.DerivedChannelNames, cct5.DerivedChannelUnits);
+        Assert.Equal([0, 2, 4], map.First);
+        Assert.Equal([1, 3, 5], map.Second);
+        var units = Enumerable.Repeat("nT", 6).ToArray();
+        var reversed = FittingChannelMap.SuggestCorrection(["Hz2", "Hy2", "Hx2", "Hz1", "Hy1", "Hx1"], units);
+        Assert.Equal([5, 4, 3], reversed.First);
+        Assert.Equal([2, 1, 0], reversed.Second);
+        Assert.Equal([2, 1, 0], FittingChannelMap.SuggestCorrection(["Bz", "By", "Bx"], units[..3]).First);
+
+        // 只按磁场通道数兜底会在错轴时悄悄扣错偏移。
+        foreach (var names in new string[][]
+        {
+            ["CH0", "CH1", "CH2", "CH3", "CH4", "CH5"],
+            ["X1", "X2", "Y1", "Y2", "Z1", "Y2"],
+            ["X1", "X2", "Y1", "Y2", "Z1", "V"],
+            ["X1", "Bx1", "Y1", "By1", "Z1", "Bz1"]
+        })
+        {
+            var uncertain = FittingChannelMap.SuggestCorrection(names, units);
+            Assert.Null(uncertain.First);
+            Assert.Null(uncertain.Second);
+        }
+        Assert.Null(FittingChannelMap.SuggestCorrection(["X", "Y", "Z"], ["nT", "nT", "uT"]).First);
+        Assert.Null(FittingChannelMap.SuggestCorrection(["X", "Y", "Z"], ["nT", "nT"]).First);
+    }
+
+    [Fact]
     public void Suggest_DataCardFullFrame_PicksMagneticComponentsNotGradientsOrAttitude()
     {
         var protocol = ProtocolConfig.CreateZdzC08();   // 21 通道：X1..Z2、ΔX..ΔZ（nT）、GPS、加速度、陀螺、磁力仪（设备单位）、深度

@@ -1,8 +1,11 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
+using System.Threading.Channels;
 using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Recording;
 using Microsoft.Data.Sqlite;
 using System.Collections.Concurrent;
 using System.IO;
@@ -235,6 +238,23 @@ public class LiveCalibrationCollectorTests : IDisposable
     }
 
     [Fact]
+    public async Task JointRetake_IgnoresAnInFlightCallbackFromTheSameBatch()
+    {
+        var previous = await StartAsync([0, 1, 2, 3, 4, 5], manual: true, channels: 6);
+        _collector.Stop();
+        _collector.Start(previous with { RetakePoint = 3 });
+        _collector.OnReadingReceived(new MagnetometerReading { ChannelValues = [99, 99, 99, 99, 99, 99] }, previous);
+        Assert.Equal(0, _collector.BufferedCount);
+        for (int i = 0; i < 9; i++) Publish(1, 2, 3, 4, 5, 6);
+        Assert.Contains("9/10", _collector.RecordPoint()!.Error);
+        Publish(1, 2, 3, 4, 5, 6);
+        Assert.Null(_collector.RecordPoint()!.Error);
+        var data = _samples.Snapshot();
+        Assert.Equal([1d, 2, 3], Assert.Single(data.First));
+        Assert.Equal([4d, 5, 6], Assert.Single(data.Second));
+    }
+
+    [Fact]
     public async Task ManualPointNeverMixesReadingsFromThePreviousPose()
     {
         await StartAsync([0, 1, 2], manual: true, channels: 3);
@@ -455,6 +475,112 @@ public class LiveCalibrationCollectorTests : IDisposable
         Assert.Contains("COM8", rows[2]);
         Assert.StartsWith("#", rows[2]);
         Assert.StartsWith("2,", rows[3]);
+    }
+
+    [Theory]
+    [InlineData(false, ClockJumps.Back)]
+    [InlineData(true, ClockJumps.Forward)]
+    public async Task JointRetake_UsesOnlyFramesWhoseFirstByteArrivedAfterStart(bool recordRaw, int jump)
+    {
+        Directory.CreateDirectory(_rawDir);
+        var database = new DatabaseInitializer(Path.Combine(_rawDir, "retake.db"));
+        await database.InitializeAsync();
+        var time = new ManualClock();
+        var bus = new DataBus { Clock = new AcquisitionClock(time) };
+        using var storage = new SqliteStorageService(database, bus);
+        using var collector = new LiveCalibrationCollector(bus, _samples, _recorder, _ui.Enqueue);
+        var engine = new AcquisitionEngine(bus, storage);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var limit = TimeSpan.FromSeconds(10);
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bus.ReadingReceived += _ =>
+        {
+            if (blocked.TrySetResult()) release.Wait(limit + limit);
+        };
+        var processed = Channel.CreateUnbounded<MagnetometerReading>();
+        bus.ProcessedReadingReceived += r => processed.Writer.TryWrite(r);
+        async Task<MagnetometerReading> ReadAsync() => await processed.Reader.ReadAsync().AsTask().WaitAsync(limit);
+        const string fresh = "1,2,3,4,5,6\n";
+        static byte[] Repeat(string row, int count) => Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(row, count)));
+        try
+        {
+            var accept = listener.AcceptTcpClientAsync();
+            await engine.StartAsync(new ConnectionFactory(), new ConnectionConfig
+            {
+                Type = ConnectionType.Tcp, IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port,
+                AutoReconnect = true, ReconnectDelayMs = 50
+            }, ProtocolConfig.CreateDefaultAsciiDualTriaxial(), 100, recordRaw ? new RawRecordingCatalog(database).Create() : null);
+            using var peer = await accept.WaitAsync(limit);
+            var stream = peer.GetStream();
+            // 第一帧阻塞解析分发，后面的十帧和半帧都已被同一连接段接收。
+            var queued = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("80,81,82,83,84,85\n", 11)) + "90,91,92,");
+            await stream.WriteAsync(queued);
+            await blocked.Task.WaitAsync(limit);
+            using var timeout = new CancellationTokenSource(limit);
+            while (engine.ReceivedBytes < queued.Length) await Task.Delay(5, timeout.Token);
+            int[] map = [0, 1, 2, 3, 4, 5];
+            var generation = _samples.Replace([], [], "nT", 6, "live", map, manualPoints: true);
+            _samples.TryRecordPoint(generation, 3, [11, 12, 13], [14, 15, 16]);
+            var plan = new LiveCalibrationPlan(map, bus.AcquisitionChannelNames.ToArray(),
+                bus.AcquisitionChannelNames, bus.AcquisitionChannelUnits, true, generation, RetakePoint: 3);
+            _recorder.Open(new CalibrationRawCsvHeader("collector", "DualTriaxialFluxgate", "nT", "Manual48", plan.Labels));
+            collector.Start(plan);
+            time.Jump(TimeSpan.FromSeconds(jump));
+            release.Set();
+            var stale = await ReadAsync();
+            for (int i = 0; i < 10; i++) await ReadAsync();
+            Assert.Equal(0, collector.BufferedCount);
+            Assert.NotNull(collector.RecordPoint()!.Error);
+
+            // 分包横跨重采起点，收到后半帧也不能计入。模拟旧回调交织在新帧中间。
+            await stream.WriteAsync("93,94,95\n"u8.ToArray());
+            Assert.Equal(90, (await ReadAsync()).ChannelValues[0]);
+            Assert.Equal(0, collector.BufferedCount);
+            await stream.WriteAsync(Repeat(fresh, 9));
+            for (int i = 0; i < 8; i++) await ReadAsync();
+            var cancelled = await ReadAsync();
+            collector.OnReadingReceived(stale, plan);
+            Assert.Contains("9/10", collector.RecordPoint()!.Error);
+            collector.Stop();
+            Assert.Equal([11d, 12, 13], Assert.Single(_samples.Snapshot().First));
+            Assert.Equal(0, _recorder.Status.Rows);
+
+            // 取消再重采后，同段旧读数和重连前的新读数都不能凑足十帧。
+            collector.Start(plan with { });
+            collector.OnReadingReceived(cancelled);
+            Assert.Equal(0, collector.BufferedCount);
+            await stream.WriteAsync(Repeat("20,21,22,23,24,25\n", 9));
+            for (int i = 0; i < 9; i++) await ReadAsync();
+            Assert.Equal(9, collector.BufferedCount);
+            peer.Close();
+            using var next = await listener.AcceptTcpClientAsync().WaitAsync(limit);
+            await next.GetStream().WriteAsync(Repeat(fresh, 9));
+            for (int i = 0; i < 9; i++) await ReadAsync();
+            Assert.Contains("9/10", collector.RecordPoint()!.Error);
+            await next.GetStream().WriteAsync("11,12,13,14,15,16\n"u8.ToArray());
+            await ReadAsync();
+            Assert.Null(collector.RecordPoint()!.Error);
+            Assert.Equal([2d, 3, 4], Assert.Single(_samples.Snapshot().First));
+            Assert.Equal([5d, 6, 7], Assert.Single(_samples.Snapshot().Second));
+            Assert.Equal(1, _recorder.Status.Rows);
+            await engine.StopAsync().WaitAsync(limit);
+            var session = Assert.Single(await storage.GetSessionsAsync());
+            var raw = (await storage.GetReadingsAsync(session.Id)).OrderBy(r => r.Id).ToArray();
+            Assert.Equal(40, raw.Length);
+            Assert.Equal([80d, 81, 82, 83, 84, 85], raw[0].ChannelValues);
+            Assert.Equal([90d, 91, 92, 93, 94, 95], raw[11].ChannelValues);
+            Assert.Equal([11d, 12, 13, 14, 15, 16], raw[^1].ChannelValues);
+        }
+        finally
+        {
+            release.Set();
+            await engine.StopAsync();
+            storage.Dispose();
+            using var connection = new SqliteConnection(database.ConnectionString);
+            SqliteConnection.ClearPool(connection);
+        }
     }
 
     [Theory]

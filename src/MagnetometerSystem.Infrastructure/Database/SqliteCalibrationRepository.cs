@@ -30,24 +30,26 @@ public class SqliteCalibrationRepository : ICalibrationRepository
         profile.Validate();
         const string sql = """
             INSERT OR REPLACE INTO orthogonality_profiles
-            (id, name, sensor_serial, created_at, unit,
+            (id, name, sensor_serial, created_at, unit, joint_json, fitted_probe,
              offset_x, offset_y, offset_z,
              m00, m01, m02, m10, m11, m12, m20, m21, m22,
              residual_mean, residual_std, sample_count, notes)
             VALUES
-            (@Id, @Name, @SensorSerial, @CreatedAt, @Unit,
+            (@Id, @Name, @SensorSerial, @CreatedAt, @Unit, @JointJson, @FittedProbe,
              @OffsetX, @OffsetY, @OffsetZ,
              @M00, @M01, @M02, @M10, @M11, @M12, @M20, @M21, @M22,
              @ResidualMean, @ResidualStd, @SampleCount, @Notes)
             """;
 
-        await WriteAsync(sql, new
+        var row = new
         {
             profile.Id,
             profile.Name,
             profile.SensorSerial,
             CreatedAt = profile.CreatedAt.ToString("O"),
             Unit = OrthogonalityParams.CanonicalUnit(profile.Unit),
+            FittedProbe = profile.Probe?.ToString(),
+            JointJson = profile.Joint == null ? null : JsonSerializer.Serialize(profile.Joint),
             OffsetX = profile.Offset[0],
             OffsetY = profile.Offset[1],
             OffsetZ = profile.Offset[2],
@@ -64,6 +66,20 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             profile.ResidualStd,
             profile.SampleCount,
             profile.Notes
+        };
+
+        await _dbInit.WriteTurns.WriteShortAsync(async (conn, tx) =>
+        {
+            // 与写入共用一个事务。即使旧窗口仍持有完好副本，也不能覆盖后来损坏的联合记录。
+            const string existingSql = "SELECT * FROM orthogonality_profiles WHERE id = @Id AND joint_json IS NOT NULL";
+            var existing = await conn.QueryFirstOrDefaultAsync(existingSql, new { row.Id }, tx);
+            if (existing != null)
+            {
+                MapToOrthogonalityParams((object)existing);
+                if (row.JointJson == null)
+                    throw new InvalidDataException("不能将已保存的联合配置覆盖为独立配置。");
+            }
+            return await conn.ExecuteAsync(sql, row, tx);
         });
     }
 
@@ -78,7 +94,7 @@ public class SqliteCalibrationRepository : ICalibrationRepository
         using var conn = SqliteConnections.Open(_dbInit.ConnectionString);
 
         var rows = await conn.QueryAsync(sql, new { SensorSerial = sensorSerial });
-        return rows.Select(MapToOrthogonalityParams).OrderByDescending(p => p.CreatedAt.ToUniversalTime()).ToList().AsReadOnly();
+        return rows.Select(MapListedProfile).OrderByDescending(p => p.CreatedAt.ToUniversalTime()).ToList().AsReadOnly();
     }
 
     public async Task<OrthogonalityParams?> GetOrthogonalityProfileAsync(string id)
@@ -148,15 +164,42 @@ public class SqliteCalibrationRepository : ICalibrationRepository
 
     // === 私有映射方法 ===
 
+    // 列表只隔离单条联合配置的解析、校验错误。数据库查询失败仍交给调用方报告。
+    private static OrthogonalityParams MapListedProfile(dynamic row)
+    {
+        try { return MapToOrthogonalityParams((object)row); }
+        catch (InvalidDataException ex)
+        {
+            return new OrthogonalityParams
+            {
+                Id = (string)row.id,
+                Name = (string)row.name,
+                SensorSerial = row.sensor_serial as string,
+                CreatedAt = DateTime.Parse((string)row.created_at, null, DateTimeStyles.RoundtripKind),
+                Unit = row.unit as string ?? "",
+                Offset = [], CompensationMatrix = [],
+                LoadError = $"联合配置损坏，不能应用或导出。{ex.Message}"
+            };
+        }
+    }
+
     private static OrthogonalityParams MapToOrthogonalityParams(dynamic row)
     {
-        return new OrthogonalityParams
+        var profile = new OrthogonalityParams
         {
             Id = (string)row.id,
             Name = (string)row.name,
             SensorSerial = row.sensor_serial as string,
             CreatedAt = DateTime.Parse((string)row.created_at, null, DateTimeStyles.RoundtripKind),
             Unit = row.unit as string ?? "",
+            Probe = (object?)row.fitted_probe switch
+            {
+                null => null,
+                nameof(FittedProbe.Single) => FittedProbe.Single,
+                nameof(FittedProbe.Probe1) => FittedProbe.Probe1,
+                nameof(FittedProbe.Probe2) => FittedProbe.Probe2,
+                _ => FittedProbe.Manual
+            },
             Offset = [(double)row.offset_x, (double)row.offset_y, (double)row.offset_z],
             CompensationMatrix =
             [
@@ -169,6 +212,38 @@ public class SqliteCalibrationRepository : ICalibrationRepository
             SampleCount = (int?)(row.sample_count as long?),
             Notes = row.notes as string
         };
+        try
+        {
+            profile.Joint = ReadJoint((object?)row.joint_json);
+            if (profile.Joint != null) profile.Validate();
+            return profile;
+        }
+        // JsonElement.GetString 遇到不完整的 UTF-16 转义会抛 InvalidOperationException。
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            throw new InvalidDataException("联合参数 JSON 格式或字段无效。", ex);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidDataException(ex.Message, ex);
+        }
+    }
+
+    private static JointAlignment? ReadJoint(object? value)
+    {
+        if (value == null) return null;
+        if (value is not string json) throw new InvalidDataException("联合参数记录格式无效。");
+        // 单组参数为旧配置保留了默认零偏移和单位矩阵。缺字段的联合配置不能借用这些默认值。
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(nameof(JointAlignment.Second), out var second)
+            || second.ValueKind != JsonValueKind.Object
+            || !second.TryGetProperty(nameof(OrthogonalityParams.Offset), out _)
+            || !second.TryGetProperty(nameof(OrthogonalityParams.CompensationMatrix), out _)
+            || !second.TryGetProperty(nameof(OrthogonalityParams.Id), out var id)
+            || id.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(id.GetString()))
+            throw new InvalidDataException("联合配置缺少探头 2 的参数，请重新拟合。");
+        return root.Deserialize<JointAlignment>() ?? throw new InvalidDataException("联合正交度参数缺失。");
     }
 
     private static CalibrationParams MapToCalibrationParams(dynamic row)

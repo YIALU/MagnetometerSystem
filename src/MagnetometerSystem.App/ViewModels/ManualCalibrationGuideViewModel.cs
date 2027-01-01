@@ -133,7 +133,7 @@ public sealed partial class ManualCalibrationGuideViewModel : ObservableObject
         Refresh();
     }
 
-    private bool HasCurrentPoint() => _collector.CurrentPoint != null;
+    private bool HasCurrentPoint() => !_collector.IsRetaking && _collector.CurrentPoint != null;
 
     [RelayCommand(CanExecute = nameof(HasCurrentPoint))]
     private void SkipPoint()
@@ -148,7 +148,7 @@ public sealed partial class ManualCalibrationGuideViewModel : ObservableObject
         PointChanged?.Invoke($"已跳过第 {skipped + 1} 点（仍算未记录），当前为第 {_collector.CurrentPoint + 1} 点");
     }
 
-    private bool CanSelectPoint(ManualPointSlot? slot) => _collector.GuideInput(null) != null;
+    private bool CanSelectPoint(ManualPointSlot? slot) => !_collector.IsRetaking && _collector.GuideInput(null) != null;
 
     [RelayCommand(CanExecute = nameof(CanSelectPoint))]
     private void SelectPoint(ManualPointSlot? slot)
@@ -215,7 +215,7 @@ public sealed partial class ManualCalibrationGuideViewModel : ObservableObject
     private ProbeAxes? Axes => ProbeAxes.Create(HeadAxis, SideAxis, IsLeftHanded);
     public bool HasAxes => Axes != null;
 
-    public string AxisTitle => IsDual ? "轴对应（第一组 / 探头 1 的轴）" : "轴对应";
+    public string AxisTitle => IsDual ? "轴对应（按第一组的轴）" : "轴对应";
 
     /// <summary>设定是否可用，以及保存失败的说明。</summary>
     public string AxisHint => _saveError ?? (HasAxes

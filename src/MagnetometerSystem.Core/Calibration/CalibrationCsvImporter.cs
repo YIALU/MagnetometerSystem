@@ -7,7 +7,7 @@ namespace MagnetometerSystem.Core.Calibration;
 
 /// <summary>
 /// CSV 导入结果：第一组、第二组（仅双三轴）三轴样本，以及无法解析而跳过的行数（空行不计）。
-/// 双三轴时第二组缺列或无法解析的行只计入第一组，所以第二组可能比第一组少。
+/// 独立拟合时第二组可能比第一组少。联合拟合时两组和点号始终等长，缺测侧用三个 NaN 占位。
 /// </summary>
 public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> Second, int SkippedLines)
 {
@@ -25,6 +25,12 @@ public sealed record CalibrationCsvImport(List<double[]> First, List<double[]> S
 
     /// <summary>双三轴：前几个只缺第二组的行。</summary>
     public IReadOnlyList<string> SecondGroupDetails { get; init; } = [];
+
+    /// <summary>联合拟合的原点号，顺序与两组样本一致。独立拟合为 null。</summary>
+    public int[]? PointNumbers { get; init; }
+    public string PointNumberNotice { get; init; } = "";
+    public int InvalidPairCount { get; init; }
+    public IReadOnlyList<string> InvalidPairDetails { get; init; } = [];
 }
 
 /// <summary>
@@ -39,7 +45,14 @@ public static class CalibrationCsvImporter
     private const int MaxDetails = 3;
     private const string AllSeparators = ",;\t";
 
-    public static CalibrationCsvImport Parse(IReadOnlyList<string> lines, bool dual)
+    public static CalibrationCsvImport Parse(IReadOnlyList<string> lines, bool dual) =>
+        ParseCore(lines, dual, paired: false);
+
+    /// <summary>同步双探头：保留每个数据行（含全空字段）。表头没有点号列时按数据行顺序从 1 编号。</summary>
+    public static CalibrationCsvImport ParsePaired(IReadOnlyList<string> lines) =>
+        ParseCore(lines, dual: true, paired: true);
+
+    private static CalibrationCsvImport ParseCore(IReadOnlyList<string> lines, bool dual, bool paired)
     {
         if (IsCollectionSidecar(lines))
             return Failed("这是校正采集的原始记录文件，不能导入：跳过、重录、撤销和清空只写成 # 注释，已作废的点仍留在数据行里，"
@@ -51,6 +64,15 @@ public static class CalibrationCsvImporter
         var secondDetails = new List<string>();
         int skippedLines = 0;
         int requiredCols = dual ? 6 : 3;
+        int pointColumn = -1, invalidPairs = 0;
+        int[] stateColumns = [];
+        List<int>? points = paired ? [] : null;
+        HashSet<int>? seenPoints = null;
+        var invalidDetails = new List<string>();
+
+        // 前导空行不改变表头识别。诊断中的行号仍指向文件原行。
+        int leading = paired ? lines.TakeWhile(IsBlankPairedLine).Count() : 0;
+        if (leading > 0) lines = lines.Skip(leading).ToArray();
 
         int startIdx = 0;
         var separators = AllSeparators;
@@ -68,6 +90,17 @@ public static class CalibrationCsvImporter
                 separators = header.Separators;
                 corrected = header.Columns.Any(c => c.Name.Equals("CorrectionVersion", StringComparison.OrdinalIgnoreCase));
                 error = CheckHeader(header.Columns, header.Map, dual, out unit);
+                if (paired)
+                {
+                    if (corrected) return Failed("文件含改正版本列，双探头联合拟合请使用原始读数。");
+                    if (header.Columns.Any(c => c.Name.EndsWith("_corrected", StringComparison.OrdinalIgnoreCase)))
+                        return Failed("文件含改正值列，双探头联合拟合请使用纯原始读数。");
+                    if (error != null) return Failed(error);
+                    if (CheckPairedHeader(header, out pointColumn) is { } issue) return Failed(issue);
+                    if (pointColumn >= 0) seenPoints = [];
+                    stateColumns = Enumerable.Range(0, header.Columns.Length).Where(i =>
+                        header.Columns[i].Name.ToLowerInvariant() is "iscalibrated" or "isorthocorrected" or "isorthogonalitycorrected").ToArray();
+                }
                 if (error == null && DescribeMismatch(lines, header) is { } mismatch) return Failed(mismatch);
             }
         }
@@ -96,14 +129,54 @@ public static class CalibrationCsvImporter
             break;
         }
 
-        var layouts = header == null ? FindFirstColumnLayouts(lines, SplitRow) : [];
+        var layouts = header == null && !paired ? FindFirstColumnLayouts(lines, SplitRow) : [];
         for (int i = startIdx; i < lines.Count; i++)
         {
             var line = lines[i];
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (paired ? IsBlankPairedLine(line) : string.IsNullOrWhiteSpace(line)) continue;
 
-            var parts = SplitRow(line);
-            if (!TryLocate(line, parts, header, layouts, requiredCols, out var map, out var problem) || !TryExtract(parts, map, 0, dual, out var triple, out problem))
+            var parts = SplitCells(line, out var unclosedQuote);
+            var located = TryLocate(line, parts, header, layouts, requiredCols, paired, out var map, out var problem);
+            if (points != null)
+            {
+                if (header == null && !located && parts.Length >= requiredCols)
+                    return Failed($"第 {leading + i + 1} 行{problem}");
+                if (header != null && !located && parts.Skip(header.Columns.Length).Any(p => p.Length != 0))
+                    return Failed($"第 {leading + i + 1} 行有表头以外的额外列，请确认只包含原始读数。");
+                if (located && stateColumns.Any(c => parts[c] != "0" && !parts[c].Equals("false", StringComparison.OrdinalIgnoreCase))
+                    && parts.Any(p => p.Length != 0))
+                    return Failed($"第 {leading + i + 1} 行标记为已校正或状态不明确，请使用纯原始读数。");
+                int number = points.Count + 1;
+                if (pointColumn >= 0)
+                {
+                    // 错列后只有首列仍可独立定位；不从可能已经移动的数值列猜点号。
+                    if (!located && pointColumn != 0)
+                        return Failed($"第 {leading + i + 1} 行无法确定点号位置，{problem}。");
+                    if (!int.TryParse(parts[pointColumn], NumberStyles.None, CultureInfo.InvariantCulture, out number) || number < 1)
+                        return Failed($"第 {leading + i + 1} 行点号必须是正整数。");
+                    if (!seenPoints!.Add(number)) return Failed($"第 {leading + i + 1} 行点号 {number} 重复。");
+                }
+                points.Add(number);
+                if (unclosedQuote) problem = "引号没有闭合，不能确定各列的位置";
+                if (!located || unclosedQuote)
+                {
+                    first.Add(Missing());
+                    second.Add(Missing());
+                }
+                else
+                {
+                    first.Add(TryExtract(parts, map, 0, dual, out var a, out var reasonA) ? a : Missing());
+                    second.Add(TryExtract(parts, map, 3, dual, out var b, out var reasonB) ? b : Missing());
+                    problem = reasonA.Length == 0 ? reasonB : reasonB.Length == 0 ? reasonA : $"{reasonA}，{reasonB}";
+                }
+                if (problem.Length > 0)
+                {
+                    invalidPairs++;
+                    if (invalidDetails.Count < MaxDetails) invalidDetails.Add($"第 {leading + i + 1} 行（点号 {number}）{problem}");
+                }
+                continue;
+            }
+            if (!located || !TryExtract(parts, map, 0, dual, out var triple, out problem))
             {
                 Skip(i, problem);
                 continue;
@@ -118,22 +191,28 @@ public static class CalibrationCsvImporter
         {
             Error = error, Unit = unit, IsCorrectedExport = corrected,
             SkippedDetails = skippedDetails, SecondGroupDetails = secondDetails,
+            PointNumbers = points?.ToArray(), InvalidPairCount = invalidPairs, InvalidPairDetails = invalidDetails,
+            PointNumberNotice = pointColumn < 0 ? "" : CalibrationSamples.DescribeExternalGaps(points!.Order()),
         };
 
-        string[] SplitRow(string line)
+        static double[] Missing() => [double.NaN, double.NaN, double.NaN];
+        string[] SplitRow(string line) => SplitCells(line, out _);
+        string[] SplitCells(string line, out bool unclosedQuote)
         {
-            var parts = Split(line, separators, out _);
+            var parts = Split(line, separators, out unclosedQuote);
             return decimalComma ? parts.Select(p => p.Replace(',', '.')).ToArray() : parts;
         }
 
         // 逗号按小数点理解时，这一行能不能导入：导入不了的行不能证明逗号是小数点。
         Func<string, bool> SampleTest(string separator)
         {
-            var rowLayouts = header == null ? FindFirstColumnLayouts(lines, Cells) : [];
+            var rowLayouts = header == null && !paired ? FindFirstColumnLayouts(lines, Cells) : [];
             return line =>
             {
                 var cells = Cells(line);
-                return TryLocate(line, cells, header, rowLayouts, requiredCols, out var map, out _) && TryExtract(cells, map, 0, dual, out _, out _);
+                return TryLocate(line, cells, header, rowLayouts, requiredCols, paired, out var map, out _)
+                    && TryExtract(cells, map, 0, dual, out _, out _)
+                    && (!paired || TryExtract(cells, map, 3, dual, out _, out _));
             };
 
             string[] Cells(string line) => Split(line, separator, out _).Select(p => p.Replace(',', '.')).ToArray();
@@ -149,6 +228,28 @@ public static class CalibrationCsvImporter
     }
 
     private static CalibrationCsvImport Failed(string error) => new([], [], 0) { Error = error };
+
+    // TSV 中只含分隔符的行仍有字段，不能把整对缺测压缩掉。
+    private static bool IsBlankPairedLine(string line) => string.IsNullOrWhiteSpace(line) && !line.Contains('\t');
+
+    private static string? CheckPairedHeader(HeaderLayout header, out int pointColumn)
+    {
+        pointColumn = -1;
+        for (int i = 0; i < header.Columns.Length; i++)
+        {
+            if (header.Columns[i].Name.ToLowerInvariant() is not ("point" or "point_index" or "point_number" or "point_no" or "点号"))
+                continue;
+            if (pointColumn >= 0) return "表头中有多个点号列，无法确定原点号。";
+            pointColumn = i;
+        }
+        for (int i = 0; i < header.Map.Length; i++)
+        {
+            if (header.Map[i] < 0) return $"双探头联合拟合需要六轴，表头缺少 {AxisName(i, true)} 列。";
+            if (header.Columns.Count(c => DualAxisNames[i].Contains(c.Name, StringComparer.OrdinalIgnoreCase)) > 1)
+                return $"表头中有多个 {AxisName(i, true)} 列，无法确定拟合通道。";
+        }
+        return null;
+    }
 
     /// <summary>
     /// 校正采集时写的旁路记录（*_raw.csv）：以“# Calibration Profile”开头，或第一行非注释是 point_index,timestamp,…。
@@ -289,7 +390,8 @@ public static class CalibrationCsvImporter
     }
 
     /// <summary>确定一行里各轴所在的列；不能确定时返回 false 并说明原因。</summary>
-    private static bool TryLocate(string line, string[] parts, HeaderLayout? header, Dictionary<int, FirstColumn> layouts, int requiredCols, out int[] map, out string problem)
+    private static bool TryLocate(string line, string[] parts, HeaderLayout? header, Dictionary<int, FirstColumn> layouts,
+        int requiredCols, bool paired, out int[] map, out string problem)
     {
         map = header?.Map ?? [];
         problem = "";
@@ -298,6 +400,18 @@ public static class CalibrationCsvImporter
         {
             problem = $"只有 {parts.Length} 列，至少需要 {requiredCols} 列";
             return false;
+        }
+        if (paired)
+        {
+            // 联合模式不按多数行猜首列，不容许吞掉改正版本、标志或另一套读数等尾列。
+            bool timestamp = parts[0].Contains(':') && DateTime.TryParse(parts[0], CultureInfo.InvariantCulture, out _);
+            if (parts.Length != requiredCols + (timestamp ? 1 : 0))
+            {
+                problem = "无法确认原始六轴的位置。无表头时只接受六轴或明确的时间加六轴，数字时间、点号和其他列请加表头，勿导入改正值。";
+                return false;
+            }
+            map = timestamp ? [1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+            return true;
         }
         // 列数刚好够时没有多余的首列；全部行的首列都为空时没有记录，按没有时间戳处理。
         var layout = parts.Length > requiredCols ? layouts.GetValueOrDefault(parts.Length) : FirstColumn.X;
@@ -488,6 +602,12 @@ public static class CalibrationCsvImporter
         return null;
     }
 
+    private static readonly string[][] DualAxisNames =
+    [
+        ["x1", "bx1", "ch0"], ["y1", "by1", "ch1"], ["z1", "bz1", "ch2"],
+        ["x2", "bx2", "ch3"], ["y2", "by2", "ch4"], ["z2", "bz2", "ch5"]
+    ];
+
     /// <summary>
     /// 按 header 列名定位 X/Y/Z (双三轴: X1/Y1/Z1/X2/Y2/Z2)。
     /// 找不到的列返回 -1，取值时会因此跳行。
@@ -506,18 +626,7 @@ public static class CalibrationCsvImporter
             return -1;
         }
 
-        if (dual)
-        {
-            return new[]
-            {
-                find("x1", "bx1", "ch0"),
-                find("y1", "by1", "ch1"),
-                find("z1", "bz1", "ch2"),
-                find("x2", "bx2", "ch3"),
-                find("y2", "by2", "ch4"),
-                find("z2", "bz2", "ch5"),
-            };
-        }
+        if (dual) return DualAxisNames.Select(find).ToArray();
         return new[]
         {
             find("x", "bx", "ch0"),

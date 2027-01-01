@@ -10,6 +10,25 @@ namespace MagnetometerSystem.Core.Calibration;
 public sealed record CalibrationSamples(List<double[]> First, List<double[]> Second, string Unit, int ChannelCount, long Generation,
     bool ManualPoints = false)
 {
+    /// <summary>与两组样本逐行对应的原点号（从 1 开始）。没有编号时按数据行顺序编号。</summary>
+    public int[]? PointNumbers { get; init; }
+
+    /// <summary>外部点号只标识原始行。遍历排好序的实际点号，不按最大编号分配或补造记录。</summary>
+    internal static string DescribeExternalGaps(IEnumerable<int> sortedNumbers)
+    {
+        int previous = 0, gaps = 0;
+        string first = "";
+        foreach (int number in sortedNumbers)
+        {
+            if (previous > 0 && number - previous > 1)
+            {
+                if (++gaps == 1) first = $"{previous} 与 {number} 之间";
+            }
+            previous = number;
+        }
+        return gaps == 0 ? "" : $"外部点号有 {gaps} 处断档，首处在 {first}。仅核对文件中实际提供的记录，请确认是否漏测。";
+    }
+
     /// <summary>拟合这一批时，每组剔除异常点后至少需要的有效样本数。</summary>
     public int MinValidSamples => OrthogonalityCalculator.MinSampleCountFor(ManualPoints);
 }
@@ -40,6 +59,7 @@ public sealed class CalibrationSampleSet
     private string _sourceKey = "";
     private int[]? _map;
     private bool _manualPoints;
+    private int[]? _importedNumbers;
 
     // 手动逐点记录时：_points[i] 是两组第 i 个样本的点号；_history 供撤销，重录时带被替换的样本。
     private readonly List<int> _points = new();
@@ -68,7 +88,7 @@ public sealed class CalibrationSampleSet
 
     /// <summary>换一批样本：两组样本、单位、通道数、来源、所用通道和是否手动逐点记录一起替换，返回新的代号。</summary>
     public long Replace(IEnumerable<double[]> first, IEnumerable<double[]> second, string unit, int channelCount,
-        string sourceKey = "", IReadOnlyList<int>? map = null, bool manualPoints = false)
+        string sourceKey = "", IReadOnlyList<int>? map = null, bool manualPoints = false, int[]? pointNumbers = null)
     {
         lock (_lock)
         {
@@ -83,6 +103,7 @@ public sealed class CalibrationSampleSet
             _sourceKey = sourceKey;
             _map = map?.ToArray();
             _manualPoints = manualPoints;
+            _importedNumbers = pointNumbers?.ToArray();
             return ++_generation;
         }
     }
@@ -111,6 +132,8 @@ public sealed class CalibrationSampleSet
         lock (_lock)
         {
             if (generation != _generation) return null;
+            if (_channelCount == 6 && second == null)
+                throw new ArgumentException("双探头必须在同一姿态同时记录两组三轴。");
             int index = _points.IndexOf(point);
             if (index < 0)
             {
@@ -171,6 +194,7 @@ public sealed class CalibrationSampleSet
             _second.Clear();
             _points.Clear();
             _history.Clear();
+            _importedNumbers = null;
             return removed;
         }
     }
@@ -184,6 +208,7 @@ public sealed class CalibrationSampleSet
             _second.Clear();
             _points.Clear();
             _history.Clear();
+            _importedNumbers = null;
             _generation++;
         }
     }
@@ -191,6 +216,11 @@ public sealed class CalibrationSampleSet
     /// <summary>两组样本的副本连同单位、通道数和代号，在同一把锁内取得。</summary>
     public CalibrationSamples Snapshot()
     {
-        lock (_lock) return new CalibrationSamples(_first.ToList(), _second.ToList(), _unit, _channelCount, _generation, _manualPoints);
+        lock (_lock) return new CalibrationSamples(_first.ToList(), _second.ToList(), _unit, _channelCount, _generation, _manualPoints)
+        {
+            PointNumbers = _manualPoints && _points.Count > 0
+                ? _points.Select(p => p + 1).ToArray()
+                : _importedNumbers?.ToArray()
+        };
     }
 }

@@ -750,8 +750,59 @@ public class StorageFaultAcquisitionTests
         Assert.Contains("3 字节", fixture.ConnectionVm.UnacceptedNotice);
         Assert.Contains("诊断读取异常", fixture.Engine.ReceiveFault?.Reason);
         Assert.Contains("诊断读取异常", fixture.ConnectionVm.StatusMessage);
+        Assert.Equal(AcquisitionFaultSource.Processing, fixture.Engine.ReceiveFault?.Source);
+        Assert.Equal(9, fixture.Engine.ReceivedBytes);
+        Assert.Equal(6, ((IDataParser)field.GetValue(fixture.Receiver)!).ConsumedBytes);
+        Assert.Equal(1, fixture.Engine.ParseErrors);
+        Assert.Equal(1, fixture.Engine.SaveState.Accepted);
+        Assert.Equal(1, fixture.Engine.SaveState.Saved);
+        Assert.Equal(0, fixture.Engine.SaveState.Pending);
+        Assert.Equal(1, fixture.ConnectionVm.ParsedReadingCount);
+        Assert.Equal(1, fixture.ConnectionVm.ParseErrorCount);
+        Assert.Equal(0, fixture.ConnectionVm.DroppedParseRecords);
         Assert.False(fixture.Engine.IsActive);
         await fixture.AssertSessionCompleteAsync(1);
+        var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        Assert.Equal([0d, 1, 2], Assert.Single(await fixture.Storage.GetReadingsAsync(session.Id)).ChannelValues);
+    });
+
+    [Fact]
+    public Task PreviewFailurePreservesEveryCompleteFrameAndCountsTheLateTailOnce() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var raw = new List<MagnetometerReading>();
+        var display = new List<MagnetometerReading>();
+        fixture.Bus.ReadingReceived += raw.Add;
+        fixture.Bus.ProcessedReadingReceived += display.Add;
+        await fixture.ConnectionVm.ConnectCommand.ExecuteAsync(null);
+        var field = fixture.Receiver.GetType().GetField("_parser", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        field.SetValue(fixture.Receiver, new BrokenPreview((IDataParser)field.GetValue(fixture.Receiver)!));
+        // 两个完整帧和第三帧的前三字节。诊断出错触发停收，断开完成前还会有尾块到达。
+        fixture.Transport.Feed("0,1,2\n1,2,3\n2,3");
+        await fixture.Transport.DisconnectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Transport.Feed(",4\n");
+        fixture.Transport.ReleaseDisconnect.TrySetResult();
+        await fixture.Engine.StopAsync();
+        await WpfTestHost.PumpAsync();
+
+        Assert.Equal(18, fixture.Engine.ReceivedBytes);
+        Assert.Equal(6, fixture.Engine.UnacceptedBytes);
+        Assert.Equal(1, fixture.Engine.ParseErrors);
+        Assert.Equal(2, fixture.Engine.ReceiveFault?.AcceptedReadings);
+        Assert.Equal(2, fixture.Engine.SaveState.Accepted);
+        Assert.Equal(2, fixture.Engine.SaveState.Saved);
+        Assert.Equal(0, fixture.Storage.WriteStatus.PendingReadings);
+        Assert.Equal(1, fixture.Transport.DisconnectCalls);
+        Assert.Contains("6 字节", fixture.ConnectionVm.UnacceptedNotice);
+        await fixture.AssertSessionCompleteAsync(2);
+        var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+        var saved = await fixture.Storage.GetReadingsAsync(session.Id);
+        Assert.Equal(new long[] { 0, 6 }, raw.Select(r => r.ReceiveOffset));
+        foreach (var rows in new IEnumerable<MagnetometerReading>[] { raw, display, saved.OrderBy(r => r.Id) })
+        {
+            Assert.Equal([0d, 1, 2, 1, 2, 3], rows.SelectMany(r => r.ChannelValues));
+            Assert.All(rows, r => Assert.False(r.IsOrthogonalityCorrected));
+        }
     });
 
     private sealed class BrokenPreview(IDataParser inner) : IDataParser, IParserDiagnostics

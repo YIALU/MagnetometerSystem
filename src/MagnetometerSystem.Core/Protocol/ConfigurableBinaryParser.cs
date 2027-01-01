@@ -124,6 +124,7 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
     }
 
     public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+    public int ParsedFrameLength { get; private set; }
 
     public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
 
@@ -157,7 +158,8 @@ public class ConfigurableBinaryParser : IDataParser, IParserDiagnostics
             if (parsed)
             {
                 ExpectHeader();
-                Records.Accepted(_acceptedFrame!.Length, reading!.ChannelValues.Length, _acceptedFrame, hex: true, _acceptedNote);
+                ParsedFrameLength = _acceptedFrame!.Length;
+                Records.Accepted(ParsedFrameLength, reading!.ChannelValues.Length, _acceptedFrame, hex: true, _acceptedNote);
                 return true;
             }
             if (_ringBuffer.Count >= before) return false;

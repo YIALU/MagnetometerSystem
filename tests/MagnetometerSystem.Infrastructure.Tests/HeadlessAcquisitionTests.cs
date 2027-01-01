@@ -52,6 +52,140 @@ public sealed partial class HeadlessAcquisitionTests : IAsyncLifetime
         }
     }
 
+    private static OrthogonalityParams JointProfile() => new()
+    {
+        Unit = "nT", SampleCount = 48, Offset = [1, 2, 3],
+        Joint = new JointAlignment(new OrthogonalityParams { Unit = "nT", SampleCount = 48, Offset = [4, 5, 6] },
+            [0, -1, 0, 1, 0, 0, 0, 0, 1], [3, 4, 5], 50000, 48, 48, 12)
+    };
+
+    [Fact]
+    public async Task JointDisplay_HeadlessSnapshotCannotCrossLayoutsWithTheSameUnitsAndProtocolId()
+    {
+        var displayed = new ConcurrentQueue<MagnetometerReading>();
+        _bus.ProcessedReadingReceived += displayed.Enqueue;
+        var protocol = ProtocolConfig.CreateDefaultAsciiDualTriaxial();
+        Engine.SetDisplay(new(correct: true, first: JointProfile(), firstChannels: "0,1,2", secondChannels: "3,4,5"));
+        using (await StartAsync("40,50,60,10,20,30\n"u8.ToArray(), protocol))
+            await Engine.StopAsync().WaitAsync(Limit);
+        Assert.Equal(new double[] { 39, 48, 57, -12, 10, 29 }, Assert.Single(displayed).ChannelValues);
+
+        string[] names = ["X2", "X1", "Y2", "Y1", "Z2", "Z1"];
+        for (int i = 0; i < names.Length; i++) protocol.FieldMappings[i].Name = names[i];
+        using var peer = await StartAsync("10,40,20,50,30,60\n"u8.ToArray(), protocol);
+        var id = Engine.SaveState.SessionId!;
+        await Engine.StopAsync().WaitAsync(Limit);
+        double[] raw = [10, 40, 20, 50, 30, 60];
+        Assert.Equal(raw, Assert.Single(await _storage.GetReadingsAsync(id)).ChannelValues);
+        Assert.Equal(2, displayed.Count);
+        Assert.Equal(raw, displayed.Last().ChannelValues);
+        Assert.False(displayed.Last().IsOrthogonalityCorrected);
+        Assert.Contains("协议", Engine.LastDiagnostic);
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public async Task Display_ZeroAcceptedFramesStillBindTheSessionLayout(bool setWhileRunning, bool changeLayout, bool joint)
+    {
+        var displayed = new ConcurrentQueue<MagnetometerReading>();
+        _bus.ProcessedReadingReceived += displayed.Enqueue;
+        var protocol = ProtocolConfig.CreateDefaultAsciiDualTriaxial();
+        var profile = JointProfile();
+        var second = joint ? null : profile.Joint!.Second;
+        if (!joint) profile.Joint = null;
+        var settings = new AcquisitionDisplay(correct: true, first: profile, second: second,
+            firstChannels: "0,1,2", secondChannels: "3,4,5");
+        if (!setWhileRunning) Engine.SetDisplay(settings);
+        // 覆盖完全无字节、只有错误行两种会话。两者都不会触发读数回调。
+        using (await StartAsync(setWhileRunning ? "bad\n"u8.ToArray() : [], protocol))
+        {
+            if (setWhileRunning) Engine.SetDisplay(settings);
+            await Engine.StopAsync().WaitAsync(Limit);
+        }
+        Assert.Empty(displayed);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync()), []);
+
+        if (changeLayout)
+        {
+            string[] names = ["X2", "X1", "Y2", "Y1", "Z2", "Z1"];
+            for (int i = 0; i < names.Length; i++) protocol.FieldMappings[i].Name = names[i];
+        }
+        double[] raw = changeLayout ? [10, 40, 20, 50, 30, 60] : [40, 50, 60, 10, 20, 30];
+        double[] corrected = (joint, changeLayout) switch
+        {
+            (true, true) => [-12, 39, 10, 48, 29, 57],
+            (true, false) => [39, 48, 57, -12, 10, 29],
+            (false, true) => [6, 39, 15, 48, 24, 57],
+            (false, false) => [39, 48, 57, 6, 15, 24]
+        };
+        var frame = changeLayout ? "10,40,20,50,30,60\n"u8.ToArray() : "40,50,60,10,20,30\n"u8.ToArray();
+        using var peer = await StartAsync(frame, protocol);
+        var id = Engine.SaveState.SessionId!;
+        await WaitUntilAsync(() => displayed.Count == 1);
+        var first = Assert.Single(displayed);
+        Assert.Equal(changeLayout ? raw : corrected, first.ChannelValues);
+        Assert.Equal(!changeLayout, first.IsOrthogonalityCorrected);
+        if (changeLayout)
+        {
+            Assert.Contains("协议", Engine.LastDiagnostic);
+            // 运行中显式换成当前布局对应的新快照，下一帧即可应用。
+            Engine.SetDisplay(new(correct: true, first: profile, second: second, firstChannels: "1,3,5", secondChannels: "0,2,4"));
+        }
+        await peer.GetStream().WriteAsync(frame);
+        await WaitForBytesAsync(2 * frame.Length);
+        await Engine.StopAsync().WaitAsync(Limit);
+        Assert.Equal(2, displayed.Count);
+        Assert.Equal(corrected, displayed.Last().ChannelValues);
+        Assert.Equal(raw, displayed.Last().OriginalChannelValues);
+        await CheckRowsAsync(Assert.Single(await _storage.GetSessionsAsync(), s => s.Id == id), [raw, raw]);
+        Assert.All(_accepted, r => Assert.False(r.IsOrthogonalityCorrected));
+        Assert.False(await _storage.HasCorrectedReadingsAsync(id));
+    }
+
+    [Fact]
+    public async Task JointDisplay_OnlyTransformsTheDisplayStreamAndPreservesFirstAndLastFrames()
+    {
+        var profile = JointProfile();
+        var displayed = new ConcurrentQueue<MagnetometerReading>();
+        _bus.ProcessedReadingReceived += displayed.Enqueue;
+        Engine.SetDisplay(new(correct: true, first: profile, firstChannels: "3,4,5", secondChannels: "0,1,2"));
+        var frame = "10,20,30,40,50,60\n"u8.ToArray();
+        using var peer = await StartAsync(frame, ProtocolConfig.CreateDefaultAsciiDualTriaxial());
+        await WaitUntilAsync(() => displayed.Count == 1);
+        var first = Assert.Single(displayed);
+        double[] raw = [10, 20, 30, 40, 50, 60];
+        Assert.Equal(new double[] { -12, 10, 29, 39, 48, 57 }, first.ChannelValues);
+        Assert.Equal(raw, first.OriginalChannelValues);
+        Assert.True(first.IsOrthogonalityCorrected);
+        Assert.Equal(Assert.Single(_accepted).TimestampUtc, first.TimestampUtc);
+
+        Engine.SetDisplay(new(correct: true, first: profile, firstChannels: "3,4,5", secondChannels: "0,1,3"));
+        await peer.GetStream().WriteAsync(frame);
+        await WaitUntilAsync(() => displayed.Count == 2);
+        Assert.Contains("重叠", Engine.LastDiagnostic);
+        Engine.SetDisplay(new(correct: false, first: profile, firstChannels: "3,4,5", secondChannels: "0,1,2"));
+        await peer.GetStream().WriteAsync(frame);
+        await WaitForBytesAsync(3 * frame.Length);
+        await Engine.StopAsync().WaitAsync(Limit);
+        Assert.Equal(3, displayed.Count);
+        Assert.All(displayed.Skip(1), row =>
+        {
+            Assert.Equal(raw, row.ChannelValues);
+            Assert.False(row.IsOrthogonalityCorrected);
+        });
+        Assert.All(_accepted, row => Assert.False(row.IsOrthogonalityCorrected));
+        var session = Assert.Single(await _storage.GetSessionsAsync());
+        await CheckRowsAsync(session, [raw, raw, raw]);
+        Assert.False(await _storage.HasCorrectedReadingsAsync(session.Id));
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]

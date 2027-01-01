@@ -40,6 +40,87 @@ public static class FittingChannelMap
         return null;
     }
 
+    /// <summary>
+    /// 改正会直接作用于读数，不能沿用拟合页按磁场列顺序给出的候选。
+    /// 只为唯一且完整的 XYZ、Bx/By/Bz、Hx/Hy/Hz 或其 1、2 号探头填写索引。
+    /// 其余命名、重复轴或不完整的组都留给用户明确选择。
+    /// </summary>
+    public static (int[]? First, int[]? Second) SuggestCorrection(IReadOnlyList<string> names, IReadOnlyList<string> units)
+    {
+        if (names.Count != units.Count) return default;
+        var probes = new Dictionary<string, int[]>();
+        for (int i = 0; i < names.Count; i++)
+        {
+            if (AxisOf(names[i] ?? "") is not var (axis, key)) continue;
+            if (key.StartsWith('Δ')) continue;
+            if (!probes.TryGetValue(key, out var indices))
+                probes[key] = indices = [-1, -1, -1];
+            if (indices[axis] >= 0) return default;
+            indices[axis] = i;
+        }
+
+        foreach (var axes in probes.Values)
+        {
+            if (axes.Any(i => i < 0)) return default;
+            var unit = OrthogonalityParams.CanonicalUnit(units[axes[0]]);
+            if (unit.Length == 0 || axes.Any(i => OrthogonalityParams.CanonicalUnit(units[i]) != unit))
+                return default;
+        }
+        foreach (string prefix in new[] { "", "B", "H" })
+        {
+            if (probes.Count == 1 && probes.TryGetValue(prefix, out var single)) return (single, null);
+            if (!probes.TryGetValue(prefix + "1", out var first)) continue;
+            if (probes.Count == 1) return (first, null);
+            if (probes.Count == 2 && probes.TryGetValue(prefix + "2", out var second)) return (first, second);
+        }
+        return default;
+    }
+
+    /// <summary>按实际取样列识别探头。任意混轴、缺轴或重名都不能从列位置推测身份。</summary>
+    public static (FittedProbe First, FittedProbe? Second) IdentifyProbes(
+        IReadOnlyList<string> names, IReadOnlyList<string> units, int[] map)
+    {
+        var (one, two) = SuggestCorrection(names, units);
+        FittedProbe Identify(int start)
+        {
+            var axes = map.AsSpan(start, 3);
+            if (one != null && axes.SequenceEqual(one)) return two == null ? FittedProbe.Single : FittedProbe.Probe1;
+            if (two != null && axes.SequenceEqual(two)) return FittedProbe.Probe2;
+            return FittedProbe.Manual;
+        }
+        if (map.Length is not (3 or 6)) throw new ArgumentException("拟合通道数必须为 3 或 6。");
+        return (Identify(0), map.Length == 6 ? Identify(3) : null);
+    }
+
+    /// <summary>
+    /// 联合配置始终按探头 1、2 对齐。独立配置按取样时记录的身份分别定位，
+    /// 缺少身份的旧配置只在原来的出现顺序和编号顺序一致时给出默认值。
+    /// </summary>
+    public static (int[]? First, int[]? Second) SuggestCorrection(
+        IReadOnlyList<string> names, IReadOnlyList<string> units,
+        OrthogonalityParams? first, OrthogonalityParams? second)
+    {
+        var (one, two) = SuggestCorrection(names, units);
+        if (one == null) return default;
+        if (first?.Joint != null)
+            return (first.Probe is null or FittedProbe.Probe1) && two != null ? (one, two) : default;
+
+        // 两组均已唯一识别，最先出现的轴即为独立拟合默认选中的第一组。
+        bool agrees = two == null || one.Min() < two.Min();
+        int[]? Resolve(FittedProbe? probe, int[]? legacy) => probe switch
+        {
+            FittedProbe.Probe1 when two != null => one,
+            FittedProbe.Probe2 => two,
+            FittedProbe.Single when two == null => one,
+            null when agrees => legacy,
+            _ => null
+        };
+        var a = Resolve(first?.Probe, one);
+        var b = Resolve(second?.Probe, two);
+        if (second != null && a != null && a == b) return default;
+        return (a, b == a ? null : b);
+    }
+
     /// <summary>检查所选通道：数量正确、互不相同、都在范围内且为同一磁场单位。返回该单位，否则抛出说明原因的异常。</summary>
     public static string Validate(IReadOnlyList<int> indices, IReadOnlyList<string> units, int groups)
     {

@@ -38,8 +38,17 @@ public partial class SessionListViewModel : ObservableObject
     [ObservableProperty] private bool _isBacklogged;
     [ObservableProperty] private long _pendingReadingCount;
     [ObservableProperty] private long _savedReadingCount;
-    [ObservableProperty] private string _firstCorrectionChannels = "";
-    [ObservableProperty] private string _secondCorrectionChannels = "";
+    private readonly CorrectionChannelSelection _channels = new();
+    public string FirstCorrectionChannels
+    {
+        get => _channels.First;
+        set { _channels.First = value; OnPropertyChanged(); }
+    }
+    public string SecondCorrectionChannels
+    {
+        get => _channels.Second;
+        set { _channels.Second = value; OnPropertyChanged(); }
+    }
     [ObservableProperty] private DateTime? _exportStartTime;
     [ObservableProperty] private DateTime? _exportEndTime;
     [ObservableProperty] private string _exportChannelIndices = "";
@@ -71,6 +80,11 @@ public partial class SessionListViewModel : ObservableObject
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(RefreshCorrectionVersionsCommand), nameof(OpenAttachmentCommand), nameof(RelinkRawCommand))]
     private SessionInfo? _selectedSession;
+
+    partial void OnSelectedSessionChanging(SessionInfo? oldValue, SessionInfo? newValue)
+    {
+        if (oldValue?.Id != newValue?.Id) FirstCorrectionChannels = SecondCorrectionChannels = "";
+    }
 
     partial void OnSelectedSessionChanged(SessionInfo? value)
     {
@@ -516,16 +530,47 @@ public partial class SessionListViewModel : ObservableObject
     // ---- 批量校正命令 ----
 
     [RelayCommand]
+    private void ClearSecondProfile() => SelectedCorrectionProfileSecond = null;
+
+    public IEnumerable<OrthogonalityParams> IndependentProfiles => AvailableProfiles.Where(p => p.Joint == null);
+    public bool CanSelectSecondProfile => SelectedCorrectionProfile?.Joint == null;
+
+    partial void OnSelectedCorrectionProfileChanged(OrthogonalityParams? value)
+    {
+        if (_channels.Reloading) return;
+        if (value?.Joint != null) SelectedCorrectionProfileSecond = null;
+        RefreshCorrectionChannels();
+    }
+
+    partial void OnSelectedCorrectionProfileSecondChanged(OrthogonalityParams? value) => RefreshCorrectionChannels();
+
+    private void RefreshCorrectionChannels()
+    {
+        if (_channels.Reloading) return;
+        // 批量联合必须手填两组，独立模式留空时到执行前再按目标会话推断。
+        _channels.Refresh(default, SelectedCorrectionProfile, SelectedCorrectionProfileSecond, layoutChanged: false);
+        OnPropertyChanged(nameof(CanSelectSecondProfile));
+        OnPropertyChanged(nameof(FirstCorrectionChannels));
+        OnPropertyChanged(nameof(SecondCorrectionChannels));
+    }
+
+    [RelayCommand]
     private async Task LoadCorrectionProfilesAsync()
     {
         try
         {
             var profiles = await _calibrationRepository.GetOrthogonalityProfilesAsync();
-            Application.Current?.Dispatcher.Invoke(() =>
+            OnUi(() =>
             {
-                AvailableProfiles.Clear();
-                foreach (var p in profiles)
-                    AvailableProfiles.Add(p);
+                _channels.ReloadProfiles(profiles, SelectedCorrectionProfile, SelectedCorrectionProfileSecond,
+                    (available, first, second) =>
+                    {
+                        AvailableProfiles = available;
+                        OnPropertyChanged(nameof(IndependentProfiles));
+                        SelectedCorrectionProfile = first;
+                        SelectedCorrectionProfileSecond = second;
+                    });
+                RefreshCorrectionChannels();
             });
         }
         catch (Exception ex)
@@ -537,27 +582,48 @@ public partial class SessionListViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(CanUseSession))]
     private async Task ApplyBatchCorrectionAsync(SessionInfo? session)
     {
-        if (session == null || SelectedCorrectionProfile == null || !await EnsureSessionUsableAsync(session.Id)) return;
+        if (session == null || !await EnsureSessionUsableAsync(session.Id) || SelectedCorrectionProfile == null
+            || SelectedSession != null && SelectedSession.Id != session.Id) return;
 
-        var isDual = SelectedCorrectionProfileSecond != null;
+        // 确认和文件选择会让出 UI 线程。期间更换配置或映射时，不能再提交旧快照。
+        var approved = (SelectedCorrectionProfile, SelectedCorrectionProfileSecond, FirstCorrectionChannels,
+            SecondCorrectionChannels, SelectedSession?.Id);
+        bool SelectionStillCurrent()
+        {
+            if (approved == (SelectedCorrectionProfile, SelectedCorrectionProfileSecond, FirstCorrectionChannels,
+                    SecondCorrectionChannels, SelectedSession?.Id)) return true;
+            _dialogs.Notify("会话、参数或通道已更换，请重新核对后再改正。", "批量校正已取消");
+            return false;
+        }
+
+        var joint = SelectedCorrectionProfile.Joint;
+        var other = joint?.Second ?? SelectedCorrectionProfileSecond;
         int[] firstChannels;
         int[]? secondChannels;
         OrthogonalityCorrectionSnapshot snapshot;
         try
         {
-            firstChannels = CorrectionMapping(FirstCorrectionChannels, session, false, SelectedCorrectionProfile);
-            secondChannels = isDual ? CorrectionMapping(SecondCorrectionChannels, session, true, SelectedCorrectionProfileSecond!) : null;
+            if (joint != null && (string.IsNullOrWhiteSpace(FirstCorrectionChannels) || string.IsNullOrWhiteSpace(SecondCorrectionChannels)))
+                throw new ArgumentException("联合改正请填写两组三轴通道序号。");
+            var suggested = FittingChannelMap.SuggestCorrection(session.ChannelNames, session.ChannelUnits,
+                SelectedCorrectionProfile, SelectedCorrectionProfileSecond);
+            firstChannels = CorrectionMapping(FirstCorrectionChannels, session, suggested.First, SelectedCorrectionProfile);
+            secondChannels = other == null ? null : CorrectionMapping(SecondCorrectionChannels, session, suggested.Second, other);
+            if (secondChannels != null && firstChannels.Intersect(secondChannels).Any())
+                throw new ArgumentException("两组通道不能重叠，请按配置对应的探头明确填写两组三轴通道序号。");
             snapshot = new OrthogonalityCorrectionSnapshot(SelectedCorrectionProfile, SelectedCorrectionProfileSecond, firstChannels, secondChannels);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "请确认改正通道", MessageBoxButton.OK, MessageBoxImage.Warning);
+            _dialogs.Notify(ex.Message, "请确认改正通道");
             return;
         }
 
-        var profileDesc = isDual
-            ? $"'{SelectedCorrectionProfile.Name}' + '{SelectedCorrectionProfileSecond!.Name}'"
-            : $"'{SelectedCorrectionProfile.Name}'";
+        var profileDesc = joint != null
+            ? $"'{SelectedCorrectionProfile.ProfileDisplayName}'，探头 2 [{string.Join(",", secondChannels!)}] 对齐到探头 1 [{string.Join(",", firstChannels)}]"
+            : SelectedCorrectionProfileSecond != null
+                ? $"'{SelectedCorrectionProfile.Name}' [{string.Join(",", firstChannels)}] + '{SelectedCorrectionProfileSecond.Name}' [{string.Join(",", secondChannels!)}]"
+                : $"'{SelectedCorrectionProfile.Name}' [{string.Join(",", firstChannels)}]";
 
         if (!_dialogs.Confirm(
             $"将对会话 '{session.Name}' 应用正交度校正 {profileDesc}。\n" +
@@ -567,12 +633,13 @@ public partial class SessionListViewModel : ObservableObject
             "批量校正", warning: false))
             return;
 
-        if (!await EnsureSessionUsableAsync(session.Id)) return; // 确认期间可能已开始删除
+        if (!await EnsureSessionUsableAsync(session.Id) || !SelectionStillCurrent()) return;
 
         // 让用户先选导出路径，避免跑完才发现用户取消
         if (_dialogs.PickSaveFile("选择校正结果 CSV 保存位置", "CSV 文件 (*.csv)|*.csv", ".csv",
                 $"{SessionFileBaseName(session)}_corrected_{DateTime.Now:yyyyMMdd_HHmmss}.csv") is not { } csvPath) return;
 
+        if (!SelectionStillCurrent()) return;
         IsCorrecting = true;
         CorrectionProgress = 0;
 
@@ -676,13 +743,10 @@ public partial class SessionListViewModel : ObservableObject
             .Select(s => int.Parse(s, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
     }
 
-    private static int[] CorrectionMapping(string text, SessionInfo session, bool second, OrthogonalityParams profile)
+    internal static int[] CorrectionMapping(string text, SessionInfo session, int[]? suggested, OrthogonalityParams profile)
     {
-        int[] indices;
-        if (!string.IsNullOrWhiteSpace(text)) indices = ParseIndices(text);
-        else if (session.SensorType is SensorType.TriaxialFluxgate or SensorType.DualTriaxialFluxgate)
-            indices = second ? [3, 4, 5] : [0, 1, 2];
-        else throw new ArgumentException("请明确填写要改正的三个磁场通道索引，例如 0,1,2；不会自动把温度等辅助通道用于正交度改正。");
+        int[] indices = !string.IsNullOrWhiteSpace(text) ? ParseIndices(text) : suggested
+            ?? throw new ArgumentException($"无法确认配置“{profile.Name}”对应的探头或轴顺序，请按 X、Y、Z 顺序明确填写三个磁场通道索引。");
         if (indices.Length != 3 || indices.Distinct().Count() != 3 || indices.Any(i => i < 0 || i >= session.ChannelCount))
             throw new ArgumentException("正交度改正需要三个不重复且有效的通道索引。");
         if (session.ChannelUnits.Length != session.ChannelCount)

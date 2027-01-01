@@ -2,7 +2,6 @@ using MagnetometerSystem.Core.Acquisition;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Communication;
@@ -114,14 +113,16 @@ public class OrthogonalityUnitWorkflowTests
     {
         var session = new SessionInfo
         { ChannelCount = 6, ChannelUnits = ["nT", "nT", "nT", "µT", "μT", "uT"] };
-        var map = typeof(SessionListViewModel).GetMethod("CorrectionMapping", BindingFlags.NonPublic | BindingFlags.Static)!;
-        int[] Invoke(string channels, bool second, string unit) =>
-            (int[])map.Invoke(null, [channels, session, second, new OrthogonalityParams { Unit = unit, Offset = [100, 200, 300] }])!;
+        int[] Map(string channels, string unit, int[]? suggestion = null) =>
+            SessionListViewModel.CorrectionMapping(channels, session, suggestion,
+                new OrthogonalityParams { Unit = unit, Offset = [100, 200, 300] });
 
-        Assert.Equal(new[] { 0, 1, 2 }, Invoke("0,1,2", false, "nT"));
-        Assert.Equal(new[] { 3, 4, 5 }, Invoke("3,4,5", true, "uT"));
-        Assert.IsType<ArgumentException>(Assert.Throws<TargetInvocationException>(() => Invoke("3,4,5", true, "nT")).InnerException);
-        Assert.IsType<ArgumentException>(Assert.Throws<TargetInvocationException>(() => Invoke("0,1,2", false, "")).InnerException);
+        Assert.Equal(new[] { 0, 1, 2 }, Map("0,1,2", "nT"));
+        Assert.Equal(new[] { 3, 4, 5 }, Map("3,4,5", "uT"));
+        Assert.Equal(new[] { 3, 4, 5 }, Map("", "uT", [3, 4, 5]));
+        Assert.Throws<ArgumentException>(() => Map("3,4,5", "nT"));
+        Assert.Throws<ArgumentException>(() => Map("0,1,2", ""));
+        Assert.Throws<ArgumentException>(() => Map("", "nT", [3, 4, 5]));
     }
 
     [Fact]

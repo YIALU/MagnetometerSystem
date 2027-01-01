@@ -72,6 +72,25 @@ v0.7.3 对应 [Issue #60 第 4 步](https://github.com/YIALU/MagnetometerSystem/
 
 ## 当前证据与缺口
 
+### v0.7.4 双探头联合校正
+
+- `StorageFaultAcquisitionTests.PreviewExceptionStopsAndStillClosesTheAcceptedTail` 在有效帧后接入残帧，再让预览读取失败。9 字节输入应接纳、提交 1 条，剩余 3 字节未接纳。`PreviewFailurePreservesEveryCompleteFrameAndCountsTheLateTailOnce` 加入停收期间抵达的尾块，核对两条完整读数、显示和原始入库顺序。另用 `HeadlessAcquisitionTests` 检查重连、坏帧与重同步后帧首位置与原始报文索引一致。
+- `BusyDatabaseMessageTests.CalibrationHistoryFailure_IsReportedWhileTheParametersAreSaved` 用 120 个合成样本拟合，单独拒绝历史表写入，核对参数仍可读取、故障提示和重试后的配置 ID、历史条数与矩阵。没有匹配样本批次的结果不得借用界面单位保存。
+- `DualProbeCalculatorTests` 和 `PairedCalibrationCsvImporterTests` 用可重复的合成三分量校验偏置、正旋转、平移、共享参考场、退化输入和 nT/uT/mT/T 换算。重点核对单侧第 4 点异常时，双方内参只用同一批 47 点，原点号和复算值保留。手动 43 对、其他来源 100 对为拟合下限，矢量差恰为 40 nT 时不通过。
+- `JointCorrectionTests`、`JointCorrectionPersistenceTests` 和 `HeadlessAcquisitionTests.JointDisplay_OnlyTransformsTheDisplayStreamAndPreservesFirstAndLastFrames` 检查重复改正、旧配置、联合配置缺项、映射和单位，利用本机 TCP 回环和临时 SQLite 核对首尾帧原始值。
+- `CsvExporterTests.PairedCalibration_RoundTripOnlyUnambiguousRawExports` 通过临时 SQLite 实际导出三种数据源，分别核对带表头和无表头的回导。另验全空 TSV 行、数字时间和超大稀疏点号。外部断号只提示，固定手动姿态缺号和真实缺测行均不能全批通过。
+- `LiveCalibrationCollectorTests.JointRetake_UsesOnlyFramesWhoseFirstByteArrivedAfterStart` 在本机 TCP 回环阻塞解析，分别使用接收队列与原始报文回读，验证旧十帧、跨界半帧、交织、调钟、取消与重连。核对最终两组三轴仅取十条新帧均值，原始表仍保存全部 40 帧。
+- `CalibrationWizardTests` 延迟第一次写入，在等待时切换模式、重算及改变参数，核对两组参数、序列号、备注和历史归属。另验重入、首写失败与第二组写入失败。配置库测试修改临时库中的单条联合记录，检查坏项可见、不可应用或导出，旧窗口无法覆盖，健康配置可用。
+- `CalibrationWizardTests.ReversedSession_SwitchingModesFitsAndReplaysByProbeNumber` 把 100 对同步原始值按 X2、X1、Y2、Y1、Z2、Z1 存入临时库。分别先选联合、先独立加载再切联合，核对两套偏置、旋转方向、保存、回放与切回独立后的顺序。另验未知或重名时手选、切换前在途读取失效和断开后不能跳过核对。
+- `IndependentOrder_` 用例覆盖反序会话先联合再切独立和直接独立加载，保存 P 与 P_第二组后重读 SQLite。验证实时首帧、回放、批量和 CSV 回读结果。合成球面首行两路 Z 均为 47520 nT，100 行逐轴核对。另测正序、CCT-5、单探头、改列序、手工确认和旧配置冲突。映射不可靠时不得先写版本或文件。Windows 上还需看编辑框的默认值、手工覆盖及批量确认框所列序号。
+- `HeadlessAcquisitionTests.Display_ZeroAcceptedFramesStillBindTheSessionLayout` 在第一会话没有有效帧时切换到第二会话。覆盖开机前或会话中设置独立、联合快照，同布局正常改正，换布局时保留原值并提示，更新映射后下一帧可用。
+- `JointBatch_Changing` 切换联合配置或仅换内含的第二组，手填第一组后仍需确认第二组。检查确认前和确认期间切换都不会写入旧改正或 CSV。`JointManual_AfterIndependentCollection` 以交错六轴独立采满 48 点，切至联合重采，核对记录、取消、重算与来源改变。
+- `ProfileRefresh_AllEntries` 在临时 SQLite 中更新同 ID 参数，检查实时下一帧、回放、批量结果和 CSV，并模拟换源时回写空选项。Windows 上另跑 `CorrectionProfileBindingTests`，以 STA 窗口内真实 ComboBox 检查三处双向绑定、第二组筛选、手填序号和删除后的选择。
+- `JointCorrectionWorkflowTests` 从双三轴 ASCII 同布局重连，再切换 CCT-5 或原地修改通道。同步送入合成首帧，检查实时、回放、批量数值和顺序一致，原始入库值不变。连接中切换协议，核对旧会话不会使用新布局的快照。加载重名、缺轴、未知轴名的会话后，应要求重新填写映射。手工清空或选用其他独立参数后，检查已保存原始值和历史版本未变。
+- 在 Windows 运行 `dotnet test MagnetometerSystem.sln -c Debug --filter "FullyQualifiedName~Joint|FullyQualifiedName~DualProbe|FullyQualifiedName~PairedCalibration|FullyQualifiedName~CalibrationWizard|FullyQualifiedName~CalibrationLibrary|FullyQualifiedName~FittingChannelMap|FullyQualifiedName~OrthogonalityFittingLayout|FullyQualifiedName~IndependentOrder_|FullyQualifiedName~ZeroAcceptedFrames"`，覆盖上述用例和 App 结果图表。再跑完整回归，复核单三轴及双三轴独立模式。
+- Windows 人工检查时，手动 48 点选双探头联合模式，令一侧单点总场明显偏大。核对两列总场 σ、全点及有效点统计，切换总场、矢量差、三轴差曲线，定位异常点。有效点通过时若尚有排除点，应禁止保存。取消重采应保留原记录，完成重采应只替换所选姿态的两路数据并自动重算。全批通过后保存、重启、重载配置，核对两组通道顺序、参考场与对齐结果。
+- 真实设备另验两探头同步、单位、轴向、姿态复现和磁场均匀性。对同一帧比对实时显示、历史回放和批量导出，禁用后核对原值。模拟输入及本机回环不能证明探头实际同步或测量精度。
+
 ### v0.7.2 离线还原与异常恢复
 
 - `OfflineRestoreTests` 用真实 v1 写入器生成目录，分别破坏清单、索引头、行 CRC、范围、原文和尾部，校验三类范围、未正常结束状态、无索引查看、异协议重算以及操作前后所有源文件逐字节一致。覆盖分块、重连、时钟回拨、CTMBS 双向跨日、二进制坏校验和全拒收。

@@ -159,8 +159,17 @@ public partial class ConnectionViewModel : ObservableObject
     [ObservableProperty]
     private OrthogonalityParams? _secondOrthogonalityProfile;
 
-    [ObservableProperty] private string _firstOrthogonalityChannelsText = "";
-    [ObservableProperty] private string _secondOrthogonalityChannelsText = "";
+    private readonly CorrectionChannelSelection _channels = new();
+    public string FirstOrthogonalityChannelsText
+    {
+        get => _channels.First;
+        set { _channels.First = value; OnPropertyChanged(); UpdateDisplay(); }
+    }
+    public string SecondOrthogonalityChannelsText
+    {
+        get => _channels.Second;
+        set { _channels.Second = value; OnPropertyChanged(); UpdateDisplay(); }
+    }
 
     private const int MaxRawDataLines = 200;
 
@@ -234,13 +243,56 @@ public partial class ConnectionViewModel : ObservableObject
 
     partial void OnShowHexChanged(bool value) => UpdateDisplay();
     partial void OnIsOrthogonalityCorrectionEnabledChanged(bool value) => UpdateDisplay();
-    partial void OnActiveOrthogonalityProfileChanged(OrthogonalityParams? value) => UpdateDisplay();
-    partial void OnSecondOrthogonalityProfileChanged(OrthogonalityParams? value) => UpdateDisplay();
-    partial void OnFirstOrthogonalityChannelsTextChanged(string value) => UpdateDisplay();
-    partial void OnSecondOrthogonalityChannelsTextChanged(string value) => UpdateDisplay();
+    [RelayCommand]
+    private void ClearSecondProfile() => SecondOrthogonalityProfile = null;
 
-    private void UpdateDisplay() => _engine.SetDisplay(new(ShowHex, IsOrthogonalityCorrectionEnabled,
-        ActiveOrthogonalityProfile, SecondOrthogonalityProfile, FirstOrthogonalityChannelsText, SecondOrthogonalityChannelsText));
+    public IEnumerable<OrthogonalityParams> IndependentProfiles => AvailableOrthogonalityProfiles.Where(p => p.Joint == null);
+    public bool CanSelectSecondProfile => ActiveOrthogonalityProfile?.Joint == null;
+
+    partial void OnActiveOrthogonalityProfileChanged(OrthogonalityParams? value)
+    {
+        if (_channels.Reloading) return;
+        if (value?.Joint != null) SecondOrthogonalityProfile = null;
+        OnPropertyChanged(nameof(CanSelectSecondProfile));
+        UpdateDisplay();
+    }
+
+    partial void OnSecondOrthogonalityProfileChanged(OrthogonalityParams? value) => UpdateDisplay();
+    private AcquisitionChannelLayout? _correctionLayout;
+    private bool _initialLayout = true;
+
+    partial void OnProtocolConfigChanged(ProtocolConfig value) => RefreshCorrectionLayout();
+
+    // 通道表和帧段编辑会原地修改协议对象，不触发协议属性的 setter。
+    internal void RefreshCorrectionLayout()
+    {
+        if (ActiveOrthogonalityProfile != null || _correctionLayout != null) UpdateDisplay();
+        _initialLayout = false;
+    }
+
+    private void UpdateDisplay()
+    {
+        if (_channels.Reloading) return;
+        var first = ActiveOrthogonalityProfile;
+        var second = SecondOrthogonalityProfile;
+        if (first != null || _correctionLayout != null || _channels.HasManualInput)
+        {
+            // 编辑器允许原地修改通道。连接前按实际布局重核，两组索引一起发布。
+            var layout = new AcquisitionChannelLayout(ProtocolConfig);
+            var changed = _correctionLayout != null && !layout.Matches(_correctionLayout);
+            // 兼容旧单探头初始化时先填写显式索引再装入首个协议。首次连接后不再跨布局保留。
+            var initialSingle = changed && _initialLayout && first is { Joint: null, Probe: null } && second == null
+                && ProtocolConfig.DerivedChannelUnits.Count(u => OrthogonalityParams.CanonicalUnit(u).Length > 0) == 3;
+            _correctionLayout = layout;
+            var previous = (_channels.First, _channels.Second);
+            _channels.Refresh(layout.SuggestCorrection(first, second), first, second, changed && !initialSingle);
+            if (previous.First != _channels.First) OnPropertyChanged(nameof(FirstOrthogonalityChannelsText));
+            if (previous.Second != _channels.Second) OnPropertyChanged(nameof(SecondOrthogonalityChannelsText));
+        }
+
+        _engine.SetDisplay(new(ShowHex, IsOrthogonalityCorrectionEnabled, first, second,
+            FirstOrthogonalityChannelsText, SecondOrthogonalityChannelsText, _correctionLayout));
+    }
 
     [RelayCommand]
     private async Task ConnectAsync()
@@ -268,6 +320,7 @@ public partial class ConnectionViewModel : ObservableObject
             _lastDiagnostic = null;
             ShowHex = ProtocolConfig.Category == ProtocolCategory.Binary;
             UpdateDisplay();
+            _initialLayout = false;
             StatusMessage = "正在准备采集会话...";
             Serilog.Log.Information("开始采集: {Endpoint}，协议 {Protocol}，标称采样率 {SampleRate} Hz",
                 DescribeEndpoint(config), ProtocolConfig.Name, SampleRate);
@@ -491,6 +544,7 @@ public partial class ConnectionViewModel : ObservableObject
                 : nextIndex * 8,
             DataType = FieldDataType.Double,
         });
+        RefreshCorrectionLayout();
         OnPropertyChanged(nameof(ProtocolConfig));
     }
 
@@ -502,6 +556,7 @@ public partial class ConnectionViewModel : ObservableObject
             ProtocolConfig.FieldMappings.Remove(field);
             int index = 0;
             foreach (var mapping in ProtocolConfig.FieldMappings.OrderBy(f => f.ChannelIndex)) mapping.ChannelIndex = index++;
+            RefreshCorrectionLayout();
             OnPropertyChanged(nameof(ProtocolConfig));
         }
     }
@@ -579,6 +634,7 @@ public partial class ConnectionViewModel : ObservableObject
         {
             ProtocolSegments[i].ComputedOffset = ProtocolConfig.Segments[i].ComputedOffset;
         }
+        RefreshCorrectionLayout();
         OnPropertyChanged(nameof(ProtocolConfig));
         OnPropertyChanged(nameof(TotalFrameLength));
     }
@@ -743,11 +799,16 @@ public partial class ConnectionViewModel : ObservableObject
         try
         {
             var profiles = await _calibrationRepository.GetOrthogonalityProfilesAsync();
-            AvailableOrthogonalityProfiles.Clear();
-            foreach (var profile in profiles)
-            {
-                AvailableOrthogonalityProfiles.Add(profile);
-            }
+            _channels.ReloadProfiles(profiles, ActiveOrthogonalityProfile, SecondOrthogonalityProfile,
+                (available, first, second) =>
+                {
+                    AvailableOrthogonalityProfiles = available;
+                    OnPropertyChanged(nameof(IndependentProfiles));
+                    ActiveOrthogonalityProfile = first;
+                    SecondOrthogonalityProfile = second;
+                });
+            OnPropertyChanged(nameof(CanSelectSecondProfile));
+            UpdateDisplay();
         }
         catch (Exception ex)
         {

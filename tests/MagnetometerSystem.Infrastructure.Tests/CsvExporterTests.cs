@@ -1,3 +1,4 @@
+using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
@@ -43,6 +44,55 @@ public class CsvExporterTests : IAsyncLifetime
         }
         catch { }
         return Task.CompletedTask;
+    }
+
+    [Theory]
+    [InlineData(ExportDataSource.Raw, true, false, true)]
+    [InlineData(ExportDataSource.Raw, false, false, true)]
+    [InlineData(ExportDataSource.Raw, true, true, true)]
+    [InlineData(ExportDataSource.Raw, false, true, false)] // 无表头的额外列无法与其他通道区分
+    [InlineData(ExportDataSource.Corrected, true, true, false)]
+    [InlineData(ExportDataSource.Corrected, false, true, false)]
+    [InlineData(ExportDataSource.Corrected, false, false, false)]
+    [InlineData(ExportDataSource.RawAndCorrected, true, true, false)]
+    [InlineData(ExportDataSource.RawAndCorrected, false, true, false)]
+    [InlineData(ExportDataSource.RawAndCorrected, false, false, false)]
+    public async Task PairedCalibration_RoundTripOnlyUnambiguousRawExports(
+        ExportDataSource source, bool header, bool flags, bool accepted)
+    {
+        var id = await _storageService.StartSessionAsync("paired", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 6,
+            ChannelNamesOverride = ["X1", "Y1", "Z1", "X2", "Y2", "Z2"],
+            ChannelUnitsOverride = Enumerable.Repeat("nT", 6).ToArray()
+        }, new ConnectionConfig());
+        double[] raw = [1, 2, 3, 4, 5, 6];
+        await _storageService.SaveReadingsAsync([new MagnetometerReading
+        {
+            SessionId = id, Timestamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc), ChannelValues = raw
+        }]);
+        await _storageService.EndSessionAsync(id);
+        var reading = Assert.Single(await _storageService.GetReadingsAsync(id));
+        const string version = "ortho-joint-v1|a[0,1,2]|b[3,4,5]|test";
+        await _storageService.SaveCorrectedReadingsAsync([
+            CorrectedReading.FromOriginal(reading, [11, 12, 13, 14, 15, 16], version)
+        ]);
+        await _exporter.ExportAsync(id, _csvPath, new ExportOptions
+        {
+            IncludeHeader = header, IncludeUnits = true, IncludeCalibratedData = flags,
+            Source = source, CorrectionProfileId = version
+        });
+        var imported = CalibrationCsvImporter.ParsePaired(await File.ReadAllLinesAsync(_csvPath));
+        if (!accepted)
+        {
+            Assert.NotNull(imported.Error);
+            Assert.Empty(imported.First);
+            Assert.Empty(imported.Second);
+            return;
+        }
+        Assert.Null(imported.Error);
+        Assert.Equal(raw[..3], Assert.Single(imported.First));
+        Assert.Equal(raw[3..], Assert.Single(imported.Second));
     }
 
     private static SensorConfig CreateDefaultConfig() => new()

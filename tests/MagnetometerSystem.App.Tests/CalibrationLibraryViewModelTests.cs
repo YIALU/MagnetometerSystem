@@ -27,6 +27,30 @@ public class CalibrationLibraryViewModelTests
     }
 
     [Fact]
+    public async Task JointDamageOnRefresh_ClearsOldSelectionAndDisablesBothExportsOnlyForTheBadRow()
+    {
+        var (vm, repository, dialogs) = await CreateAsync(Profile("A"), Profile("B"));
+        vm.SelectedSavedProfile = vm.SavedProfiles[0];
+        repository.Profiles[0] = new OrthogonalityParams
+        {
+            Id = vm.SelectedSavedProfile.Id, Name = "A", LoadError = "联合配置损坏"
+        };
+        await vm.LoadSavedProfilesCommand.ExecuteAsync(null);
+        Assert.Null(vm.SelectedSavedProfile);
+        Assert.Contains("损坏", vm.LibraryStatus);
+        Assert.Equal(2, vm.SavedProfiles.Count);
+        vm.SelectedSavedProfile = vm.SavedProfiles[0];
+        Assert.False(vm.ExportSelectedProfileCsvCommand.CanExecute(null));
+        Assert.False(vm.ExportSelectedProfileJsonCommand.CanExecute(null));
+        await vm.ExportSelectedProfileCsvCommand.ExecuteAsync(null);
+        await vm.ExportSelectedProfileJsonCommand.ExecuteAsync(null);
+        Assert.Empty(dialogs.SaveFileRequests);
+        vm.SelectedSavedProfile = vm.SavedProfiles[1];
+        Assert.True(vm.ExportSelectedProfileCsvCommand.CanExecute(null));
+        Assert.True(vm.ExportSelectedProfileJsonCommand.CanExecute(null));
+    }
+
+    [Fact]
     public async Task DeleteAsksFirstAndKeepsTheProfileWhenDeclined()
     {
         var (vm, repository, dialogs) = await CreateAsync(Profile("探头 A"), Profile("探头 B"));

@@ -13,7 +13,7 @@ namespace MagnetometerSystem.App.Services;
 /// <param name="Manual">手动模式：每点取上一次记录或换点之后最近 10 条读数的均值；否则每条读数都是一个样本。</param>
 /// <param name="Generation">样本集里这一批的代号。</param>
 public sealed record LiveCalibrationPlan(
-    int[] Map, string[] Labels, IReadOnlyList<string> LayoutNames, IReadOnlyList<string> LayoutUnits, bool Manual, long Generation);
+    int[] Map, string[] Labels, IReadOnlyList<string> LayoutNames, IReadOnlyList<string> LayoutUnits, bool Manual, long Generation, int? RetakePoint = null);
 
 /// <summary>记录一个手动点的结果：<see cref="Error"/> 为 null 时 <see cref="Sample"/> 已加入样本集，原始 CSV 已写入对应的行。</summary>
 /// <param name="Sample">第一组三轴的均值样本。</param>
@@ -50,6 +50,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     private readonly Queue<MagnetometerReading> _recentReadings = new(RecentBufferSize);
     private readonly List<double[]> _pendingUiSamples = new();
     private LiveCalibrationPlan? _plan;   // 采集中为本次采集的参数，否则为 null
+    private Action<MagnetometerReading>? _readingHandler;
     private int _uiFlushPending;
     private long _lastLiveValues;        // 上次显示实时值的计时；0 表示还没有显示过
     private int? _currentPoint;          // 手动模式的当前点（从 0 开始）；全部已记录时为 null
@@ -58,6 +59,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     private TimeSpan _lastReadingAt;
     private IDeviceConnection? _watched; // 正在监听状态的连接：TCP 自动重连时连接对象不变，只有状态事件
     private long _readingSegment;
+    private long _poseStart;            // 换姿态时已经接收的字节总数，包含排队中尚未解析的部分
     private bool _linkDown;              // 断开之后还没有收到新读数
 
     /// <param name="dataBus">读数来源，以及链路条上的手动采集状态。</param>
@@ -96,6 +98,9 @@ public sealed class LiveCalibrationCollector : IDisposable
         get { lock (_gate) return _recentReadings.Count; }
     }
 
+    /// <summary>从结果页返回的单点重采期间锁定姿态，不能切换或清空其它点。</summary>
+    public bool IsRetaking { get { lock (_gate) return _plan?.RetakePoint != null; } }
+
     /// <summary>手动模式的当前点（从 0 开始）；全部已记录或未在手动采集时为 null。</summary>
     public int? CurrentPoint
     {
@@ -117,23 +122,28 @@ public sealed class LiveCalibrationCollector : IDisposable
             _plan = plan;
             _recentReadings.Clear();
             _pendingUiSamples.Clear();
-            _currentPoint = 0;
+            _currentPoint = plan.RetakePoint ?? 0;
+            _poseStart = _dataBus.ReceivePosition;
             _expectedPoint = 0;
             _manualStatus = "";
             _lastReadingAt = Clock();
+            Interlocked.Exchange(ref _lastLiveValues, 0);
             _readingSegment = _dataBus.ReadingSegment;
             _linkDown = false;
             Watch(_dataBus.CurrentConnection);
-            if (plan.Manual) _dataBus.ManualOrthoState.Update(true, 0, _recorder.FilePath, "等待数据缓冲...", false);
+            if (plan.Manual) _dataBus.ManualOrthoState.Update(true, _samples.Count, _recorder.FilePath, "等待数据缓冲...", false);
         }
         _dataBus.ConnectionChanged += OnConnectionChanged;
-        _dataBus.ReadingReceived += OnReadingReceived;
+        // 总线可能已经复制了上一次订阅的委托。即使复用原批次的代号，也不能让在途旧读数进入重采窗口。
+        _readingHandler = reading => OnReadingReceived(reading, plan);
+        _dataBus.ReadingReceived += _readingHandler;
     }
 
     /// <summary>界面线程：停止采集，结束链路条的手动状态，并把还没显示的样本交给界面。</summary>
     public void Stop()
     {
-        _dataBus.ReadingReceived -= OnReadingReceived;
+        _dataBus.ReadingReceived -= _readingHandler;
+        _readingHandler = null;
         _dataBus.ConnectionChanged -= OnConnectionChanged;
         lock (_gate)
         {
@@ -147,7 +157,8 @@ public sealed class LiveCalibrationCollector : IDisposable
     /// <summary>释放：停止采集并丢弃还没显示的样本，不再通知界面。</summary>
     public void Dispose()
     {
-        _dataBus.ReadingReceived -= OnReadingReceived;
+        _dataBus.ReadingReceived -= _readingHandler;
+        _readingHandler = null;
         _dataBus.ConnectionChanged -= OnConnectionChanged;
         lock (_gate)
         {
@@ -214,11 +225,11 @@ public sealed class LiveCalibrationCollector : IDisposable
     };
 
     /// <summary>接收线程上的读数回调。测试直接调用它，模拟退订前已经开始、停止采集后才执行完的回调。</summary>
-    internal void OnReadingReceived(MagnetometerReading reading)
+    internal void OnReadingReceived(MagnetometerReading reading, LiveCalibrationPlan? subscription = null)
     {
         LiveCalibrationPlan? plan;
         lock (_gate) plan = _plan;
-        if (plan == null) return;
+        if (plan == null || subscription != null && !ReferenceEquals(plan, subscription)) return;
 
         // 连接的通道布局与开始采集时不同，或读数通道数与协议不符：不混入这批数据，在界面线程停止采集。
         string? layoutProblem = null;
@@ -237,7 +248,7 @@ public sealed class LiveCalibrationCollector : IDisposable
         lock (_gate)
         {
             if (!ReferenceEquals(_plan, plan)) return;
-            if (plan.Manual && !_dataBus.IsCurrentReadingSegment) return;
+            if (plan.Manual && (!_dataBus.IsCurrentReadingSegment || reading.ReceiveOffset < _poseStart)) return;
             long segment = _dataBus.ReadingSegment;
             if (_readingSegment != 0 && segment != _readingSegment) MarkLinkDown();
             _readingSegment = segment;
@@ -314,6 +325,8 @@ public sealed class LiveCalibrationCollector : IDisposable
 
             var avg = new double[n];
             for (int i = 0; i < n; i++) avg[i] = sums[i] / validCount;
+            if (plan.RetakePoint != null && avg.Any(v => !double.IsFinite(v)))
+                return Rejected("新读数含无效分量，原点已保留。请等两路读数稳定后再记录。", buffered);
             var first = new[] { avg[0], avg[1], avg[2] };
             var change = _samples.TryRecordPoint(plan.Generation, current, first, n == 6 ? new[] { avg[3], avg[4], avg[5] } : null);
             if (change == null) return null;
@@ -322,7 +335,7 @@ public sealed class LiveCalibrationCollector : IDisposable
             else if (current != _expectedPoint) _recorder.AppendComment($"下一行是第 {current + 1} 点");
             _recorder.AppendPoint(lastTs, avg);
             _expectedPoint = current + 1;
-            MoveTo(NextUnrecorded(current));
+            MoveTo(plan.RetakePoint != null ? null : NextUnrecorded(current));
             return new ManualPointResult(first, change.Count, buffered, validCount, null, current, change.Index, change.Replaced);
         }
     }
@@ -335,7 +348,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     {
         lock (_gate)
         {
-            if (_plan is not { Manual: true } plan || _samples.TryUndoPoint(plan.Generation) is not { } change) return null;
+            if (_plan is not { Manual: true, RetakePoint: null } plan || _samples.TryUndoPoint(plan.Generation) is not { } change) return null;
             _recorder.AppendComment(change.Replaced
                 ? $"已撤销第 {change.Point + 1} 点的重录，恢复之前的样本"
                 : $"已撤销第 {change.Point + 1} 点");
@@ -350,7 +363,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     {
         lock (_gate)
         {
-            if (_plan is not { Manual: true } || point is < 0 or >= ManualPoses.Count) return false;
+            if (_plan is not { Manual: true, RetakePoint: null } || point is < 0 or >= ManualPoses.Count) return false;
             if (point != _currentPoint) MoveTo(point);
             return true;
         }
@@ -361,7 +374,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     {
         lock (_gate)
         {
-            if (_plan is not { Manual: true } || _currentPoint is not { } current) return false;
+            if (_plan is not { Manual: true, RetakePoint: null } || _currentPoint is not { } current) return false;
             var next = NextUnrecorded(current);
             if (next == current) return false;
             MoveTo(next);
@@ -390,6 +403,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     private void MoveTo(int? point)
     {
         _currentPoint = point;
+        _poseStart = _dataBus.ReceivePosition;
         _recentReadings.Clear();
         PublishManualState();
     }
@@ -399,7 +413,7 @@ public sealed class LiveCalibrationCollector : IDisposable
     {
         lock (_gate)
         {
-            if (_plan is not { Manual: true } plan) return null;
+            if (_plan is not { Manual: true, RetakePoint: null } plan) return null;
             int removed = _samples.TryClear(plan.Generation);
             if (removed < 0) return null;
             _recorder.AppendComment($"已清空之前的 {removed} 点，重新记录");

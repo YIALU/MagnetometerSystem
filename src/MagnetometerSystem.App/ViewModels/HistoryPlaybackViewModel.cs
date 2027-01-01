@@ -113,11 +113,17 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private OrthogonalityParams? _selectedSecondProfile;
 
-    [ObservableProperty]
-    private string _firstChannelIndices = "0,1,2";
-
-    [ObservableProperty]
-    private string _secondChannelIndices = "3,4,5";
+    private readonly CorrectionChannelSelection _channels = new();
+    public string FirstChannelIndices
+    {
+        get => _channels.First;
+        set { _channels.First = value; OnPropertyChanged(); }
+    }
+    public string SecondChannelIndices
+    {
+        get => _channels.Second;
+        set { _channels.Second = value; OnPropertyChanged(); }
+    }
 
     public HistoryPlaybackViewModel(IDataStorageService storageService, DataBus dataBus,
         OrthogonalityCorrector orthogonalityCorrector, ICalibrationRepository calibrationRepository)
@@ -146,9 +152,16 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         try
         {
             var profiles = await _calibrationRepository.GetOrthogonalityProfilesAsync();
-            AvailableProfiles.Clear();
-            foreach (var p in profiles)
-                AvailableProfiles.Add(p);
+            _channels.ReloadProfiles(profiles, SelectedOrthogonalityProfile, SelectedSecondProfile,
+                (available, first, second) =>
+                {
+                    AvailableProfiles = available;
+                    OnPropertyChanged(nameof(IndependentProfiles));
+                    SelectedOrthogonalityProfile = first;
+                    SelectedSecondProfile = second;
+                });
+            OnPropertyChanged(nameof(CanSelectSecondProfile));
+            RefreshCorrectionChannels();
         }
         catch (Exception ex)
         {
@@ -499,7 +512,39 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         StopCommand.NotifyCanExecuteChanged();
     }
 
-    partial void OnLoadedSessionChanged(SessionInfo? value) => OnPropertyChanged(nameof(LoadedChannelSummary));
+    partial void OnLoadedSessionChanged(SessionInfo? value)
+    {
+        OnPropertyChanged(nameof(LoadedChannelSummary));
+        RefreshCorrectionChannels(layoutChanged: true);
+    }
+
+    private void RefreshCorrectionChannels(bool layoutChanged = false)
+    {
+        if (_channels.Reloading) return;
+        var suggestion = LoadedSession is { } session && session.ChannelNames.Length == session.ChannelCount
+            ? FittingChannelMap.SuggestCorrection(session.ChannelNames, session.ChannelUnits,
+                SelectedOrthogonalityProfile, SelectedSecondProfile) : default;
+        _channels.Refresh(suggestion, SelectedOrthogonalityProfile, SelectedSecondProfile, layoutChanged);
+        OnPropertyChanged(nameof(FirstChannelIndices));
+        OnPropertyChanged(nameof(SecondChannelIndices));
+    }
+
+    public IEnumerable<OrthogonalityParams> IndependentProfiles => AvailableProfiles.Where(p => p.Joint == null);
+    public bool CanSelectSecondProfile => SelectedOrthogonalityProfile?.Joint == null;
+
+    partial void OnSelectedOrthogonalityProfileChanged(OrthogonalityParams? value)
+    {
+        if (_channels.Reloading) return;
+        if (value?.Joint != null) SelectedSecondProfile = null;
+        OnPropertyChanged(nameof(CanSelectSecondProfile));
+        RefreshCorrectionChannels();
+    }
+
+    partial void OnSelectedSecondProfileChanged(OrthogonalityParams? value) => RefreshCorrectionChannels();
+
+    private int[]? ReadSecondIndices() =>
+        (SelectedOrthogonalityProfile?.Joint?.Second ?? SelectedSecondProfile) is { } other
+            ? ReadMagneticChannelIndices(SecondChannelIndices, other) : null;
 
     [RelayCommand]
     private void ClearSecondProfile() => SelectedSecondProfile = null;
@@ -552,10 +597,12 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
     private void PublishPlaybackReading(MagnetometerReading source)
     {
         var reading = source.DeepClone();
-        if (IsOrthogonalityCorrectionEnabled && SelectedOrthogonalityProfile != null)
-            reading = _orthogonalityCorrector.ApplyToReading(SelectedOrthogonalityProfile,
-                SelectedSecondProfile, reading, ReadMagneticChannelIndices(FirstChannelIndices, SelectedOrthogonalityProfile),
-                SelectedSecondProfile == null ? null : ReadMagneticChannelIndices(SecondChannelIndices, SelectedSecondProfile));
+        if (IsOrthogonalityCorrectionEnabled)
+        {
+            var first = SelectedOrthogonalityProfile ?? throw new ArgumentException("请选择有效校正参数，或关闭正交度校正。");
+            reading = _orthogonalityCorrector.ApplyToReading(first, SelectedSecondProfile, reading,
+                ReadMagneticChannelIndices(FirstChannelIndices, first), ReadSecondIndices());
+        }
         // 历史数据只发送到显示总线，不能依赖全局标志阻止它进入原始保存链路。
         _dataBus.PublishProcessedReading(reading);
     }
@@ -576,7 +623,7 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
         try
         {
             var first = ReadMagneticChannelIndices(FirstChannelIndices, SelectedOrthogonalityProfile);
-            var second = SelectedSecondProfile == null ? null : ReadMagneticChannelIndices(SecondChannelIndices, SelectedSecondProfile);
+            var second = ReadSecondIndices();
             foreach (var count in _readings.Select(r => r.ChannelValues.Length).Distinct())
                 _orthogonalityCorrector.ApplyToReading(SelectedOrthogonalityProfile,
                     SelectedSecondProfile, new MagnetometerReading { ChannelValues = new double[count] }, first, second);
@@ -591,9 +638,9 @@ public partial class HistoryPlaybackViewModel : ObservableObject, IDisposable
 
     private static int[] ParseChannelIndices(string text)
     {
-        var parts = text.Split([',', '，', ' '], StringSplitOptions.RemoveEmptyEntries);
+        var parts = text.Split([',', '，', ';', ' '], StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 3 || parts.Any(part => !int.TryParse(part, out _)))
-            throw new ArgumentException("每组请输入三个从 0 开始的通道索引，例如 0,1,2。");
+            throw new ArgumentException("无法确认配置对应的探头或轴顺序，请按已加载会话的 X、Y、Z 顺序明确填写每组三个通道索引（从 0 开始）。");
         return parts.Select(int.Parse).ToArray();
     }
 

@@ -46,27 +46,65 @@
         <!-- 选中配置的参数 -->
         <Border DockPanel.Dock="Bottom" BorderBrush="{DynamicResource Line2Brush}" BorderThickness="0,1,0,0" Padding="14,12"
                 Visibility="{Binding SelectedSavedProfile, Converter={StaticResource NullToCollapsed}}">
-            <WrapPanel>
-                <StackPanel Margin="0,0,28,0">
-                    <TextBlock Text="补偿矩阵 M" Style="{StaticResource FieldLabel}"/>
-                    <Border Style="{StaticResource MatrixBox}">
-                        <ItemsControl ItemsSource="{Binding SelectedSavedProfile.CompensationMatrix}" ItemTemplate="{StaticResource NumberCell}"
-                                      ItemsPanel="{StaticResource ThreeColumns}" Focusable="False"/>
-                    </Border>
-                </StackPanel>
-                <StackPanel Margin="0,0,28,0">
-                    <TextBlock Style="{StaticResource FieldLabel}"><Run Text="偏移 O（"/><Run Text="{Binding SelectedSavedProfile.UnitDisplay, Mode=OneWay}"/><Run Text="）"/></TextBlock>
-                    <Border Style="{StaticResource MatrixBox}">
-                        <ItemsControl ItemsSource="{Binding SelectedSavedProfile.Offset}" ItemTemplate="{StaticResource NumberCell}"
-                                      ItemsPanel="{StaticResource ThreeColumns}" Focusable="False"/>
-                    </Border>
-                    <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0" Text="B改正 = M ×（B原始 − O）"/>
-                </StackPanel>
-                <StackPanel MaxWidth="360">
-                    <TextBlock Text="备注" Style="{StaticResource FieldLabel}"/>
-                    <TextBlock Text="{Binding SelectedSavedProfile.Notes, TargetNullValue=（无）}" TextWrapping="Wrap"/>
-                </StackPanel>
-            </WrapPanel>
+            <StackPanel>
+                <TextBlock Text="{Binding SelectedSavedProfile.LoadError}" TextWrapping="Wrap" Foreground="{DynamicResource ErrBrush}"
+                           Visibility="{Binding SelectedSavedProfile.LoadError, Converter={StaticResource NullToCollapsed}}"/>
+                <WrapPanel>
+                    <WrapPanel.Style>
+                        <Style TargetType="WrapPanel">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding SelectedSavedProfile.LoadError}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </WrapPanel.Style>
+                    <StackPanel Margin="0,0,28,0">
+                        <TextBlock Text="补偿矩阵 M" Style="{StaticResource FieldLabel}"/>
+                        <Border Style="{StaticResource MatrixBox}">
+                            <ItemsControl ItemsSource="{Binding SelectedSavedProfile.CompensationMatrix}" ItemTemplate="{StaticResource NumberCell}"
+                                          ItemsPanel="{StaticResource ThreeColumns}" Focusable="False"/>
+                        </Border>
+                    </StackPanel>
+                    <StackPanel Margin="0,0,28,0">
+                        <TextBlock Style="{StaticResource FieldLabel}"><Run Text="偏移 O（"/><Run Text="{Binding SelectedSavedProfile.UnitDisplay, Mode=OneWay}"/><Run Text="）"/></TextBlock>
+                        <Border Style="{StaticResource MatrixBox}">
+                            <ItemsControl ItemsSource="{Binding SelectedSavedProfile.Offset}" ItemTemplate="{StaticResource NumberCell}"
+                                          ItemsPanel="{StaticResource ThreeColumns}" Focusable="False"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0" Text="B改正 = M ×（B原始 − O）"/>
+                    </StackPanel>
+                    <StackPanel MaxWidth="360">
+                        <TextBlock Text="备注" Style="{StaticResource FieldLabel}"/>
+                        <TextBlock Text="{Binding SelectedSavedProfile.Notes, TargetNullValue=（无）}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </WrapPanel>
+                <Expander Margin="0,8,0,0" Header="联合配置 · 探头 2 内参与刚体对齐"
+                          Visibility="{Binding SelectedSavedProfile.Joint, Converter={StaticResource NullToCollapsed}}">
+                    <StackPanel Margin="0,8,0,0">
+                        <TextBlock TextWrapping="Wrap" Margin="0,0,0,6">
+                            <Run Text="共享参考场 "/><Run Text="{Binding SelectedSavedProfile.Joint.ReferenceField, Mode=OneWay, StringFormat=G10}"/>
+                            <Run Text="{Binding SelectedSavedProfile.UnitDisplay, Mode=OneWay}"/><Run Text=" · 对齐后最大矢量差 "/>
+                            <Run Text="{Binding SelectedSavedProfile.Joint.MaximumNt, Mode=OneWay, StringFormat=G7}"/><Run Text=" nT"/>
+                        </TextBlock>
+                        <WrapPanel DataContext="{Binding SelectedSavedProfile.Joint}">
+                            <StackPanel Margin="0,0,16,0">
+                                <TextBlock Text="补偿矩阵 M₂" Style="{StaticResource FieldLabel}"/>
+                                <ItemsControl ItemsSource="{Binding Second.CompensationMatrix}" ItemTemplate="{StaticResource NumberCell}" ItemsPanel="{StaticResource ThreeColumns}"/>
+                                <TextBlock Text="偏移 O₂（拟合单位）" Style="{StaticResource FieldLabel}"/>
+                                <ItemsControl ItemsSource="{Binding Second.Offset}" ItemTemplate="{StaticResource NumberCell}" ItemsPanel="{StaticResource ThreeColumns}"/>
+                            </StackPanel>
+                            <StackPanel>
+                                <TextBlock Text="旋转 R" Style="{StaticResource FieldLabel}"/>
+                                <ItemsControl ItemsSource="{Binding Rotation}" ItemTemplate="{StaticResource NumberCell}" ItemsPanel="{StaticResource ThreeColumns}"/>
+                                <TextBlock Text="平移 t（拟合单位）" Style="{StaticResource FieldLabel}"/>
+                                <ItemsControl ItemsSource="{Binding Translation}" ItemTemplate="{StaticResource NumberCell}" ItemsPanel="{StaticResource ThreeColumns}"/>
+                            </StackPanel>
+                        </WrapPanel>
+                    </StackPanel>
+                </Expander>
+            </StackPanel>
         </Border>
 
         <Border DockPanel.Dock="Bottom" Padding="14,6" Visibility="{Binding LibraryStatus, Converter={StaticResource NullToCollapsed}}">
@@ -77,7 +115,7 @@
             <DataGrid ItemsSource="{Binding SavedProfiles}" SelectedItem="{Binding SelectedSavedProfile}" BorderThickness="0"
                       AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="True" SelectionMode="Single">
                 <DataGrid.Columns>
-                    <DataGridTextColumn Header="名称" Binding="{Binding Name}" Width="*" MinWidth="180"/>
+                    <DataGridTextColumn Header="名称" Binding="{Binding ProfileDisplayName}" Width="*" MinWidth="180"/>
                     <DataGridTextColumn Header="序列号" Binding="{Binding SensorSerial}" Width="130"/>
                     <DataGridTextColumn Header="单位" Binding="{Binding UnitDisplay}" Width="60"/>
                     <DataGridTextColumn Header="创建时间" Binding="{Binding CreatedAt, StringFormat=yyyy-MM-dd HH:mm}" Width="140"/>

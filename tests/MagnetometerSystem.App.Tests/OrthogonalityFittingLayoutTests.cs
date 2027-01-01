@@ -301,6 +301,113 @@ public class OrthogonalityFittingLayoutTests
             Assert.Equal(new double[] { 0, 10, 20 }, vm.CollectedData[0]);
         });
 
+    [Fact]
+    public Task JointSession_ReloadFailureDoesNotAcceptTheOldBatchEvenWithMatchingIndices() =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var fixture = await Fixture.CreateAsync();
+            var id = await fixture.Storage.StartSessionAsync("same order", new SensorConfig
+            {
+                Type = SensorType.Generic, ChannelCountOverride = 6,
+                ChannelNamesOverride = ["X1", "X2", "Y1", "Y2", "Z1", "Z2"],
+                ChannelUnitsOverride = Enumerable.Repeat("nT", 6).ToArray()
+            }, new ConnectionConfig());
+            await fixture.Storage.SaveReadingsAsync(Enumerable.Range(0, 3).Select(i => new MagnetometerReading
+            {
+                SessionId = id, Timestamp = DateTime.UtcNow.AddSeconds(i), ChannelValues = [i, 10, 2, 20, 3, 30]
+            }));
+            await fixture.Storage.EndSessionAsync(id);
+            var session = Assert.Single(await fixture.Storage.GetSessionsAsync());
+            var storage = new FailingReadings(fixture.Storage);
+            var vm = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), fixture.CreateRepository(), fixture.Bus, storage)
+            { SelectedSensorType = SensorType.DualTriaxialFluxgate, RawDataDirectory = fixture.RawDir, CurrentStep = 2 };
+            try
+            {
+                await vm.LoadSessionDataAsync(session);
+                Assert.True(vm.CanGoNext);
+                vm.PreviousStepCommand.Execute(null);
+                storage.Error = new IOException("重读失败");
+                vm.JointMode = true;
+                vm.NextStepCommand.Execute(null);
+                Assert.Contains("重读失败", vm.CollectionStatus);
+                Assert.False(vm.FittingMapMismatch);
+                Assert.False(vm.CanGoNext);
+                Assert.Equal(3, vm.CollectedSampleCount);
+                await vm.RunCalculationCommand.ExecuteAsync(null);
+                Assert.Null(vm.JointResult);
+                await vm.SaveProfileCommand.ExecuteAsync(null);
+                Assert.Empty(await fixture.CreateRepository().GetOrthogonalityProfilesAsync());
+                storage.Error = null;
+                await vm.LoadSessionDataAsync(session);
+                Assert.True(vm.CanGoNext);
+            }
+            finally { vm.Cleanup(); }
+        });
+
+    [Fact]
+    public Task SessionReadStartedBeforeModeChangeCannotRestoreTheOldMap() =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var fixture = await Fixture.CreateAsync();
+            var session = await fixture.SaveSessionAsync(Enumerable.Repeat("nT", 6).ToArray());
+            var gated = new GatedReadings(fixture.Storage);
+            var vm = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), fixture.CreateRepository(), fixture.Bus, gated)
+            { SelectedSensorType = SensorType.DualTriaxialFluxgate, RawDataDirectory = fixture.RawDir };
+            try
+            {
+                var pending = ImportSessionAsync(vm, session);
+                await gated.Requested.Task;
+                vm.JointMode = true;
+                vm.JointMode = false;
+                gated.Release.SetResult();
+                await pending;
+                Assert.Empty(vm.CollectedData);
+                Assert.Equal(CalibrationDataSource.Live, vm.DataSource);
+            }
+            finally { vm.Cleanup(); }
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task SwitchingToJointCannotBypassProbeIdentification(bool duringCollection) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var fixture = await Fixture.CreateAsync();
+            var vm = fixture.CreateVm(6);
+            vm.NextStepCommand.Execute(null);
+            var units = Enumerable.Repeat("nT", 6).ToArray();
+            string[] names = ["X2", "X1", "Y2", "Y1", "Z2", "Z1"];
+            await fixture.PrepareLiveAsync(units, names);
+            vm.StartCollectingCommand.Execute(null);
+            for (int i = 0; i < 3; i++)
+                fixture.Bus.PublishReading(new MagnetometerReading
+                { Timestamp = DateTime.UtcNow, ChannelValues = [10 + i, 1, 20, 2, 30, 3] });
+            if (duringCollection)
+            {
+                // 界面会禁用开关，直接改属性也不能让正在采集的旧分组进入联合拟合。
+                vm.JointMode = true;
+                vm.StopCollectingCommand.Execute(null);
+            }
+            else
+            {
+                vm.StopCollectingCommand.Execute(null);
+                Assert.True(vm.CanGoNext);
+                fixture.Bus.PublishAcquisitionStopped();
+                fixture.Bus.PublishConnectionChanged(null);
+                vm.PreviousStepCommand.Execute(null);
+                vm.JointMode = true;
+                vm.NextStepCommand.Execute(null);
+                Assert.False(vm.CanGoNext);
+                await vm.RunCalculationCommand.ExecuteAsync(null);
+                Assert.Null(vm.JointResult);
+                await fixture.PrepareLiveAsync(units, names);
+            }
+            Assert.Equal([1, 3, 5, 0, 2, 4], vm.Fitting.SelectedMap());
+            Assert.False(vm.CanGoNext);
+            Assert.Equal([10d, 20, 30], vm.CollectedData[0]);
+        });
+
     [Theory]
     [InlineData("live")]
     [InlineData("switch-source")]

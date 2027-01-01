@@ -355,13 +355,19 @@
                           Visibility="{Binding DataContext.WorkspaceLayout.SideTab, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource DockTabVisible}, ConverterParameter=4}">
                 <StackPanel Style="{StaticResource SideSection}">
                     <CheckBox Style="{StaticResource Switch}" Content="曲线显示正交度校正值" IsChecked="{Binding IsOrthogonalityCorrectionEnabled}" Margin="0,0,0,14"/>
+                    <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,8" TextWrapping="Wrap"
+                               Text="独立参数按拟合时的探头匹配，第一组可能是探头 2。序号为空时请按协议手填。联合配置只选第一组，探头 2 对齐到探头 1。"/>
                     <TextBlock Text="第一组参数" Style="{StaticResource FieldLabel}"/>
-                    <ComboBox ItemsSource="{Binding AvailableOrthogonalityProfiles}" SelectedItem="{Binding ActiveOrthogonalityProfile}" DisplayMemberPath="Name" Margin="0,0,0,8"/>
+                    <ComboBox ItemsSource="{Binding AvailableOrthogonalityProfiles}" SelectedItem="{Binding ActiveOrthogonalityProfile}" DisplayMemberPath="ProfileDisplayName" Margin="0,0,0,8"/>
                     <TextBlock Text="第一组三轴通道序号" Style="{StaticResource FieldLabel}"/>
                     <TextBox Style="{StaticResource MonoTextBox}" Text="{Binding FirstOrthogonalityChannelsText, UpdateSourceTrigger=LostFocus}" Margin="0,0,0,12"
                              ToolTip="三个从 0 开始的通道序号，例如 0,1,2；必须是相同磁场单位的通道"/>
-                    <TextBlock Text="第二组参数（可选）" Style="{StaticResource FieldLabel}"/>
-                    <ComboBox ItemsSource="{Binding AvailableOrthogonalityProfiles}" SelectedItem="{Binding SecondOrthogonalityProfile}" DisplayMemberPath="Name" Margin="0,0,0,8"/>
+                    <TextBlock Text="独立第二组参数（可选）" Style="{StaticResource FieldLabel}"/>
+                    <DockPanel IsEnabled="{Binding CanSelectSecondProfile}" Margin="0,0,0,8">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource SmallGhostButton}" Margin="4,0,0,0"
+                                Content="清空" Command="{Binding ClearSecondProfileCommand}"/>
+                        <ComboBox ItemsSource="{Binding IndependentProfiles}" SelectedItem="{Binding SecondOrthogonalityProfile}" DisplayMemberPath="Name"/>
+                    </DockPanel>
                     <TextBlock Text="第二组三轴通道序号" Style="{StaticResource FieldLabel}"/>
                     <TextBox Style="{StaticResource MonoTextBox}" Text="{Binding SecondOrthogonalityChannelsText, UpdateSourceTrigger=LostFocus}" Margin="0,0,0,10"/>
                     <StackPanel Orientation="Horizontal">

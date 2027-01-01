@@ -37,6 +37,7 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
     }
 
     public long ConsumedBytes => _ringBuffer.ConsumedBytes;
+    public int ParsedFrameLength { get; private set; }
     private bool HasPairedLf => _lineEnd == '\r' && _afterLineEnd && _ringBuffer.Count > 0 && _ringBuffer.Peek(0) == '\n';
     public long IncompleteFrameOffset => ConsumedBytes + (HasPairedLf ? 1 : 0);
 
@@ -111,7 +112,8 @@ public class ConfigurableAsciiParser : IDataParser, IParserDiagnostics
                 Records.Rejected(bytes.Length, problem, bytes, hex: false, offset: ConsumedBytes - bytes.Length);
                 continue;
             }
-            Records.Accepted(bytes.Length, values.Length, bytes, hex: false);
+            ParsedFrameLength = bytes.Length;
+            Records.Accepted(ParsedFrameLength, values.Length, bytes, hex: false);
             reading = new MagnetometerReading { Timestamp = _ringBuffer.NextReadingTime(), ChannelValues = values };
             return true;
         }

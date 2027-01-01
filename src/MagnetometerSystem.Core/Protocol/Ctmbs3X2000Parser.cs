@@ -34,6 +34,7 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
     }
 
     public long ConsumedBytes => _ring.ConsumedBytes;
+    public int ParsedFrameLength { get; private set; }
 
     public void Feed(byte[] data, int offset, int count) => Feed(data, offset, count, _clock.UtcNow);
 
@@ -137,7 +138,8 @@ public class Ctmbs3X2000Parser : IDataParser, IParserDiagnostics
             var kind = DecodePayload(frame, digitCount, len, out reading);
             if (kind == PayloadKind.Measurement)
             {
-                Records.Accepted(frame.Length, reading!.ChannelValues.Length, frame, hex: false);
+                ParsedFrameLength = frame.Length;
+                Records.Accepted(ParsedFrameLength, reading!.ChannelValues.Length, frame, hex: false);
                 return true;
             }
             if (kind == PayloadKind.Invalid)

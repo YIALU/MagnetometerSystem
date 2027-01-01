@@ -17,9 +17,16 @@ public static class OrthogonalityProfileExporter
     public static string BuildCsv(OrthogonalityParams p)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("name,sensor_serial,created_at,unit,sample_count,residual_mean,residual_std," +
+        if (p.LoadError != null || p.Joint != null) p.Validate();
+        sb.Append("name,sensor_serial,created_at,unit,sample_count,residual_mean,residual_std," +
                       "offset_x,offset_y,offset_z," +
                       "m00,m01,m02,m10,m11,m12,m20,m21,m22");
+        if (p.Joint != null)
+            sb.Append(",reference_field,total_count,valid_count,maximum_nt,probe2_residual_mean,probe2_residual_std," +
+                      "probe2_offset_x,probe2_offset_y,probe2_offset_z," +
+                      "probe2_m00,probe2_m01,probe2_m02,probe2_m10,probe2_m11,probe2_m12,probe2_m20,probe2_m21,probe2_m22," +
+                      "r00,r01,r02,r10,r11,r12,r20,r21,r22,tx,ty,tz");
+        sb.AppendLine();
         static string Text(string? s) => "\"" + (s ?? "").Replace("\"", "\"\"") + "\"";
         static string D(double v) => v.ToString("R", CultureInfo.InvariantCulture);
         static string DN(double? v) => v.HasValue ? D(v.Value) : "";
@@ -31,12 +38,24 @@ public static class OrthogonalityProfileExporter
             sb.Append(D(p.CompensationMatrix[i]));
             if (i < 8) sb.Append(',');
         }
+        if (p.Joint is { } joint)
+        {
+            var second = joint.Second;
+            sb.Append($",{D(joint.ReferenceField)},{joint.TotalCount},{joint.ValidCount},{D(joint.MaximumNt)}");
+            sb.Append($",{DN(second.ResidualMean)},{DN(second.ResidualStd)}");
+            foreach (var values in new[] { second.Offset, second.CompensationMatrix, joint.Rotation, joint.Translation })
+                foreach (var value in values) sb.Append(',').Append(D(value));
+        }
         sb.AppendLine();
         return sb.ToString();
     }
 
     /// <summary>缩进格式的 JSON，字段与配置库里保存的一致（含拟合单位）。</summary>
-    public static string BuildJson(OrthogonalityParams p) => JsonSerializer.Serialize(p, IndentedJson);
+    public static string BuildJson(OrthogonalityParams p)
+    {
+        if (p.LoadError != null || p.Joint != null) p.Validate();
+        return JsonSerializer.Serialize(p, IndentedJson);
+    }
 
     /// <summary>由配置名称生成文件名：去掉当前系统不允许的字符，最长 80 个字符；为空时用 profile。</summary>
     public static string SanitizeFileName(string name)
