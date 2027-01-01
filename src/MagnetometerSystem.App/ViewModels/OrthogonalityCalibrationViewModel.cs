@@ -58,6 +58,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     // 拟合样本连同单位、来源与代号：实时采集、导入文件和会话都填充这一份。换一批时代号加一，旧批次的回调与计算不能混入。
     private readonly CalibrationSampleSet _samples = new();
+    private (FittedProbe First, FittedProbe? Second) _batchProbes;
     private readonly CalibrationRawCsvRecorder _rawRecorder;
     private readonly LiveCalibrationCollector _collector;
 
@@ -84,7 +85,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// <summary>参考场强因单位确定或改变而清空时的提示；没有清空过或已重新填写时为 null。</summary>
     public string? ReferenceFieldNotice => _droppedReference == null ? null
         : $"单位{(ReferenceUnit.Length > 0 ? $"已确定为 {ReferenceUnit}" : "已改变")}，之前填写的参考场强 {_droppedReference}没有沿用。"
-          + "请按新单位在第 1 步重新填写；留空则按样本估算。";
+          + (IsJoint ? "请按新单位在第 1 步或第 3 步重新填写，留空则按共同有效点估算。" : "请按新单位在第 1 步重新填写；留空则按样本估算。");
 
     /// <summary>单位即将由 <paramref name="previousUnit"/> 变为别的单位：清空参考场强并记下原来的数值。</summary>
     private void DropReferenceField(string? previousUnit)
@@ -97,6 +98,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     partial void OnReferenceFieldStrengthChanged(double? value)
     {
+        if (!_editingReference) ReferenceInput = value?.ToString("G", CultureInfo.CurrentCulture) ?? "";
+        InvalidateSolution();
         if (value == null || _droppedReference == null) return;
         _droppedReference = null;
         OnPropertyChanged(nameof(ReferenceFieldNotice));
@@ -119,16 +122,24 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// <paramref name="manualPoints"/> 表示手动逐点记录：拟合门槛与校验提示随这一批冻结，不看界面当前选中的采集方式。
     /// </summary>
     private long ReplaceBatch(IEnumerable<double[]> first, IEnumerable<double[]> second, string unit, int channelCount,
-        int[]? map, string sourceKey, bool manualPoints = false)
+        int[]? map, string sourceKey, bool manualPoints = false, int[]? pointNumbers = null)
     {
         if (OrthogonalityParams.CanonicalUnit(ReferenceUnit) != unit) DropReferenceField(ReferenceUnit);
-        var generation = _samples.Replace(first, second, unit, channelCount, sourceKey, map, manualPoints);
+        var generation = _samples.Replace(first, second, unit, channelCount, sourceKey, map, manualPoints, pointNumbers);
+        _batchWasJoint = IsJoint;
+        // 在断开设备、切换页签之前按本批原始列冻结身份。独立文件可能没有轴名，
+        // 不能把文件中的第一组推定为编号 1。联合文件已有明确的探头顺序约定。
+        if (map != null)
+        {
+            var (names, units) = FittingSourceLayout();
+            _batchProbes = FittingChannelMap.IdentifyProbes(names, units, map);
+        }
+        else
+            _batchProbes = channelCount == 3 ? (FittedProbe.Single, null)
+                : IsJoint ? (FittedProbe.Probe1, FittedProbe.Probe2) : (FittedProbe.Manual, FittedProbe.Manual);
+        OnPropertyChanged(nameof(DualSaveHint));
         FittingUnit = unit;
-        CalculationResult = null;
-        SecondCalculationResult = null;
-        FirstGroupResult = SecondGroupResult = null;
-        SavedProfile = null;
-        SavedSecondProfile = null;
+        InvalidateSolution();
         OnPropertyChanged(nameof(CollectedUnit));
         OnReferenceUnitChanged();
         Guide.RefreshPoints();
@@ -151,6 +162,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     // 下拉框显示的已不是样本实际使用的列，不能据此计算和保存校正。
 
     private const string FileSourceKey = "file";
+    private const string PairedFileSourceKey = "paired-file";
 
     /// <summary>
     /// 界面显示的来源或拟合通道与已有样本的来源不一致：显示的是另一个来源（换了会话、切到别的有数据的来源），
@@ -182,7 +194,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     private string CurrentFittingSourceKey()
     {
-        if (DataSource == CalibrationDataSource.File) return FileSourceKey;
+        if (DataSource == CalibrationDataSource.File) return IsJoint ? PairedFileSourceKey : FileSourceKey;
         if (DataSource == CalibrationDataSource.Session)
             return _loadedSession is { } session ? "session\u0001" + session.Id : "";
         var (names, units) = FittingSourceLayout();
@@ -207,7 +219,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         var (names, units) = FittingSourceLayout();
         return new FittingChannelSource(CurrentFittingSourceKey(), names, units, DataSource == CalibrationDataSource.Session
             ? "选择会话后，按会话的通道选择 X、Y、Z。"
-            : "连接设备后，按当前协议的通道选择 X、Y、Z。");
+            : "连接设备后，按当前协议的通道选择 X、Y、Z。", IsJoint);
     }
 
     /// <summary>来源变化（新连接、选了会话、切换来源）：重建选项并按名称重新建议。</summary>
@@ -216,8 +228,15 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// <summary>用户改了拟合通道或点了“自动识别”：已选会话且选择有效时按新的通道重新读取。</summary>
     private void ReloadSessionIfSelected()
     {
-        if (Fitting.IsValid && DataSource == CalibrationDataSource.Session && _loadedSession is { } session && !IsCollecting)
+        if (DataSource != CalibrationDataSource.Session || _loadedSession is not { } session || IsCollecting) return;
+        if (Fitting.IsValid)
             _ = LoadSessionDataAsync(session);
+        else
+        {
+            // 暂时选成重复或缺轴时也要作废上次在途读取。
+            ++_sessionLoadVersion;
+            CollectionStatus = Fitting.Hint;
+        }
     }
 
     public const int ManualPointTarget = OrthogonalityCalculator.ManualPointTarget;
@@ -312,7 +331,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     [RelayCommand]
     private void NextStep()
     {
-        if (CurrentStep >= 4) return;
+        if (CurrentStep >= 4 || (CurrentStep == 3 && !CanGoNext) || _collector.IsRetaking) return;
 
         // 离开 Step 2 时自动停止采集
         if (CurrentStep == 2 && IsCollecting)
@@ -323,7 +342,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         // Step 2 → Step 3：执行校验（仅展示警告，不阻止）
         if (CurrentStep == 2)
         {
-            var validation = CalibrationDataValidator.Validate(_samples.Snapshot());
+            if (!CanGoNext) return;
+            var validation = CalibrationDataValidator.Validate(_samples.Snapshot(), IsJoint);
             DataValidation = validation;
             HasValidationWarnings = validation.Warnings.Count > 0;
 
@@ -339,7 +359,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     [RelayCommand]
     private void PreviousStep()
     {
-        if (CurrentStep <= 1) return;
+        if (!CanGoBack || CurrentStep <= 1) return;
         CurrentStep--;
     }
 
@@ -350,12 +370,14 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     private void UpdateStepNavigation()
     {
-        CanGoBack = CurrentStep > 1;
+        CanGoBack = CurrentStep > 1 && !IsCalculating && !_collector.IsRetaking;
         CanGoNext = CurrentStep switch
         {
-            1 => SelectedSensorType == SensorType.TriaxialFluxgate
-                 || SelectedSensorType == SensorType.DualTriaxialFluxgate,
-            2 => CollectedSampleCount >= 3 && !IsCollecting && !FittingMapMismatch,
+            1 => ReferenceInputValid && (SelectedSensorType == SensorType.TriaxialFluxgate
+                 || SelectedSensorType == SensorType.DualTriaxialFluxgate),
+            2 => CollectedSampleCount >= 3 && !IsCollecting && !FittingMapMismatch && !RequiresNewBatch,
+            3 when RequiresNewBatch || FittingMapMismatch => false,
+            3 when IsJoint => !IsCalculating && JointResult?.BatchPassed == true,
             3 => SelectedSensorType == SensorType.DualTriaxialFluxgate
                 ? (CalculationResult?.Success == true && SecondCalculationResult?.Success == true)
                 : CalculationResult?.Success == true,
@@ -368,13 +390,19 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// <summary>底部说明：进入下一步需要满足什么条件，当前是否满足。</summary>
     public string StepGateText => CurrentStep switch
     {
+        1 when !ReferenceInputValid => "参考场强须为正数，或留空自动估算",
         1 => CanGoNext ? "已选择传感器类型" : "请选择单三轴或双三轴磁通门",
         2 when IsCollecting => "先结束采集，再进入下一步",
+        2 when RequiresNewBatch && !Fitting.IsValid && Fitting.Options.Count > 0 => "请按原始列号重新选择两组三轴通道",
+        2 when RequiresNewBatch => "已切换拟合方式，请按当前通道重新采集或加载",
         2 when SamplesFromOtherSource => "已有样本来自另一个数据来源：切回该来源，或在当前来源重新采集 / 加载",
         2 when FittingMapMismatch => "拟合通道已更改，与已有样本不一致：改回原来的通道，或重新采集 / 加载",
         2 when CollectedSampleCount == 0 => "还没有样本，先采集或加载数据",
+        2 when IsJoint => $"至少需要 {OrthogonalityCalculator.MinSampleCountFor(_samples.ManualPoints)} 对共同有效样本，已有 {CollectedSampleCount:N0} 行",
         2 => $"计算{(_samples.ChannelCount == 6 ? "时每组" : "")}至少需要 {OrthogonalityCalculator.MinSampleCountFor(_samples.ManualPoints)} 个有效样本，已有 {CollectedSampleCount:N0} 个样本",
+        3 when IsJoint && !ReferenceInputValid => "共享参考场须为正数，或留空自动估算",
         3 when CanGoNext => "计算完成，可以保存",
+        3 when IsJoint => "全批通过才能保存联合参数",
         3 when IsDualSensor => "两组都计算成功后可继续",
         3 => "计算成功后可继续",
         _ => "",
@@ -386,7 +414,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     public string SensorSummary => SelectedSensorType switch
     {
         SensorType.TriaxialFluxgate => "单三轴磁通门",
-        SensorType.DualTriaxialFluxgate => "双三轴磁通门",
+        SensorType.DualTriaxialFluxgate => IsJoint ? "双探头联合校正" : "双三轴磁通门",
         _ => "未选择传感器",
     } + (string.IsNullOrWhiteSpace(SensorSerial) ? "" : $" · {SensorSerial}");
 
@@ -411,6 +439,10 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     partial void OnSelectedSensorTypeChanged(SensorType value)
     {
+        InvalidateSolution();
+        ++_sessionLoadVersion;
+        if (!IsDualSensor) JointMode = false;
+        OnPropertyChanged(nameof(IsJoint));
         OnPropertyChanged(nameof(IsDualSensor));
         OnPropertyChanged(nameof(SensorSummary));
         Guide.IsDual = IsDualSensor;
@@ -570,6 +602,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     {
         if (!IsCollecting) return;
         StopCollecting();
+        if (CurrentStep == 3) CalculationStatus = reason;
         CollectionStatus = reason;
     }
 
@@ -586,13 +619,16 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     {
         // 退订、结束链路条的手动状态，并把还没显示的样本并入界面。
         // 退订不会取消已在进行的读数回调：采集器在同一把锁内结束采集，这些回调不会再加入样本，也不会把状态改回“采集中”。
+        var retaking = _collector.IsRetaking;
         _collector.Stop();
         _guideTimer?.Stop();
         Guide.RefreshPoints();
-        IsCollecting = false;
-        // 采集中途重连了别的协议时选项没有刷新；停止后若实时布局已变，按新布局重建，免得下拉框仍显示旧通道名。
-        if (DataSource == CalibrationDataSource.Live && CurrentFittingSourceKey() != Fitting.OptionsSourceKey)
+        // 重采已核对过原始六轴。原批次可能来自独立模式，不能仅因此丢掉刚确认的联合映射。
+        bool confirmedRetake = retaking && IsJoint && ConfirmedLiveMapping;
+        if (DataSource == CalibrationDataSource.Live &&
+            (CurrentFittingSourceKey() != Fitting.OptionsSourceKey || _batchWasJoint != IsJoint && !confirmedRetake))
             RefreshFittingChannels();
+        IsCollecting = false;
         CollectionStatus = $"采集完成，共 {CollectedSampleCount} 个样本"
             + (_samples.ManualPoints ? DescribeManualGaps() : "");
 
@@ -601,6 +637,12 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
         UpdateCoverageEstimate();
         RunDataValidation();
+        if (retaking)
+        {
+            CurrentStep = 3;
+            CalculationStatus = "已退出单点重采，保留原记录。";
+            RetakePointCommand.NotifyCanExecuteChanged();
+        }
         UpdateStepNavigation();
     }
 
@@ -616,6 +658,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     private string? DescribeShortage()
     {
         var samples = _samples.Snapshot();
+        if (IsJoint) return samples.First.Count < samples.MinValidSamples
+            ? $"至少需要 {samples.MinValidSamples} 对共同有效样本" : null;
         var first = OrthogonalityCalculator.DescribeShortage(samples.First, samples.MinValidSamples);
         if (samples.ChannelCount != 6) return first;
         var second = OrthogonalityCalculator.DescribeShortage(samples.Second, samples.MinValidSamples);
@@ -628,7 +672,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// 指导提示不影响能否记录。
     /// </summary>
     [RelayCommand]
-    private void RecordCurrentPoint()
+    private async Task RecordCurrentPoint()
     {
         if (SelectedMode != CalibrationCollectionMode.Manual48 || !IsCollecting) return;
         if (_collector.RecordPoint() is not { } point) return;
@@ -641,6 +685,14 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         if (point.Replaced) CollectedData[point.Index] = point.Sample;
         else CollectedData.Add(point.Sample);
         CollectedSampleCount = point.Count;
+        if (_collector.IsRetaking)
+        {
+            InvalidateSolution();
+            StopCollecting();
+            await RunCalculationCommand.ExecuteAsync(null);
+            CalculationStatus = $"第 {point.Point + 1} 点已重采。{CalculationStatus}";
+            return;
+        }
         CollectionStatus = (point.Replaced
                 ? $"已重录第 {point.Point + 1} 点，替换了原来的样本"
                 : $"已记录第 {point.Point + 1} 点（最近 {point.Averaged} 条新读数的均值）")
@@ -655,7 +707,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         }
     }
 
-    private bool CanEditManualPoints() => IsManualMode && IsCollecting && CollectedSampleCount > 0;
+    private bool CanEditManualPoints() => IsManualMode && IsCollecting && !_collector.IsRetaking && CollectedSampleCount > 0;
 
     /// <summary>撤销最近一次记录并回到该点；撤销的是重录时恢复原来的样本。原始 CSV 只追加一行注释，不改写已记录的行。</summary>
     [RelayCommand(CanExecute = nameof(CanEditManualPoints))]
@@ -690,7 +742,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     /// <summary>采满目标点数后的提示：有效样本达到拟合门槛才说可以结束，否则说明差多少。</summary>
     private string ManualTargetStatus() =>
-        DescribeShortage() ?? $"已达 {ManualPointTarget} 点，可以结束采集";
+        DescribeShortage() ?? (IsJoint ? "已记录 48 点，请结束采集并检查共同有效点" : $"已达 {ManualPointTarget} 点，可以结束采集");
 
     partial void OnCollectedSampleCountChanged(int value)
     {
@@ -797,7 +849,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         try
         {
             bool dual = SelectedSensorType == SensorType.DualTriaxialFluxgate;
-            var imported = CalibrationCsvImporter.Parse(File.ReadAllLines(path), dual);
+            var lines = File.ReadAllLines(path);
+            var imported = IsJoint ? CalibrationCsvImporter.ParsePaired(lines) : CalibrationCsvImporter.Parse(lines, dual);
 
             if (imported.Error != null)
             {
@@ -827,10 +880,14 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
                 return;
             }
 
-            ReplaceSamples(imported.First, imported.Second, importUnit, dual ? 6 : 3, null, FileSourceKey);
+            ReplaceSamples(imported.First, imported.Second, importUnit, dual ? 6 : 3, null,
+                IsJoint ? PairedFileSourceKey : FileSourceKey, imported.PointNumbers);
 
             string skipInfo = imported.SkippedLines > 0 ? $"（跳过 {imported.SkippedLines} 行）" : "";
-            var details = DescribeRows(imported.SkippedDetails, imported.SkippedLines);
+            var details = DescribeRows(imported.SkippedDetails, imported.SkippedLines) + imported.PointNumberNotice;
+            if (IsJoint && imported.InvalidPairCount > 0)
+                details += $"已保留 {imported.InvalidPairCount} 行不完整数据的位置，联合拟合将排除这些点。"
+                    + DescribeRows(imported.InvalidPairDetails, imported.InvalidPairCount);
             if (dual && imported.Second.Count < imported.First.Count)
                 details += $"第二组只有 {imported.Second.Count} 个样本：" + DescribeRows(imported.SecondGroupDetails, imported.First.Count - imported.Second.Count);
             if (imported.IsCorrectedExport)
@@ -858,10 +915,10 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     /// <paramref name="sourceKey"/> 为空表示不记来源。只在未采集时调用。
     /// </summary>
     internal void ReplaceSamples(List<double[]> first, List<double[]> second, string unit, int channelCount,
-        int[]? map = null, string sourceKey = "")
+        int[]? map = null, string sourceKey = "", int[]? pointNumbers = null)
     {
         if (IsCollecting) StopCollecting();
-        ReplaceBatch(first, second, unit, channelCount, map, sourceKey);
+        ReplaceBatch(first, second, unit, channelCount, map, sourceKey, pointNumbers: pointNumbers);
         CollectedData.Clear();
         foreach (var d in first) CollectedData.Add(d);
         CollectedSampleCount = first.Count;
@@ -872,7 +929,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         var samples = _samples.Snapshot();
         if (samples.First.Count < 3) return;
 
-        var validation = CalibrationDataValidator.Validate(samples);
+        var validation = CalibrationDataValidator.Validate(samples, IsJoint);
         DataValidation = validation;
         HasValidationWarnings = validation.Warnings.Count > 0;
 
@@ -888,6 +945,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
 
     partial void OnIsCollectingChanged(bool value)
     {
+        RetakePointCommand.NotifyCanExecuteChanged();
         UndoLastPointCommand.NotifyCanExecuteChanged();
         ClearManualPointsCommand.NotifyCanExecuteChanged();
         if (!value) LiveValuesText = "—";
@@ -910,12 +968,11 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     [RelayCommand]
     private async Task RunCalculation()
     {
+        if (IsCollecting || IsCalculating) return;
         IsCalculating = true;
+        InvalidateSolution();
+        var revision = _solutionRevision;
         CalculationStatus = "计算中...";
-        // 每次重新计算都清掉旧结果，失败时不能留下上一次的矩阵。
-        CalculationResult = null;
-        SecondCalculationResult = null;
-        FirstGroupResult = SecondGroupResult = null;
 
         try
         {
@@ -924,7 +981,15 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             var generation = samples.Generation;
             var unit = samples.Unit;
             if (unit.Length == 0) throw new ArgumentException("拟合数据单位未知，请重新采集或明确单位后导入。");
+            if (!ReferenceInputValid) throw new ArgumentException("参考场强须为正数，或留空自动估算。");
+            if (RequiresNewBatch || IsJoint && FittingMapMismatch)
+                throw new ArgumentException("请按当前拟合方式和通道选择重新采集或加载原始数据。");
             var referenceField = ReferenceFieldStrength;
+            if (IsJoint)
+            {
+                await CalculateJointAsync(samples, referenceField, revision);
+                return;
+            }
             var minimum = samples.MinValidSamples; // 随这一批样本的采集方式，不看界面当前选项
             bool dual = samples.ChannelCount == 6;
             List<double[]> first = samples.First, second = samples.Second;
@@ -932,7 +997,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
             var rawData = OrthoMatrixHelpers.ToMatrix(first);
             var result = await Task.Run(() =>
                 _orthogonalityService.Calculate(rawData, referenceField, unit, minimum));
-            if (generation != _samples.Generation)
+            if (generation != _samples.Generation || revision != _solutionRevision)
             {
                 CalculationStatus = "拟合数据已更换，请重新计算。";
                 return;
@@ -955,7 +1020,7 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
                 var rawData2 = OrthoMatrixHelpers.ToMatrix(second);
                 var result2 = await Task.Run(() =>
                     _orthogonalityService.Calculate(rawData2, referenceField, unit, minimum));
-                if (generation != _samples.Generation)
+                if (generation != _samples.Generation || revision != _solutionRevision)
                 {
                     CalculationStatus = "拟合数据已更换，请重新计算。";
                     return;
@@ -1056,84 +1121,109 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     [ObservableProperty]
     private string _saveStatus = string.Empty;
 
-    [RelayCommand]
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SaveProfileCommand))]
+    private bool _isSavingProfile;
+
+    private bool CanSaveProfile() => !IsSavingProfile;
+
+    [RelayCommand(CanExecute = nameof(CanSaveProfile))]
     private async Task SaveProfileAsync()
     {
-        if (CalculationResult?.Parameters == null)
+        // 快捷键和代码直接执行命令时不一定先检查 CanExecute。
+        if (IsSavingProfile || IsCalculating || IsCollecting) return;
+        var first = CalculationResult;
+        var second = SecondCalculationResult;
+        var joint = JointResult;
+        bool paired = IsJoint, dual = IsDualSensor;
+        if (paired && (joint is not { BatchPassed: true, Alignment: not null }
+            || first != joint.First || second != joint.Second))
         {
-            SaveStatus = "无计算结果可保存";
+            SaveStatus = "联合校正须全批通过才能成套保存，请复测后重新计算。";
+            return;
+        }
+        if (first?.Success != true || dual && second?.Success != true
+            || !paired && joint != null || FittingMapMismatch || RequiresNewBatch)
+        {
+            SaveStatus = "当前批次没有完整的计算结果，请核对通道并重新计算。";
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(ProfileName))
+        var name = ProfileName;
+        if (string.IsNullOrWhiteSpace(name))
         {
             SaveStatus = "请输入配置名称";
             return;
         }
 
+        var revision = _solutionRevision;
+        var generation = _samples.Generation;
+        var unit = CollectedUnit;
+        var serial = SensorSerial;
+        var notes = ProfileNotes;
+        bool StillCurrent() => revision == _solutionRevision && generation == _samples.Generation
+            && first == CalculationResult && second == SecondCalculationResult && joint == JointResult
+            && name == ProfileName && notes == ProfileNotes && serial == SensorSerial;
+
+        // 首次等待前深拷贝整套输入，包括第二组、对齐变换与历史记录使用的元数据。
+        OrthogonalityParams Freeze(OrthogonalityResult result, string profileName, FittedProbe? probe, JointAlignment? alignment = null)
+        {
+            var source = result.Parameters;
+            var frozen = new OrthogonalityParams
+            {
+                Id = source.Id, Unit = source.Unit, CreatedAt = source.CreatedAt,
+                Name = profileName, SensorSerial = serial, Notes = notes,
+                Offset = source.Offset, CompensationMatrix = source.CompensationMatrix,
+                ResidualMean = result.Quality.ResidualMean, ResidualStd = result.Quality.ResidualStd,
+                SampleCount = result.Quality.SampleCount, Joint = alignment, Probe = probe
+            }.CopyForCorrection();
+            frozen.ValidateUnit(unit);
+            frozen.Validate();
+            return frozen;
+        }
+
+        IsSavingProfile = true;
+        SavedProfile = SavedSecondProfile = null;
+        SaveStatus = "";
+        OrthogonalityParams? written = null;
         try
         {
-            SavedSecondProfile = null;
-            // 防御性拷贝，避免直接修改 CalculationResult.Parameters 引用
-            var src = CalculationResult.Parameters;
-            var parameters = new OrthogonalityParams
-            {
-                Id = src.Id,
-                Unit = src.Unit,
-                Name = ProfileName,
-                SensorSerial = SensorSerial,
-                CreatedAt = src.CreatedAt,
-                Offset = (double[])src.Offset.Clone(),
-                CompensationMatrix = (double[])src.CompensationMatrix.Clone(),
-                Notes = ProfileNotes,
-                ResidualMean = CalculationResult.Quality?.ResidualMean,
-                ResidualStd = CalculationResult.Quality?.ResidualStd,
-                SampleCount = CalculationResult.Quality?.SampleCount,
-            };
-
-            // 持久化到数据库
+            // 手选的联合分组若不符合 2 → 1 的编号约定，应用时必须再次明确映射。
+            var probe = paired && _batchProbes != (FittedProbe.Probe1, FittedProbe.Probe2)
+                ? FittedProbe.Manual : _batchProbes.First;
+            var parameters = Freeze(first, name, probe, joint?.Alignment);
+            var other = !paired && dual ? Freeze(second!, $"{name}_第二组", _batchProbes.Second) : null;
             await _calibrationRepository.SaveOrthogonalityProfileAsync(parameters);
-            SavedProfile = parameters;
-
-            // Save second profile for DualTriaxial
-            if (SecondCalculationResult?.Parameters != null)
+            written = parameters;
+            if (other != null) await _calibrationRepository.SaveOrthogonalityProfileAsync(other);
+            await Library.LoadSavedProfilesAsync();
+            var recordError = await SaveCalibrationRecordAsync(parameters);
+            if (!StillCurrent())
             {
-                var src2 = SecondCalculationResult.Parameters;
-                var secondParameters = new OrthogonalityParams
-                {
-                    Id = src2.Id,
-                    Unit = src2.Unit,
-                    Name = $"{ProfileName}_第二组",
-                    SensorSerial = SensorSerial,
-                    CreatedAt = src2.CreatedAt,
-                    Offset = (double[])src2.Offset.Clone(),
-                    CompensationMatrix = (double[])src2.CompensationMatrix.Clone(),
-                    Notes = ProfileNotes,
-                    ResidualMean = SecondCalculationResult.Quality?.ResidualMean,
-                    ResidualStd = SecondCalculationResult.Quality?.ResidualStd,
-                    SampleCount = SecondCalculationResult.Quality?.SampleCount,
-                };
-
-                await _calibrationRepository.SaveOrthogonalityProfileAsync(secondParameters);
-                SavedSecondProfile = secondParameters;
+                if (recordError != null) _dialogs.Notify($"“{name}”已保存，历史记录保存失败：{recordError}", "保存配置");
+                return;
             }
 
-            // 刷新已保存配置列表
-            await Library.LoadSavedProfilesAsync();
-
-            // 保存校准记录到历史
-            var recordError = await SaveCalibrationRecordAsync(parameters);
-
-            // 保存只写入配置库，不会自动作用于采集；在采集页“校正”面板选用后才影响曲线显示。
-            SaveStatus = SavedSecondProfile is { } second
-                ? $"已保存“{parameters.Name}”和“{second.Name}”到配置库。在采集页右侧「校正」中选用。"
-                : $"已保存“{parameters.Name}”到配置库。在采集页右侧「校正」中选用。";
+            SavedProfile = parameters;
+            SavedSecondProfile = other;
+            SaveStatus = paired
+                ? $"已保存联合配置“{name}”。在改正面板刷新列表，第一组选择此配置并核对两组三轴映射。"
+                : $"已保存“{name}”{(other == null ? "" : $"和“{other.Name}”")}到配置库。在采集页右侧「校正」中选用。";
             if (recordError != null) SaveStatus += $"\n参数已保存，历史记录没有保存：{recordError}";
         }
         catch (Exception ex)
         {
-            SaveStatus = $"保存失败: {DatabaseErrorText.Describe(ex)}";
+            if (written != null) await Library.LoadSavedProfilesAsync();
+            string reason = written == null ? "保存失败" : "第一组已保存，第二组保存失败";
+            string message = $"“{name}”{reason}：{DatabaseErrorText.Describe(ex)}";
+            if (StillCurrent())
+            {
+                SavedProfile = written;
+                SaveStatus = message;
+            }
+            else _dialogs.Notify(message, "保存配置");
         }
+        finally { IsSavingProfile = false; }
     }
 
     [ObservableProperty]
@@ -1147,15 +1237,17 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
     {
         try
         {
-            var matrixJson = System.Text.Json.JsonSerializer.Serialize(parameters.CompensationMatrix);
+            var matrixJson = parameters.Joint == null
+                ? System.Text.Json.JsonSerializer.Serialize(parameters.CompensationMatrix)
+                : System.Text.Json.JsonSerializer.Serialize(parameters);
             var record = new OrthogonalityCalibrationRecord
             {
-                DeviceId = SensorSerial,
+                DeviceId = parameters.SensorSerial ?? "",
                 SessionId = $"calibration_{DateTime.Now:yyyyMMddHHmmss}",
                 MatrixJson = matrixJson,
                 CreatedAt = DateTime.Now,
                 Operator = Environment.UserName,
-                Notes = ProfileNotes
+                Notes = parameters.Notes
             };
             await _calibrationRepository.SaveOrthogonalityCalibrationAsync(record);
             return null;
@@ -1264,7 +1356,8 @@ public partial class OrthogonalityCalibrationViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            CollectionStatus = $"加载会话失败：{DatabaseErrorText.Describe(ex)}";
+            if (version == _sessionLoadVersion && generation == _samples.Generation)
+                CollectionStatus = $"加载会话失败：{DatabaseErrorText.Describe(ex)}";
         }
     }
 }

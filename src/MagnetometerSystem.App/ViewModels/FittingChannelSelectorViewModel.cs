@@ -9,7 +9,7 @@ namespace MagnetometerSystem.App.ViewModels;
 public sealed record FittingChannelOption(int Index, string Label);
 
 /// <summary>拟合通道的来源：来源标识（没有可选通道时为空）、通道名称与单位，以及没有通道时的提示。</summary>
-public sealed record FittingChannelSource(string Key, IReadOnlyList<string> Names, IReadOnlyList<string> Units, string EmptyHint);
+public sealed record FittingChannelSource(string Key, IReadOnlyList<string> Names, IReadOnlyList<string> Units, string EmptyHint, bool Joint = false);
 
 /// <summary>
 /// 第 2 步的“拟合通道”：协议决定通道顺序、名称和单位，拟合用哪几个通道由用户选定（按名称自动建议），不取前缀。
@@ -65,12 +65,17 @@ public partial class FittingChannelSelectorViewModel : ObservableObject
         OptionsSourceKey = source.Key;
         Options.Clear();
         if (source.Names.Count == source.Units.Count)
+        {
+            var duplicates = source.Names.GroupBy(n => n?.Trim(), StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < source.Names.Count; i++)
             {
                 string name = source.Names[i] ?? "", unit = source.Units[i] ?? "";
-                var label = name.Length > 0 ? name : $"通道 {i}";
+                var label = string.IsNullOrWhiteSpace(name) ? $"通道 {i}"
+                    : duplicates.Contains(name.Trim()) ? $"[{i}] {name}" : name;
                 Options.Add(new FittingChannelOption(i, unit.Length > 0 ? $"{label} ({unit})" : label));
             }
+        }
         ApplySuggestion();
     }
 
@@ -78,7 +83,13 @@ public partial class FittingChannelSelectorViewModel : ObservableObject
     public void ApplySuggestion()
     {
         var source = _source();
-        var map = source.Names.Count == source.Units.Count ? FittingChannelMap.Suggest(source.Names, source.Units, _groups()) : null;
+        int[]? map;
+        if (source.Joint)
+        {
+            var (first, second) = FittingChannelMap.SuggestCorrection(source.Names, source.Units);
+            map = first != null && second != null ? [.. first, .. second] : null;
+        }
+        else map = FittingChannelMap.Suggest(source.Names, source.Units, _groups());
         _applyingSuggestion = true;
         try
         {

@@ -23,6 +23,9 @@ public interface IDataParser
     /// </summary>
     long ConsumedBytes { get; }
 
+    /// <summary>仅在 TryParse 成功时读取。当前帧字节数，不含此前跳过的噪声或坏帧。未提供时返回 0。</summary>
+    int ParsedFrameLength => 0;
+
     /// <summary>段尾未完成帧的起点。允许解析器排除紧跟上一帧的配对行尾字节。</summary>
     long IncompleteFrameOffset => ConsumedBytes;
 

@@ -107,6 +107,16 @@ public class DatabaseInitializer
         if (hasProfileUnit == 0)
             await connection.ExecuteAsync("ALTER TABLE orthogonality_profiles ADD COLUMN unit TEXT NOT NULL DEFAULT '';");
 
+        var hasJointProfile = await connection.ExecuteScalarAsync<long>(
+            "SELECT COUNT(*) FROM pragma_table_info('orthogonality_profiles') WHERE name = 'joint_json'");
+        if (hasJointProfile == 0)
+            await connection.ExecuteAsync("ALTER TABLE orthogonality_profiles ADD COLUMN joint_json TEXT;");
+
+        var hasFittedProbe = await connection.ExecuteScalarAsync<long>(
+            "SELECT COUNT(*) FROM pragma_table_info('orthogonality_profiles') WHERE name = 'fitted_probe'");
+        if (hasFittedProbe == 0)
+            await connection.ExecuteAsync("ALTER TABLE orthogonality_profiles ADD COLUMN fitted_probe TEXT;");
+
         await EnsureCorrectionIndexAsync(connection);
 
         _initialized = true;

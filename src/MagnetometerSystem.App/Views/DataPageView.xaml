@@ -283,19 +283,23 @@
                                 <!-- 生成校正数据 -->
                                 <TextBlock Text="生成校正数据" Style="{StaticResource SectionTitle}"/>
                                 <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,10"
-                                           Text="用正交度参数为整个会话计算校正值并另行保存；原始读数不会被覆盖。"/>
+                                           TextWrapping="Wrap" Text="独立配置留空时按已识别的探头匹配，请在确认框核对两组序号。无法确认时需手填。联合配置只选第一组，填写两组三轴序号。改正结果另存。"/>
                                 <WrapPanel>
                                     <StackPanel Margin="0,0,16,10">
                                         <TextBlock Text="第一组参数" Style="{StaticResource FieldLabel}"/>
-                                        <ComboBox Width="200" ItemsSource="{Binding Sessions.AvailableProfiles}" SelectedItem="{Binding Sessions.SelectedCorrectionProfile}" DisplayMemberPath="Name"/>
+                                        <ComboBox Width="200" ItemsSource="{Binding Sessions.AvailableProfiles}" SelectedItem="{Binding Sessions.SelectedCorrectionProfile}" DisplayMemberPath="ProfileDisplayName"/>
                                     </StackPanel>
                                     <StackPanel Margin="0,0,16,10">
                                         <TextBlock Text="第一组三轴通道序号" Style="{StaticResource FieldLabel}"/>
                                         <TextBox Width="120" Style="{StaticResource MonoTextBox}" Text="{Binding Sessions.FirstCorrectionChannels}" ToolTip="例如 0,1,2；不得包含温度等非磁场通道"/>
                                     </StackPanel>
                                     <StackPanel Margin="0,0,16,10">
-                                        <TextBlock Text="第二组参数（可选）" Style="{StaticResource FieldLabel}"/>
-                                        <ComboBox Width="200" ItemsSource="{Binding Sessions.AvailableProfiles}" SelectedItem="{Binding Sessions.SelectedCorrectionProfileSecond}" DisplayMemberPath="Name"/>
+                                        <TextBlock Text="独立第二组参数（可选）" Style="{StaticResource FieldLabel}"/>
+                                        <DockPanel Width="200" IsEnabled="{Binding Sessions.CanSelectSecondProfile}">
+                                            <Button DockPanel.Dock="Right" Content="清空" Style="{StaticResource SmallGhostButton}" Margin="4,0,0,0"
+                                                    Command="{Binding Sessions.ClearSecondProfileCommand}"/>
+                                            <ComboBox ItemsSource="{Binding Sessions.IndependentProfiles}" SelectedItem="{Binding Sessions.SelectedCorrectionProfileSecond}" DisplayMemberPath="Name"/>
+                                        </DockPanel>
                                     </StackPanel>
                                     <StackPanel Margin="0,0,16,10">
                                         <TextBlock Text="第二组三轴通道序号" Style="{StaticResource FieldLabel}"/>
@@ -360,18 +364,18 @@
                                     <TextBlock Text="第一组参数 / 通道序号" Style="{StaticResource FieldLabel}"/>
                                     <DockPanel Margin="0,0,0,8">
                                         <TextBox DockPanel.Dock="Right" Width="74" Style="{StaticResource MonoTextBox}" Margin="6,0,0,0" Text="{Binding FirstChannelIndices, UpdateSourceTrigger=PropertyChanged}"/>
-                                        <ComboBox ItemsSource="{Binding AvailableProfiles}" SelectedItem="{Binding SelectedOrthogonalityProfile}" DisplayMemberPath="Name"/>
+                                        <ComboBox ItemsSource="{Binding AvailableProfiles}" SelectedItem="{Binding SelectedOrthogonalityProfile}" DisplayMemberPath="ProfileDisplayName"/>
                                     </DockPanel>
-                                    <TextBlock Text="第二组参数 / 通道序号（可选）" Style="{StaticResource FieldLabel}"/>
+                                    <TextBlock Text="独立第二组参数 / 第二组三轴通道序号" Style="{StaticResource FieldLabel}"/>
                                     <DockPanel Margin="0,0,0,8">
                                         <TextBox DockPanel.Dock="Right" Width="74" Style="{StaticResource MonoTextBox}" Margin="6,0,0,0" Text="{Binding SecondChannelIndices, UpdateSourceTrigger=PropertyChanged}"/>
-                                        <ComboBox ItemsSource="{Binding AvailableProfiles}" SelectedItem="{Binding SelectedSecondProfile}" DisplayMemberPath="Name"/>
+                                        <ComboBox ItemsSource="{Binding IndependentProfiles}" IsEnabled="{Binding CanSelectSecondProfile}" SelectedItem="{Binding SelectedSecondProfile}" DisplayMemberPath="Name"/>
                                     </DockPanel>
                                     <StackPanel Orientation="Horizontal">
-                                        <Button Content="不用第二组" Style="{StaticResource SmallButton}" Command="{Binding ClearSecondProfileCommand}" Margin="0,0,6,0"/>
+                                        <Button Content="不用第二组" IsEnabled="{Binding CanSelectSecondProfile}" Style="{StaticResource SmallButton}" Command="{Binding ClearSecondProfileCommand}" Margin="0,0,6,0"/>
                                         <Button Content="刷新参数" Style="{StaticResource SmallGhostButton}" Command="{Binding LoadOrthogonalityProfilesCommand}"/>
                                     </StackPanel>
-                                    <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0" Text="只改变回放曲线；历史数据库保持不变。"/>
+                                    <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0" Text="只改变回放曲线。独立参数按拟合时的探头匹配，第一组可能是探头 2。无法确认时请手填。联合配置只选第一组，核对探头 1、2 的 X、Y、Z 序号（如 CCT-5 的 0,2,4 和 1,3,5）。" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </StackPanel>
                         </Border>

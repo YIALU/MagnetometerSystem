@@ -4,26 +4,51 @@ using MagnetometerSystem.Core.Protocol;
 
 namespace MagnetometerSystem.Core.Acquisition;
 
+/// <summary>冻结协议身份、按通道序号排列的名称和单位，以及各通道对应的源字段位置。</summary>
+public sealed class AcquisitionChannelLayout(ProtocolConfig protocol)
+{
+    private readonly (string, ProtocolCategory, ParserKind) _protocol = (protocol.Id, protocol.Category, protocol.ParserKind);
+    private readonly string[] _names = protocol.DerivedChannelNames.ToArray();
+    private readonly string[] _units = protocol.DerivedChannelUnits.ToArray();
+    // 即使用户沿用相同的名称和协议 ID，交换数据段或修改字段偏移也会改变手工确认的映射。
+    private readonly (int, int)[] _fields = protocol.Category == ProtocolCategory.Binary && protocol.UsesSegments
+        ? protocol.Segments.Select(s => (s.Type == SegmentType.DataField ? s.ChannelIndex : -1, s.ByteCount)).ToArray()
+        : protocol.FieldMappings.OrderBy(f => f.ChannelIndex).Select(f => (f.ChannelIndex, f.ByteOffset)).ToArray();
+
+    public bool Matches(AcquisitionChannelLayout? other) =>
+        other != null && _protocol == other._protocol && _fields.AsSpan().SequenceEqual(other._fields)
+        && _names.AsSpan().SequenceEqual(other._names) && _units.AsSpan().SequenceEqual(other._units);
+
+    public (int[]? First, int[]? Second) SuggestCorrection(OrthogonalityParams? first, OrthogonalityParams? second) =>
+        FittingChannelMap.SuggestCorrection(_names, _units, first, second);
+}
+
 /// <summary>界面在更改选项时创建。所有可变参数都在交给采集线程之前复制。</summary>
 public sealed class AcquisitionDisplay(bool hex = false, bool correct = false, OrthogonalityParams? first = null,
-    OrthogonalityParams? second = null, string firstChannels = "", string secondChannels = "")
+    OrthogonalityParams? second = null, string firstChannels = "", string secondChannels = "",
+    AcquisitionChannelLayout? jointLayout = null)
 {
-    private readonly OrthogonalityParams? _first = Copy(first), _second = Copy(second);
+    private readonly OrthogonalityParams? _first = first?.CopyForCorrection(), _second = second?.CopyForCorrection();
+    private AcquisitionChannelLayout? _boundLayout = jointLayout;
     internal bool Hex { get; } = hex;
 
-    private static OrthogonalityParams? Copy(OrthogonalityParams? p) => p == null ? null : new()
+    /// <summary>无界面调用可以只传手工索引。在首次装入会话时固定布局，即使该会话最终没有有效帧。</summary>
+    internal void BindSession(Lazy<AcquisitionChannelLayout> layout)
     {
-        Unit = p.Unit,
-        CompensationMatrix = p.CompensationMatrix?.ToArray() ?? [],
-        Offset = p.Offset?.ToArray() ?? []
-    };
+        if (correct && _first != null)
+            Interlocked.CompareExchange(ref _boundLayout, layout.Value, null);
+    }
+
+    internal bool MatchesSession(Lazy<AcquisitionChannelLayout> layout) =>
+        !correct || _first == null || layout.Value.Matches(_boundLayout);
 
     internal MagnetometerReading Apply(OrthogonalityCorrector corrector, MagnetometerReading raw, string[] units)
     {
         if (!correct) return raw;
         if (_first == null) throw new ArgumentException("请选择第一组改正参数");
         var a = Select(firstChannels, _first);
-        var b = _second == null ? null : Select(secondChannels, _second);
+        var secondProfile = _first.Joint?.Second ?? _second;
+        var b = secondProfile == null ? null : Select(secondChannels, secondProfile);
         return corrector.ApplyToReading(_first, _second, raw, a, b);
 
         int[] Select(string text, OrthogonalityParams profile)

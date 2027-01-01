@@ -22,6 +22,7 @@ public sealed partial class AcquisitionEngine
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private volatile Receiver? _current;
     private volatile AcquisitionFault? _openFailure;
+    private readonly object _displayGate = new();
     private volatile AcquisitionDisplay _display = new();
 
     public AcquisitionEngine(DataBus bus, IDataStorageService storage, TimeProvider? time = null)
@@ -58,7 +59,16 @@ public sealed partial class AcquisitionEngine
     public AcquisitionFault? DatabaseFault => _current?.DatabaseFault;
     public string? LastDiagnostic => _current?.LastDiagnostic;
     public Exception? StopError => _current?.StopError;
-    public void SetDisplay(AcquisitionDisplay display) => _display = display;
+    public void SetDisplay(AcquisitionDisplay display)
+    {
+        // 与新会话登记互斥，保证发布快照前已绑定当前布局。接收线程不需要取锁。
+        lock (_displayGate)
+        {
+            if (_current is { Finished: false } receiver) display.BindSession(receiver.Layout);
+            _display = display;
+        }
+    }
+
     public AcquisitionDiagnostics DrainDiagnostics() => _current?.Drain() ?? new([], [], 0);
 
     public event Action? StateChanged;
@@ -108,11 +118,15 @@ public sealed partial class AcquisitionEngine
                 Notify(StateChanged);
                 throw;
             }
-            var receiver = new Receiver(this, device, config, parser, recorder);
-            _current = receiver;
-            if (receiver.Recording != null) _bus.Clock.Jumped += receiver.Recording.ClockChanged;
+            var receiver = new Receiver(this, device, config, parser, recorder, frozen);
             try
             {
+                lock (_displayGate)
+                {
+                    _current = receiver;
+                    _display.BindSession(receiver.Layout);
+                }
+                if (receiver.Recording != null) _bus.Clock.Jumped += receiver.Recording.ClockChanged;
                 await _bus.PublishAcquisitionStartingAsync(config, connection);
                 if (receiver.Faulted || SaveState.SessionId == null)
                     throw new InvalidOperationException("采集准备期间已停止或发生保存故障，不能开始接收。");
@@ -243,13 +257,17 @@ public sealed partial class AcquisitionEngine
 
     /// <summary>每次手动连接独享。重连只切换段；旧回调持有旧对象，不能访问下一次的解析器或队列。</summary>
     private sealed partial class Receiver(AcquisitionEngine owner, IDeviceConnection device, SensorConfig config,
-        IDataParser parser, IBlockRecorder? recorder)
+        IDataParser parser, IBlockRecorder? recorder, ProtocolConfig frozen)
     {
+        private readonly long _receiveBase = owner._bus.ReceivePosition;
         private readonly ReceiveQueue _queue = new(owner._receiveCapacity, owner._receiveWait);
         private readonly AcquisitionPreview _preview = new();
         private readonly ISensorAdapter _adapter = SensorAdapterFactory.Create(config);
         private readonly string[] _units = config.ChannelUnits.ToArray();
         private readonly OrthogonalityCorrector _corrector = new();
+        public Lazy<AcquisitionChannelLayout> Layout { get; } = new(() => new(frozen));
+        private AcquisitionDisplay? _checkedDisplay;
+        private bool _layoutMatches;
         private IDataParser _parser = parser;
         private Task _worker = Task.CompletedTask;
         private long _segment, _sequence, _bytes, _lastAcceptedEnd, _errors, _rejected;
@@ -374,6 +392,7 @@ public sealed partial class AcquisitionEngine
         private void Receive(object? sender, byte[] data)
         {
             if (Disconnected || data.Length == 0) return;
+            owner._bus.AdvanceReceivePosition(data.Length);
             var time = owner._bus.Clock.UtcNow;
             var sequence = ++_sequence;
             Interlocked.Add(ref _bytes, data.Length);
@@ -520,6 +539,13 @@ public sealed partial class AcquisitionEngine
             {
                 if (reading == null) continue;
                 var raw = _adapter.Process(reading);
+                // 接纳原值前只读解析器的帧边界，不能提前读可选的诊断预览。
+                // 内置解析器给出重同步后的实际帧长；未提供时用上一接纳帧末尾作安全下界。
+                int length = _parser.ParsedFrameLength;
+                long start = length > 0
+                    ? segmentStart + _parser.ConsumedBytes - length
+                    : Math.Max(segmentStart, _lastAcceptedEnd);
+                raw.ReceiveOffset = _receiveBase + start;
                 if (!owner._bus.TryPublishAcquisitionReading(raw))
                 {
                     _refusedFrame = true;
@@ -531,7 +557,19 @@ public sealed partial class AcquisitionEngine
                 _lastAcceptedEnd = segmentStart + _parser.ConsumedBytes;
                 IndexReading(block, accepted: true);
                 var display = raw;
-                try { display = owner._display.Apply(_corrector, raw, _units); }
+                try
+                {
+                    // 接收线程独占。只在快照变化或本会话首帧核对一次，避免逐帧遍历通道。
+                    var settings = owner._display;
+                    if (!ReferenceEquals(settings, _checkedDisplay))
+                    {
+                        _layoutMatches = settings.MatchesSession(Layout);
+                        _checkedDisplay = settings;
+                        if (!_layoutMatches)
+                            Diagnose("改正未应用，原始数据已保留: 改正通道与本次采集协议不一致，请重新确认通道映射。");
+                    }
+                    if (_layoutMatches) display = settings.Apply(_corrector, raw, _units);
+                }
                 catch (Exception ex) { Diagnose("改正未应用，原始数据已保留: " + ex.Message); }
                 owner._bus.PublishProcessedReading(display);
             }

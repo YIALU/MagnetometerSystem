@@ -6,6 +6,7 @@
              xmlns:controls="clr-namespace:MagnetometerSystem.App.Controls"
              xmlns:vm="clr-namespace:MagnetometerSystem.App.ViewModels"
              xmlns:sys="clr-namespace:System;assembly=System.Runtime"
+             SourceUpdated="ProtocolLayout_SourceUpdated"
              Background="{DynamicResource EnclosureBrush}">
     <!-- 连接页：连接参数只在这里编辑。DataContext = ConnectionViewModel。 -->
     <UserControl.Resources>
@@ -225,9 +226,9 @@
                                     <Border Style="{StaticResource SegmentGroup}">
                                         <StackPanel Orientation="Horizontal">
                                             <RadioButton Style="{StaticResource SegmentItem}" Content="ASCII 文本"
-                                                         IsChecked="{Binding ProtocolConfig.Category, Converter={StaticResource EnumToBool}, ConverterParameter=Ascii}"/>
+                                                         IsChecked="{Binding ProtocolConfig.Category, Converter={StaticResource EnumToBool}, ConverterParameter=Ascii, NotifyOnSourceUpdated=True}"/>
                                             <RadioButton Style="{StaticResource SegmentItem}" Content="二进制"
-                                                         IsChecked="{Binding ProtocolConfig.Category, Converter={StaticResource EnumToBool}, ConverterParameter=Binary}"/>
+                                                         IsChecked="{Binding ProtocolConfig.Category, Converter={StaticResource EnumToBool}, ConverterParameter=Binary, NotifyOnSourceUpdated=True}"/>
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>
@@ -255,10 +256,10 @@
                                 <DataGrid ItemsSource="{Binding ProtocolConfig.FieldMappings}" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
                                           MaxHeight="300" FontSize="12">
                                     <DataGrid.Columns>
-                                        <DataGridTextColumn Header="通道序号" Binding="{Binding ChannelIndex}" Width="70"/>
-                                        <DataGridTextColumn Header="名称" Binding="{Binding Name}" Width="*"/>
-                                        <DataGridTextColumn Header="单位" Binding="{Binding Unit}" Width="70"/>
-                                        <DataGridTextColumn Header="列号" Binding="{Binding ByteOffset}" Width="60"/>
+                                        <DataGridTextColumn Header="通道序号" Binding="{Binding ChannelIndex, NotifyOnSourceUpdated=True}" Width="70"/>
+                                        <DataGridTextColumn Header="名称" Binding="{Binding Name, NotifyOnSourceUpdated=True}" Width="*"/>
+                                        <DataGridTextColumn Header="单位" Binding="{Binding Unit, NotifyOnSourceUpdated=True}" Width="70"/>
+                                        <DataGridTextColumn Header="列号" Binding="{Binding ByteOffset, NotifyOnSourceUpdated=True}" Width="60"/>
                                         <DataGridTextColumn Header="缩放" Binding="{Binding Scale}" Width="70"/>
                                         <DataGridTextColumn Header="偏移量" Binding="{Binding Offset}" Width="70"/>
                                         <DataGridTemplateColumn Width="56">
@@ -356,7 +357,7 @@
                                                         </Grid.ColumnDefinitions>
                                                         <Border Grid.ColumnSpan="6" BorderBrush="{DynamicResource Line2Brush}" BorderThickness="0,1,0,0"/>
                                                         <TextBlock Text="{Binding Type, Converter={StaticResource EnumDisplay}}" Margin="10,0,0,0" VerticalAlignment="Center"/>
-                                                        <TextBox Grid.Column="1" Style="{StaticResource CellTextBox}" Text="{Binding Name, UpdateSourceTrigger=LostFocus}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                        <TextBox Grid.Column="1" Style="{StaticResource CellTextBox}" Text="{Binding Name, UpdateSourceTrigger=LostFocus, NotifyOnSourceUpdated=True}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                                         <Grid Grid.Column="2" VerticalAlignment="Center" Margin="0,0,6,0">
                                                             <TextBlock Text="{Binding ByteCount}" FontFamily="{DynamicResource MonoFont}" Margin="4,0" Style="{StaticResource OnlyData}"
                                                                        ToolTip="由数据类型决定"/>
@@ -380,13 +381,13 @@
                                                                 <ComboBox Width="84" ItemsSource="{Binding Source={StaticResource FieldDataTypeValues}}" SelectedItem="{Binding DataType}" Margin="0,0,8,0"/>
                                                                 <CheckBox Content="大端" IsChecked="{Binding BigEndian}" Margin="0,0,10,0"/>
                                                                 <TextBlock Text="通道" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{DynamicResource MutedBrush}"/>
-                                                                <TextBox Width="36" Style="{StaticResource MonoTextBox}" Text="{Binding ChannelIndex, UpdateSourceTrigger=LostFocus}" Margin="0,0,10,0"/>
+                                                                <TextBox Width="36" Style="{StaticResource MonoTextBox}" Text="{Binding ChannelIndex, UpdateSourceTrigger=LostFocus, NotifyOnSourceUpdated=True}" Margin="0,0,10,0"/>
                                                                 <TextBlock Text="× " VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
                                                                 <TextBox Width="56" Style="{StaticResource MonoTextBox}" Text="{Binding Scale, UpdateSourceTrigger=LostFocus}" ToolTip="缩放"/>
                                                                 <TextBlock Text=" + " VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
                                                                 <TextBox Width="56" Style="{StaticResource MonoTextBox}" Text="{Binding Offset, UpdateSourceTrigger=LostFocus}" Margin="0,0,10,0" ToolTip="偏移量"/>
                                                                 <TextBlock Text="单位" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{DynamicResource MutedBrush}"/>
-                                                                <TextBox Width="54" Text="{Binding Unit, UpdateSourceTrigger=LostFocus}"/>
+                                                                <TextBox Width="54" Text="{Binding Unit, UpdateSourceTrigger=LostFocus, NotifyOnSourceUpdated=True}"/>
                                                             </StackPanel>
                                                             <!-- 长度 -->
                                                             <CheckBox Content="大端序" IsChecked="{Binding LengthBigEndian}" Style="{StaticResource OnlyLength}"

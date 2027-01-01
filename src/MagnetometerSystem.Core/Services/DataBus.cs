@@ -156,6 +156,11 @@ public class DataBus
     /// <summary>当前活跃连接</summary>
     public IDeviceConnection? CurrentConnection { get; private set; }
 
+    // 采集引擎在接收回调入口计入整块。总线内按字节累计，跨段、跨会话都不归零。
+    private long _receivePosition;
+    public long ReceivePosition => Interlocked.Read(ref _receivePosition);
+    internal void AdvanceReceivePosition(int count) => Interlocked.Add(ref _receivePosition, count);
+
     // 物理接收可以领先解析多段。手动取样只能用当前段，连续取样按读数的段号分组。
     private long _receivingSegment, _readingSegment;
     public long ReadingSegment

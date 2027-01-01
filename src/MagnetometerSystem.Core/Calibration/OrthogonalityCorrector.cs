@@ -34,6 +34,9 @@ public class OrthogonalityCorrector
     {
         ArgumentNullException.ThrowIfNull(reading);
         ArgumentNullException.ThrowIfNull(firstGroup);
+        ResolveSecond(firstGroup, secondGroup);
+        if (firstGroup.Joint != null && reading.SensorType != SensorType.DualTriaxialFluxgate)
+            throw new ArgumentException("请明确填写联合改正的两组三轴映射。");
         // 仅对三轴和双三轴传感器有效
         if (reading.SensorType != SensorType.TriaxialFluxgate &&
             reading.SensorType != SensorType.DualTriaxialFluxgate)
@@ -43,7 +46,7 @@ public class OrthogonalityCorrector
         if (reading.ChannelValues.Length != expectedCount)
             throw new ArgumentException("通道布局不明确，请显式选择要改正的三个通道。");
         return ApplyToReading(firstGroup, secondGroup, reading, [0, 1, 2],
-            secondGroup != null && expectedCount == 6 ? [3, 4, 5] : null);
+            (firstGroup.Joint != null || secondGroup != null) && expectedCount == 6 ? [3, 4, 5] : null);
     }
 
     /// <summary>读数只剩处理后的数值，没有关联的原始值：不能重新改正，否则会重复扣除偏移。</summary>
@@ -70,6 +73,7 @@ public class OrthogonalityCorrector
             throw new ArgumentException("读数的原始值与处理值通道数不一致，不能重新改正。");
         firstGroup.Validate();
         ValidateChannels(firstChannels, reading.ChannelValues.Length);
+        secondGroup = ResolveSecond(firstGroup, secondGroup);
         if ((secondGroup is null) != (secondChannels is null))
             throw new ArgumentException("第二组参数与通道映射必须同时提供。");
         if (secondChannels != null)
@@ -85,9 +89,16 @@ public class OrthogonalityCorrector
         result.IsCalibrated = false;   // 从原始值重算，结果不再含之前的偏移 / 增益处理
         ApplyGroup(firstGroup, firstChannels, result.ChannelValues);
         if (secondChannels != null)
-            ApplyGroup(secondGroup!, secondChannels, result.ChannelValues);
+            ApplyGroup(secondGroup!, secondChannels, result.ChannelValues, firstGroup.Joint);
         result.IsOrthogonalityCorrected = true;
         return result;
+    }
+
+    internal static OrthogonalityParams? ResolveSecond(OrthogonalityParams first, OrthogonalityParams? second)
+    {
+        if (second?.Joint != null || (first.Joint != null && second != null))
+            throw new ArgumentException("联合参数请只在第一组选择，第二组参数留空，并填写两组三轴映射。");
+        return first.Joint?.Second ?? second;
     }
 
     private static void ValidateChannels(IReadOnlyList<int> channels, int count)
@@ -97,9 +108,11 @@ public class OrthogonalityCorrector
             throw new ArgumentException("正交度改正需要三个不重复且有效的通道索引。");
     }
 
-    private static void ApplyGroup(OrthogonalityParams parameters, IReadOnlyList<int> channels, double[] values)
+    private static void ApplyGroup(OrthogonalityParams parameters, IReadOnlyList<int> channels, double[] values,
+        JointAlignment? alignment = null)
     {
         var corrected = parameters.Apply(values[channels[0]], values[channels[1]], values[channels[2]]);
+        if (alignment != null) corrected = alignment.Apply(corrected);
         for (var i = 0; i < 3; i++) values[channels[i]] = corrected[i];
     }
 

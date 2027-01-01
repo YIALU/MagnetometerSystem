@@ -32,6 +32,7 @@ public partial class CalibrationLibraryViewModel : ObservableObject
     private OrthogonalityParams? _selectedSavedProfile;
 
     private bool HasSelectedSavedProfile() => SelectedSavedProfile != null;
+    private bool CanExportSavedProfile() => SelectedSavedProfile is { LoadError: null };
 
     /// <summary>配置库的加载 / 删除结果；失败时显示原因，不只写日志。</summary>
     [ObservableProperty]
@@ -44,10 +45,12 @@ public partial class CalibrationLibraryViewModel : ObservableObject
         try
         {
             var profiles = await _calibrationRepository.GetOrthogonalityProfilesAsync();
+            SelectedSavedProfile = null;
             SavedProfiles.Clear();
             foreach (var p in profiles)
                 SavedProfiles.Add(p);
-            LibraryStatus = string.Empty;
+            int damaged = profiles.Count(p => p.LoadError != null);
+            LibraryStatus = damaged == 0 ? string.Empty : $"有 {damaged} 条联合配置损坏，已禁止应用和导出。选中该行可查看原因。";
         }
         catch (Exception ex)
         {
@@ -60,7 +63,7 @@ public partial class CalibrationLibraryViewModel : ObservableObject
     private async Task DeleteSavedProfileAsync()
     {
         if (SelectedSavedProfile is not { } profile) return;
-        if (!_dialogs.Confirm($"确定要删除正交度配置“{profile.Name}”吗？此操作不能撤销。", "确认删除")) return;
+        if (!_dialogs.Confirm($"确定要删除正交度配置“{profile.ProfileDisplayName}”吗？此操作不能撤销。", "确认删除")) return;
         try
         {
             await _calibrationRepository.DeleteOrthogonalityProfileAsync(profile.Id);
@@ -77,12 +80,12 @@ public partial class CalibrationLibraryViewModel : ObservableObject
     [RelayCommand]
     private void ShowProfileUsageHelp() => _dialogs.ShowHelp(HelpTopic.ProfileUsage);
 
-    [RelayCommand(CanExecute = nameof(HasSelectedSavedProfile))]
+    [RelayCommand(CanExecute = nameof(CanExportSavedProfile))]
     private async Task ExportSelectedProfileJsonAsync()
     {
-        if (SelectedSavedProfile is not { } profile)
+        if (SelectedSavedProfile is not { LoadError: null } profile)
         {
-            _dialogs.Notify("请先在表格中选中一个配置", "提示");
+            _dialogs.Notify(SelectedSavedProfile?.LoadError ?? "请先在表格中选中一个配置", "提示");
             return;
         }
         var path = _dialogs.PickSaveFile("导出正交度配置 (JSON)", "JSON 文件 (*.json)|*.json", ".json",
@@ -100,12 +103,12 @@ public partial class CalibrationLibraryViewModel : ObservableObject
         }
     }
 
-    [RelayCommand(CanExecute = nameof(HasSelectedSavedProfile))]
+    [RelayCommand(CanExecute = nameof(CanExportSavedProfile))]
     private async Task ExportSelectedProfileCsvAsync()
     {
-        if (SelectedSavedProfile is not { } profile)
+        if (SelectedSavedProfile is not { LoadError: null } profile)
         {
-            _dialogs.Notify("请先在表格中选中一个配置", "提示");
+            _dialogs.Notify(SelectedSavedProfile?.LoadError ?? "请先在表格中选中一个配置", "提示");
             return;
         }
         var path = _dialogs.PickSaveFile("导出正交度配置 (CSV)", "CSV 文件 (*.csv)|*.csv", ".csv",

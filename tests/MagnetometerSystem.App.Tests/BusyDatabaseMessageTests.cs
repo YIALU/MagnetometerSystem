@@ -175,7 +175,20 @@ public class BusyDatabaseMessageTests
     {
         await using var app = await RunningApp.StartAsync();
         var ortho = app.Main.OrthoCalibVM;
-        ortho.CalculationResult = new OrthogonalityResult { Success = true, Parameters = new OrthogonalityParams { Unit = "nT" } };
+        // 走实际的样本替换和拟合路径，确认失败发生在历史写入，未提前被批次单位校验拦截。
+        const int count = 120;
+        var samples = Enumerable.Range(0, count).Select(i =>
+        {
+            double z = 1 - 2.0 * (i + .5) / count, r = Math.Sqrt(1 - z * z);
+            double angle = i * Math.PI * (3 - Math.Sqrt(5));
+            return new[] { 50000 * r * Math.Cos(angle) + 120, 50000 * r * Math.Sin(angle), 50000 * z };
+        }).ToList();
+        ortho.ReplaceSamples(samples, [], "nT", 3);
+        await ortho.RunCalculationCommand.ExecuteAsync(null);
+        var fit = Assert.IsType<OrthogonalityResult>(ortho.CalculationResult);
+        Assert.True(fit.Success, ortho.CalculationStatus);
+        Assert.Equal("nT", ortho.CollectedUnit);
+        ortho.SensorSerial = "history-test";
         ortho.ProfileName = "探头";
         await app.ExecuteAsync("CREATE TRIGGER refuse BEFORE INSERT ON orthogonality_calibrations BEGIN SELECT RAISE(ABORT, 'disk failure'); END;");
 
@@ -183,10 +196,33 @@ public class BusyDatabaseMessageTests
         Assert.Equal("探头", Assert.Single(await app.Repository.GetOrthogonalityProfilesAsync()).Name);
         Assert.Contains("参数已保存，历史记录没有保存", ortho.SaveStatus);
         Assert.Contains("disk failure", ortho.SaveStatus);
+        var saved = Assert.Single(ortho.Library.SavedProfiles);
+        Assert.Equal(fit.Parameters.Id, saved.Id);
+        Assert.Equal("nT", saved.Unit);
+        Assert.Equal(120, saved.Offset[0], 4);
+        Assert.Empty(await app.Repository.GetOrthogonalityHistoryAsync(ortho.SensorSerial));
 
         await app.ExecuteAsync("DROP TRIGGER refuse;");
         await ortho.SaveProfileCommand.ExecuteAsync(null);
         Assert.DoesNotContain("没有保存", ortho.SaveStatus);
+        Assert.Equal(saved.Id, Assert.Single(await app.Repository.GetOrthogonalityProfilesAsync()).Id);
+        var record = Assert.Single(await app.Repository.GetOrthogonalityHistoryAsync(ortho.SensorSerial));
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(saved.CompensationMatrix), record.MatrixJson);
+    });
+
+    [Fact]
+    public Task CalibrationHistoryFailure_DetachedResultCannotBorrowTheUnitSelector() => WpfTestHost.RunAsync(async () =>
+    {
+        await using var app = await RunningApp.StartAsync();
+        var ortho = app.Main.OrthoCalibVM;
+        ortho.FittingUnit = "nT";
+        ortho.CalculationResult = new OrthogonalityResult { Success = true, Parameters = new OrthogonalityParams { Unit = "nT" } };
+        ortho.ProfileName = "探头";
+        await ortho.SaveProfileCommand.ExecuteAsync(null);
+        Assert.Contains("单位", ortho.SaveStatus);
+        Assert.Null(ortho.SavedProfile);
+        Assert.Empty(await app.Repository.GetOrthogonalityProfilesAsync());
+        Assert.Empty(await app.Repository.GetOrthogonalityHistoryAsync(""));
     });
 
     private static async Task WaitForAsync(Func<bool> condition)

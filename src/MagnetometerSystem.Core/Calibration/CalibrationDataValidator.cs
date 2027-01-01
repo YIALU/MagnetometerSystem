@@ -156,8 +156,25 @@ public static class CalibrationDataValidator
     /// 校验一批拟合样本。手动逐点记录的批次点数本来就少，不建议 200 个样本，改为检查方位是否集中；双三轴逐组检查。
     /// 其他来源与按第一组样本校验相同。
     /// </summary>
-    public static CalibrationDataValidation Validate(CalibrationSamples samples)
+    public static CalibrationDataValidation Validate(CalibrationSamples samples, bool joint = false)
     {
+        if (joint)
+        {
+            // 预览不改变原行位置，也不对拟合输入重复筛选。缺测的行在联合结果中单独报告。
+            static bool Finite(double[] row) => row is { Length: 3 }
+                && double.IsFinite(Math.Sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]));
+            var complete = samples.First.Zip(samples.Second)
+                .Where(pair => Finite(pair.First) && Finite(pair.Second)).ToArray();
+            var preview = Validate(samples with
+            {
+                First = complete.Select(p => p.First).ToList(),
+                Second = complete.Select(p => p.Second).ToList(),
+                PointNumbers = null
+            });
+            int missing = Math.Max(samples.First.Count, samples.Second.Count) - complete.Length;
+            if (missing > 0) preview.Warnings.Insert(0, $"有 {missing} 对样本缺测或含非有限值，保留原点号并排除出联合拟合，请复测。");
+            return preview;
+        }
         var result = Validate(samples.First, samples.Unit, suggestMoreSamples: !samples.ManualPoints);
         if (!samples.ManualPoints || !result.IsValid) return result;
 
@@ -197,9 +214,7 @@ public static class CalibrationDataValidator
             totalFields[i] = Math.Sqrt(data[i][0] * data[i][0] + data[i][1] * data[i][1] + data[i][2] * data[i][2]);
         }
 
-        double mean = totalFields.Average();
-        double stdDev = Math.Sqrt(totalFields.Select(v => (v - mean) * (v - mean)).Average());
-        double threshold = 3.0 * stdDev;
+        var (mean, threshold) = FieldLimits(totalFields);
 
         var filtered = new List<double[]>();
         for (int i = 0; i < data.Count; i++)
@@ -211,5 +226,14 @@ public static class CalibrationDataValidator
         }
 
         return filtered;
+    }
+
+    /// <summary>现有单次 3σ 规则。联合拟合也用此判据，但按原行保留筛选原因，不能分别压缩两路数据。</summary>
+    internal static (double Mean, double Threshold) FieldLimits(double[] totalFields)
+    {
+        if (totalFields.Length < 10) return (0, double.PositiveInfinity);
+        double mean = totalFields.Average();
+        double stdDev = Math.Sqrt(totalFields.Average(v => (v - mean) * (v - mean)));
+        return (mean, 3.0 * stdDev);
     }
 }

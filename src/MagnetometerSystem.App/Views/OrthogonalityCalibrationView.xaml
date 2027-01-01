@@ -242,7 +242,7 @@
             </DockPanel>
         </Border>
 
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <ScrollViewer x:Name="StepBody" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <Grid Margin="14">
                 <!-- ==================== 第 1 步：选择传感器 ==================== -->
                 <StackPanel Width="440" HorizontalAlignment="Left"
@@ -257,7 +257,13 @@
                         </StackPanel>
                     </Border>
                     <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,16"
-                               Text="单三轴拟合一组 X/Y/Z，双三轴拟合两组、分别计算。实时或会话数据在第 2 步的“拟合通道”中从协议定义的通道里选出各探头的 X/Y/Z（按名称自动识别，可更改），其余通道不参与；所选通道须使用相同的明确磁场单位。"/>
+                               Text="在第 2 步为每个探头选定 X、Y、Z。所选通道须具有相同的磁场单位，其他通道不参与拟合。"/>
+                    <StackPanel Margin="0,0,0,16" Visibility="{Binding IsDualSensor, Converter={StaticResource BoolToVis}}">
+                        <CheckBox Content="双探头联合校正（两路同步采样）" IsChecked="{Binding JointMode}"
+                                  IsEnabled="{Binding IsCollecting, Converter={StaticResource InverseBool}}"/>
+                        <TextBlock Style="{StaticResource Hint}" Margin="0,5,0,0" TextWrapping="Wrap"
+                                   Text="独立模式默认按通道出现顺序分组，分别保存。联合模式第一组为探头 1，第二组为探头 2，两路共用参考场和有效点，探头 2 对齐到探头 1。仅用于两探头相对位置固定、所处磁场一致的同步数据。"/>
+                    </StackPanel>
 
                     <TextBlock Text="传感器序列号（可选）" Style="{StaticResource FieldLabel}"/>
                     <TextBox Text="{Binding SensorSerial, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,16"/>
@@ -265,16 +271,17 @@
                     <TextBlock Style="{StaticResource FieldLabel}"><Run Text="参考场强（"/><Run Text="{Binding ReferenceUnitText, Mode=OneWay}"/><Run Text="，可选）"/></TextBlock>
                     <StackPanel Orientation="Horizontal">
                         <TextBox Width="140" Style="{StaticResource MonoTextBox}"
-                                 Text="{Binding ReferenceFieldStrength, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"/>
+                                 Text="{Binding ReferenceInput, UpdateSourceTrigger=PropertyChanged}"/>
                         <TextBlock Text="{Binding ReferenceUnitText}" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="8,0,0,0"/>
                     </StackPanel>
-                    <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,0" Text="留空时按样本自动估算；数值须使用拟合数据的单位（50,000 nT = 50 uT）。单位待定时填写的数值在单位确定后需要重新填写。"/>
+                    <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,0" Text="留空时按样本自动估算；数值须使用拟合数据的单位（50000 nT = 50 uT）。单位待定时填写的数值在单位确定后需要重新填写。"/>
                     <TextBlock Text="{Binding ReferenceFieldNotice}" TextWrapping="Wrap" FontSize="12" Margin="0,6,0,0" Foreground="{DynamicResource WarnBrush}"
                                Visibility="{Binding ReferenceFieldNotice, Converter={StaticResource NullToCollapsed}}"/>
                 </StackPanel>
 
                 <!-- ==================== 第 2 步：采集数据 ==================== -->
-                <Grid Visibility="{Binding CurrentStep, Converter={StaticResource DockTabVisible}, ConverterParameter=2}">
+                <Grid IsVisibleChanged="OnStepVisibilityChanged"
+                      Visibility="{Binding CurrentStep, Converter={StaticResource DockTabVisible}, ConverterParameter=2}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="380"/>
                         <ColumnDefinition Width="20"/>
@@ -315,7 +322,7 @@
                                 <TextBlock Grid.Column="1" Text="X" HorizontalAlignment="Center" Foreground="{DynamicResource MutedBrush}" Margin="6,0,0,2"/>
                                 <TextBlock Grid.Column="2" Text="Y" HorizontalAlignment="Center" Foreground="{DynamicResource MutedBrush}" Margin="6,0,0,2"/>
                                 <TextBlock Grid.Column="3" Text="Z" HorizontalAlignment="Center" Foreground="{DynamicResource MutedBrush}" Margin="6,0,0,2"/>
-                                <TextBlock Grid.Row="1" Text="探头 1" VerticalAlignment="Center" Foreground="{DynamicResource Ink2Brush}"/>
+                                <TextBlock Grid.Row="1" Text="第一组" VerticalAlignment="Center" Foreground="{DynamicResource Ink2Brush}"/>
                                 <ComboBox Grid.Row="1" Grid.Column="1" Margin="6,0,0,0" ItemsSource="{Binding Fitting.Options}" DisplayMemberPath="Label"
                                           SelectedValuePath="Index" SelectedValue="{Binding Fitting.FitX1}" ToolTip="{Binding SelectedItem.Label, RelativeSource={RelativeSource Self}}"/>
                                 <ComboBox Grid.Row="1" Grid.Column="2" Margin="6,0,0,0" ItemsSource="{Binding Fitting.Options}" DisplayMemberPath="Label"
@@ -328,7 +335,7 @@
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="44"/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/>
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="探头 2" VerticalAlignment="Center" Foreground="{DynamicResource Ink2Brush}"/>
+                                <TextBlock Text="第二组" VerticalAlignment="Center" Foreground="{DynamicResource Ink2Brush}"/>
                                 <ComboBox Grid.Column="1" Margin="6,0,0,0" ItemsSource="{Binding Fitting.Options}" DisplayMemberPath="Label"
                                           SelectedValuePath="Index" SelectedValue="{Binding Fitting.FitX2}" ToolTip="{Binding SelectedItem.Label, RelativeSource={RelativeSource Self}}"/>
                                 <ComboBox Grid.Column="2" Margin="6,0,0,0" ItemsSource="{Binding Fitting.Options}" DisplayMemberPath="Label"
@@ -662,14 +669,28 @@
                 </Grid>
 
                 <!-- ==================== 第 3 步：计算与结果 ==================== -->
-                <Grid Visibility="{Binding CurrentStep, Converter={StaticResource DockTabVisible}, ConverterParameter=3}">
+                <Grid IsVisibleChanged="OnStepVisibilityChanged"
+                      Visibility="{Binding CurrentStep, Converter={StaticResource DockTabVisible}, ConverterParameter=3}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="360"/>
                         <ColumnDefinition Width="20"/>
                         <ColumnDefinition Width="*" MinWidth="420"/>
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.ColumnSpan="3">
+                        <WrapPanel Margin="0,0,0,8" Visibility="{Binding IsJoint, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="共享参考场" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                            <TextBox x:Name="JointReferenceInput" Width="130" Margin="10,0,6,0" Style="{StaticResource MonoTextBox}"
+                                     IsEnabled="{Binding IsCalculating, Converter={StaticResource InverseBool}}"
+                                     Text="{Binding ReferenceInput, UpdateSourceTrigger=PropertyChanged}"/>
+                            <TextBlock Text="{Binding CollectedUnit}" VerticalAlignment="Center"/>
+                            <TextBlock Style="{StaticResource Hint}" Margin="12,0,0,0" VerticalAlignment="Center"
+                                       Text="输入正数，或留空按共同有效点估算。改值后请重新计算。"/>
+                        </WrapPanel>
                         <DockPanel Margin="0,0,0,8">
                             <Button DockPanel.Dock="Left" Content="执行计算" Style="{StaticResource PrimaryButton}" MinWidth="96"
                                     Command="{Binding RunCalculationCommand}" IsEnabled="{Binding IsCalculating, Converter={StaticResource InverseBool}}"/>
@@ -680,6 +701,13 @@
                         <ProgressBar Height="3" IsIndeterminate="{Binding IsCalculating}" Foreground="{DynamicResource AccentBrush}" BorderThickness="0"
                                      Visibility="{Binding IsCalculating, Converter={StaticResource BoolToVis}}"/>
 
+                        <views:DualProbeResultView x:Name="JointPanel" Result="{Binding JointResult}"
+                                                   Visibility="{Binding JointResult, Converter={StaticResource NullToCollapsed}}"/>
+                    </StackPanel>
+                    <StackPanel Grid.Row="1">
+                        <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,4" TextWrapping="Wrap"
+                                   Visibility="{Binding IsJoint, Converter={StaticResource BoolToVis}}"
+                                   Text="下方按探头查看共同有效点的内参拟合，不含探头间对齐。"/>
                         <!-- 双三轴：第一组 / 第二组 -->
                         <StackPanel Orientation="Horizontal" Margin="0,4,0,0" Visibility="{Binding IsDualSensor, Converter={StaticResource BoolToVis}}">
                             <RadioButton Style="{StaticResource TabRadio}" Content="第一组" Height="36"
@@ -739,10 +767,10 @@
 
                         <TextBlock Style="{StaticResource Hint}" Margin="0,14,0,0"
                                    Visibility="{Binding DisplayedResult, Converter={StaticResource EmptyToVisible}}"
-                                   Text="这一组还没有结果。点「执行计算」；双三轴的两组分别计算，有效样本数都要达到要求。"/>
+                                   Text="这一组还没有结果。点「执行计算」后查看拟合参数和质量。"/>
                     </StackPanel>
 
-                    <views:CalibrationVisualizationControl Grid.Column="2" Height="480" VerticalAlignment="Top"
+                    <views:CalibrationVisualizationControl Grid.Row="1" Grid.Column="2" Height="480" VerticalAlignment="Top"
                                                            Unit="{Binding DisplayedResult.Unit}"
                                                            RawData="{Binding DisplayedResult.RawData}"
                                                            CorrectedData="{Binding DisplayedResult.CorrectedData}"
@@ -760,7 +788,7 @@
                              Height="76" VerticalContentAlignment="Top" Padding="6,4" VerticalScrollBarVisibility="Auto" Margin="0,0,0,12"/>
 
                     <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,12" Visibility="{Binding IsDualSensor, Converter={StaticResource BoolToVis}}"
-                               Text="双三轴会保存两条配置，第二组的名称后加“_第二组”。"/>
+                               Text="{Binding DualSaveHint}" TextWrapping="Wrap"/>
 
                     <StackPanel Orientation="Horizontal">
                         <Button Content="保存配置" Style="{StaticResource PrimaryButton}" MinWidth="96" Command="{Binding SaveProfileCommand}"/>

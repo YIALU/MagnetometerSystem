@@ -46,14 +46,22 @@ public class OrthogonalityCalculator : IOrthogonalityService
 
     /// <inheritdoc />
     public OrthogonalityResult Calculate(double[,] rawData, double? referenceFieldStrength = null, string? unit = null,
-        int minSampleCount = DefaultMinSampleCount)
+        int minSampleCount = DefaultMinSampleCount) =>
+        Fit(rawData, referenceFieldStrength, unit, minSampleCount, paired: false);
+
+    /// <summary>只接收两探头分别筛选后取交集的样本。再次按单探头剔除会使两套内参所用点号不一致。</summary>
+    internal OrthogonalityResult CalculatePaired(double[,] common, double referenceFieldStrength, string unit,
+        int minSampleCount) => Fit(common, referenceFieldStrength, unit, minSampleCount, paired: true);
+
+    private OrthogonalityResult Fit(double[,] rawData, double? referenceFieldStrength, string? unit,
+        int minSampleCount, bool paired)
     {
         try
         {
             if (!string.IsNullOrWhiteSpace(unit) && OrthogonalityParams.CanonicalUnit(unit).Length == 0)
                 throw new ArgumentException("拟合单位必须为 nT、uT、mT 或 T。");
             // Step 0–1: 数据预处理 — 剔除突变异常点，过滤 NaN/Inf
-            var cleanData = KeepValidSamples(MatrixToList(rawData));
+            var cleanData = paired ? rawData : KeepValidSamples(MatrixToList(rawData));
             int n = cleanData.GetLength(0);
 
             if (DescribeShortage(rawData.GetLength(0), n, minSampleCount) is { } shortage)
@@ -79,17 +87,26 @@ public class OrthogonalityCalculator : IOrthogonalityService
                 centeredData[i, 2] = cleanData[i, 2] - meanZ;
             }
 
+            // 联合拟合时先无量纲化，避免二次项和一次项的量级随磁场单位而变，影响退化判定。
+            double scale = 1;
+            if (paired)
+            {
+                scale = 0;
+                foreach (var value in centeredData) scale = Math.Max(scale, Math.Abs(value));
+                if (!(scale > 0) || !double.IsFinite(scale))
+                    return new OrthogonalityResult { ErrorMessage = "样本退化，无法拟合椭球，请补采不同姿态。" };
+                for (int i = 0; i < n; i++)
+                    for (int j = 0; j < 3; j++) centeredData[i, j] /= scale;
+            }
+
             // Step 3: 构建设计矩阵 D (N×9)
             var D = BuildDesignMatrix(centeredData);
 
             // 检查条件数
             var DTD = D.TransposeThisAndMultiply(D);
             double condNumber = DTD.ConditionNumber();
-            if (condNumber > ConditionNumberThreshold)
-            {
-                // 条件数过大，数据分布可能不均匀，但不阻止计算
-                // 继续执行，后续质量指标中 SphericityCoverage 会反映这一问题
-            }
+            if (paired && (!double.IsFinite(condNumber) || condNumber > ConditionNumberThreshold))
+                return new OrthogonalityResult { ErrorMessage = "样本方位退化，无法稳定拟合椭球，请补采不同姿态。" };
 
             // Step 4: 最小二乘求解 D * v = ones
             var ones = Vector<double>.Build.Dense(n, 1.0);
@@ -98,7 +115,8 @@ public class OrthogonalityCalculator : IOrthogonalityService
             {
                 // 使用 QR 分解求解以提高数值稳定性
                 var onesMatrix = Matrix<double>.Build.DenseOfColumnVectors(ones);
-                v = D.QR().Solve(onesMatrix).Column(0);
+                var qr = paired ? D.QR(QRMethod.Thin) : D.QR();
+                v = qr.Solve(onesMatrix).Column(0);
             }
             catch
             {
@@ -128,6 +146,7 @@ public class OrthogonalityCalculator : IOrthogonalityService
             try
             {
                 centerCentered = ComputeCenter(A, bVec);
+                if (paired) centerCentered *= scale;
             }
             catch (Exception ex)
             {
@@ -150,7 +169,8 @@ public class OrthogonalityCalculator : IOrthogonalityService
             Matrix<double> T;
             try
             {
-                T = ComputeTransformMatrix(A);
+                // 联合校正不把非正定二次曲面按奇异值强行改作椭球。
+                T = paired ? A.Cholesky().Factor.Transpose() / scale : ComputeTransformMatrix(A);
             }
             catch (Exception ex)
             {

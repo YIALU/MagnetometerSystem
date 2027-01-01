@@ -85,6 +85,8 @@ WHEN EXISTS (SELECT 1 FROM session_deletions WHERE session_id = NEW.session_id)
 BEGIN SELECT RAISE(ABORT, '会话正在删除，不能再写入数据'); END;
 
 CREATE TABLE IF NOT EXISTS orthogonality_profiles (
+    joint_json      TEXT,
+    fitted_probe    TEXT,
     unit            TEXT NOT NULL DEFAULT '',
     id              TEXT PRIMARY KEY,
     name            TEXT NOT NULL,

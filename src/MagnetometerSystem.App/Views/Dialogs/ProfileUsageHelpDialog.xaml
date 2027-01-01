@@ -48,9 +48,12 @@
                 </Border>
 
                 <TextBlock TextWrapping="Wrap" Margin="0,0,0,12">
-                    <Run FontWeight="SemiBold">双三轴（梯度三分量）</Run>：保存时会产生两组配置，名称分别为
+                    <Run FontWeight="SemiBold">双三轴独立拟合</Run> 会保存两条配置，名称分别为
                     <Run FontFamily="Consolas">原名</Run> 和 <Run FontFamily="Consolas">原名_第二组</Run>。
-                    后 3 通道 [X2, Y2, Z2] 用第二组配置按相同公式计算。
+                    分组默认按通道出现顺序。若探头 2 的轴先出现，第一条配置就属于探头 2。应用时按实际探头核对各组 X、Y、Z 序号，旧配置或自定义顺序无法识别时请明确填写。
+                </TextBlock>
+                <TextBlock TextWrapping="Wrap" Margin="0,0,0,12">
+                    <Run FontWeight="SemiBold">双探头联合校正</Run> 只保存一条 [联合] 配置。第一组选择该配置，填写两组从 0 开始的 X、Y、Z 通道序号。每路先用自己的 M 和偏移得到 h₁、h₂，最后只把探头 2 变换一次，输出 R × h₂ + t。R 按行保存，t 和偏移使用拟合单位。
                 </TextBlock>
 
                 <TextBlock Text="Python 示例（NumPy）" FontWeight="SemiBold" Margin="0,0,0,4"/>
@@ -79,7 +82,7 @@
                     <TextBlock TextWrapping="Wrap">
                         <Run FontWeight="SemiBold">注意：</Run><LineBreak/>
                         • 矩阵乘向量是 <Run FontFamily="Consolas">M @ v</Run>；批量是 <Run FontFamily="Consolas">(rows - offset) @ M.T</Run><LineBreak/>
-                        • 单位 nT，与原始数据一致<LineBreak/>
+                        • 拟合单位须与所选通道一致<LineBreak/>
                         • 软件内"应用校正"按钮已等价完成上述计算，外部 Python 仅用于复核或自动化处理
                     </TextBlock>
                 </Border>

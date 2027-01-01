@@ -95,6 +95,8 @@ public class ProjectionPlot : FrameworkElement
         // 只取至多 MaxDrawnPoints 个均匀抽样点（按下标直接读取，不复制整个集合）；
         // 中心与半径也按这些点估算——这是姿态覆盖预览，不参与拟合计算。
         var samples = Sample(Points);
+        // 联合导入保留缺测行的位置，预览中心只能使用三轴完整的样本。
+        samples.RemoveAll(p => !double.IsFinite(p[0]) || !double.IsFinite(p[1]) || !double.IsFinite(p[2]));
         if (samples.Count == 0) return;
 
         double mx = 0, my = 0, mz = 0;

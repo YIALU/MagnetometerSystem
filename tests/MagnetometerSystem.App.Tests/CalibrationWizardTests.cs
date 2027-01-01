@@ -7,12 +7,14 @@ using System.Windows.Media.Imaging;
 using MagnetometerSystem.App.Services;
 using MagnetometerSystem.App.ViewModels;
 using MagnetometerSystem.App.Views;
+using MagnetometerSystem.Core.Acquisition;
 using MagnetometerSystem.Core.Calibration;
 using MagnetometerSystem.Core.Communication;
 using MagnetometerSystem.Core.Models;
 using MagnetometerSystem.Core.Services;
 using MagnetometerSystem.Core.Storage;
 using MagnetometerSystem.Infrastructure.Database;
+using MagnetometerSystem.Infrastructure.Export;
 using Microsoft.Data.Sqlite;
 
 namespace MagnetometerSystem.App.Tests;
@@ -30,7 +32,7 @@ public class CalibrationWizardTests
 
     private static MagnetometerReading Reading(double[] values) => new() { Timestamp = DateTime.Now, ChannelValues = values };
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly string _path = Path.Combine(Path.GetTempPath(), $"calib_{Guid.NewGuid():N}.db");
         /// <summary>原始 CSV 写到临时目录，不进入用户的 %LocalAppData%。</summary>
@@ -41,13 +43,14 @@ public class CalibrationWizardTests
         public OrthogonalityCalibrationViewModel Ortho { get; private set; } = null!;
         public SqliteCalibrationRepository Repository { get; private set; } = null!;
 
-        public static async Task<Fixture> CreateAsync(IDialogService? dialogs = null)
+        public static async Task<Fixture> CreateAsync(IDialogService? dialogs = null,
+            Func<DatabaseInitializer, SqliteCalibrationRepository>? repository = null)
         {
             var f = new Fixture();
             f.Database = new DatabaseInitializer(f._path);
             await f.Database.InitializeAsync();
             f.Storage = new SqliteStorageService(f.Database, f.Bus);
-            f.Repository = new SqliteCalibrationRepository(f.Database);
+            f.Repository = repository?.Invoke(f.Database) ?? new SqliteCalibrationRepository(f.Database);
             f.Ortho = new OrthogonalityCalibrationViewModel(new OrthogonalityCalculator(), f.Repository, f.Bus, f.Storage, dialogs)
             {
                 RawDataDirectory = f.RawDir,
@@ -331,6 +334,12 @@ public class CalibrationWizardTests
         vm.CurrentStep = 2;
         vm.SelectedMode = CalibrationCollectionMode.Manual48;
         await f.PrepareLiveAsync(channels);
+        if (vm.IsJoint)
+        {
+            // 测试协议只有 B0…B5，明确指定两组三轴，不按列序猜测。
+            (vm.Fitting.FitX1, vm.Fitting.FitY1, vm.Fitting.FitZ1) = (0, 1, 2);
+            (vm.Fitting.FitX2, vm.Fitting.FitY2, vm.Fitting.FitZ2) = (3, 4, 5);
+        }
         vm.StartCollectingCommand.Execute(null);
         Assert.True(vm.IsCollecting, vm.CollectionStatus);
         foreach (var point in points)
@@ -339,6 +348,708 @@ public class CalibrationWizardTests
             vm.RecordCurrentPointCommand.Execute(null);
         }
     }
+
+    [Fact]
+    public Task JointFitting_UsesProbeNumbersAndRequiresExplicitAxesForUnknownNames() =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var f = await Fixture.CreateAsync();
+            var vm = f.Ortho;
+            vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+            await f.PrepareLiveAsync(6); // B0…B5，独立模式保留既有顺序建议
+            Assert.True(vm.Fitting.IsValid);
+            vm.JointMode = true;
+            Assert.False(vm.Fitting.IsValid);
+
+            var id = await f.Storage.StartSessionAsync("reversed", new SensorConfig
+            {
+                Type = SensorType.Generic, ChannelCountOverride = 6,
+                ChannelNamesOverride = ["X2", "X1", "Y2", "Y1", "Z2", "Z1"],
+                ChannelUnitsOverride = Enumerable.Repeat("nT", 6).ToArray()
+            }, new ConnectionConfig());
+            await f.Storage.SaveReadingsAsync([new MagnetometerReading
+            {
+                Timestamp = DateTime.UtcNow, SessionId = id, ChannelValues = [10, 1, 20, 2, 30, 3]
+            }]);
+            await f.Storage.EndSessionAsync(id);
+            await vm.LoadSessionDataAsync(Assert.Single(await f.Storage.GetSessionsAsync()));
+            Assert.Equal([1, 3, 5, 0, 2, 4], vm.Fitting.SelectedMap());
+            Assert.Equal([1d, 2, 3], Assert.Single(vm.CollectedData));
+            Assert.Equal([10d, 20, 30], Assert.Single(vm.SnapshotSecondGroupSamples()));
+        });
+
+    // A、B 与 DualProbeCalculatorTests 同一组畸变球面。A 先出现，但探头编号为 2。
+    private static double[] ReversedPair(int i)
+    {
+        double phi = i * Math.PI * (3 - Math.Sqrt(5)), z = 48000 * (1 - 2.0 * (i + .5) / 100);
+        double radius = Math.Sqrt(48000d * 48000 - z * z), x = radius * Math.Cos(phi), y = radius * Math.Sin(phi);
+        return [1.012 * x - .005 * y + 125, .995 * y + .002 * z - 65,
+            .99 * y + .003 * z - 80, -1.01 * x - .004 * z + 66, z + 97, 1.003 * z - 211];
+    }
+
+    private static async Task<SessionInfo> LoadPairsAsync(Fixture f, string[] names)
+    {
+        var id = await f.Storage.StartSessionAsync("pairs", new SensorConfig
+        {
+            Type = SensorType.Generic, ChannelCountOverride = 6, ChannelNamesOverride = names,
+            ChannelUnitsOverride = Enumerable.Repeat("nT", 6).ToArray()
+        }, new ConnectionConfig());
+        var start = DateTime.UtcNow;
+        await f.Storage.SaveReadingsAsync(Enumerable.Range(0, 100).Select(i => new MagnetometerReading
+        {
+            SessionId = id, Timestamp = start.AddSeconds(i), ChannelValues = ReversedPair(i)
+        }).ToList());
+        await f.Storage.EndSessionAsync(id);
+        var session = Assert.Single(await f.Storage.GetSessionsAsync());
+        await f.Ortho.LoadSessionDataAsync(session);
+        return session;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ReversedSession_SwitchingModesFitsAndReplaysByProbeNumber(bool jointFirst) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var f = await Fixture.CreateAsync();
+            var vm = f.Ortho;
+            vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+            vm.JointMode = jointFirst;
+            vm.NextStepCommand.Execute(null);
+            var session = await LoadPairsAsync(f, ["X2", "X1", "Y2", "Y1", "Z2", "Z1"]);
+            Assert.Equal(100, vm.CollectedSampleCount);
+            var raw = ReversedPair(0);
+            if (!jointFirst)
+            {
+                Assert.Equal([0, 2, 4, 1, 3, 5], vm.Fitting.SelectedMap());
+                Assert.Equal([raw[0], raw[2], raw[4]], vm.CollectedData[0]);
+                vm.PreviousStepCommand.Execute(null);
+                Assert.Equal(1, vm.CurrentStep);
+                vm.JointMode = true;
+                vm.NextStepCommand.Execute(null);
+                await WaitForAsync(() => vm.CanGoNext);
+            }
+            vm.ReferenceInput = "48000";
+            vm.NextStepCommand.Execute(null);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            Assert.True(vm.JointResult?.BatchPassed, vm.CalculationStatus);
+            vm.NextStepCommand.Execute(null);
+            Assert.Equal(4, vm.CurrentStep);
+            vm.ProfileName = "numbered";
+            await vm.SaveProfileCommand.ExecuteAsync(null);
+            var profile = Assert.Single(await f.Repository.GetOrthogonalityProfilesAsync());
+
+            using var history = new HistoryPlaybackViewModel(f.Storage, f.Bus, new OrthogonalityCorrector(), f.Repository);
+            await history.LoadSessionByIdAsync(session.Id);
+            history.SelectedOrthogonalityProfile = profile;
+            history.IsOrthogonalityCorrectionEnabled = true;
+            var shown = new List<MagnetometerReading>();
+            f.Bus.ProcessedReadingReceived += shown.Add;
+            history.SeekTo(0);
+            var replay = Assert.Single(shown).ChannelValues;
+            history.StopCommand.Execute(null);
+            Assert.Equal(("1,3,5", "0,2,4"), (history.FirstChannelIndices, history.SecondChannelIndices));
+            Assert.Equal(-65, profile.Offset[0], 4);
+            Assert.Equal(125, profile.Joint!.Second.Offset[0], 4);
+            Assert.Equal(1, profile.Joint.Rotation[1], 5);
+            Assert.Equal(-1, profile.Joint.Rotation[3], 5);
+            Assert.All(profile.Joint.Translation, shift => Assert.Equal(0, shift, 4));
+            Assert.Equal([1, 3, 5, 0, 2, 4], vm.Fitting.SelectedMap());
+            Assert.Equal([raw[1], raw[3], raw[5]], vm.CollectedData[0]);
+            Assert.Equal([raw[0], raw[2], raw[4]], vm.SnapshotSecondGroupSamples()[0]);
+            for (int axis = 0; axis < 6; axis += 2) Assert.Equal(replay[axis + 1], replay[axis], 4);
+            Assert.Equal(47520, replay[5], 4);
+            Assert.Equal(raw, (await f.Storage.GetReadingsAsync(session.Id))[0].ChannelValues);
+
+            // 联合切回独立，恢复按出现顺序的旧行为；旧解和已保存标记不跟着切换。
+            for (int i = 0; i < 3; i++) vm.PreviousStepCommand.Execute(null);
+            Assert.Equal(1, vm.CurrentStep);
+            vm.JointMode = false;
+            vm.NextStepCommand.Execute(null);
+            await WaitForAsync(() => vm.CanGoNext);
+            Assert.Null(vm.JointResult);
+            Assert.Null(vm.SavedProfile);
+            Assert.Equal([0, 2, 4, 1, 3, 5], vm.Fitting.SelectedMap());
+            Assert.Equal([raw[0], raw[2], raw[4]], vm.CollectedData[0]);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            Assert.Equal(125, vm.CalculationResult!.Parameters.Offset[0], 4);
+            Assert.Equal(-65, vm.SecondCalculationResult!.Parameters.Offset[0], 4);
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task AmbiguousSession_SwitchRequiresExplicitAxesBeforeCalculationAndSave(bool duplicate) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var f = await Fixture.CreateAsync();
+            var vm = f.Ortho;
+            vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+            vm.NextStepCommand.Execute(null);
+            await LoadPairsAsync(f, duplicate ? ["X1", "X1", "Y2", "Y1", "Z2", "Z1"] : ["a", "b", "c", "d", "e", "f"]);
+            Assert.True(vm.CanGoNext);
+            vm.PreviousStepCommand.Execute(null);
+            vm.JointMode = true;
+            vm.NextStepCommand.Execute(null);
+            vm.NextStepCommand.Execute(null);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            await vm.SaveProfileCommand.ExecuteAsync(null);
+            Assert.Equal(2, vm.CurrentStep);
+            Assert.False(vm.CanGoNext);
+            Assert.False(vm.Fitting.IsValid);
+            Assert.Null(vm.JointResult);
+            Assert.Null(vm.SavedProfile);
+            Assert.Empty(await f.Repository.GetOrthogonalityProfilesAsync());
+            Assert.Equal(6, vm.Fitting.Options.Select(o => o.Label).Distinct().Count());
+
+            (vm.Fitting.FitX1, vm.Fitting.FitY1, vm.Fitting.FitZ1) = (1, 3, 5);
+            (vm.Fitting.FitX2, vm.Fitting.FitY2, vm.Fitting.FitZ2) = (0, 2, 4);
+            await WaitForAsync(() => vm.CanGoNext);
+            vm.NextStepCommand.Execute(null);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            Assert.True(vm.JointResult?.BatchPassed, vm.CalculationStatus);
+            Assert.Equal(-65, vm.CalculationResult!.Parameters.Offset[0], 4);
+            Assert.Equal(125, vm.SecondCalculationResult!.Parameters.Offset[0], 4);
+            vm.NextStepCommand.Execute(null);
+            vm.ProfileName = "custom";
+            await vm.SaveProfileCommand.ExecuteAsync(null);
+            var saved = Assert.Single(await f.Repository.GetOrthogonalityProfilesAsync());
+            Assert.NotNull(saved.Joint);
+            Assert.Equal(FittedProbe.Manual, saved.Probe);
+        });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task IndependentOrder_SavedPairSurvivesReloadPlaybackAndCsv(bool switchBack) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var f = await Fixture.CreateAsync();
+            var vm = f.Ortho;
+            vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+            vm.JointMode = switchBack;
+            vm.NextStepCommand.Execute(null);
+            var session = await LoadPairsAsync(f, ["X2", "X1", "Y2", "Y1", "Z2", "Z1"]);
+            vm.ReferenceInput = "48000";
+            if (switchBack)
+            {
+                vm.NextStepCommand.Execute(null);
+                await vm.RunCalculationCommand.ExecuteAsync(null);
+                Assert.True(vm.JointResult?.BatchPassed);
+                vm.PreviousStepCommand.Execute(null);
+                vm.PreviousStepCommand.Execute(null);
+                vm.JointMode = false;
+                vm.NextStepCommand.Execute(null);
+                await WaitForAsync(() => vm.CanGoNext);
+            }
+            Assert.Equal([0, 2, 4, 1, 3, 5], vm.Fitting.SelectedMap());
+            vm.NextStepCommand.Execute(null);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            vm.NextStepCommand.Execute(null);
+            Assert.Equal(4, vm.CurrentStep);
+            Assert.Contains("第一组（探头 2）", vm.DualSaveHint);
+            Assert.Contains("第二组（探头 1）", vm.DualSaveHint);
+            vm.ProfileName = "P";
+            await vm.SaveProfileCommand.ExecuteAsync(null);
+
+            var repository = new SqliteCalibrationRepository(f.Database);
+            var profiles = await repository.GetOrthogonalityProfilesAsync();
+            var first = Assert.Single(profiles, p => p.Name == "P");
+            var second = Assert.Single(profiles, p => p.Name == "P_第二组");
+            Assert.Equal(125, first.Offset[0], 4);
+            Assert.Equal(-65, second.Offset[0], 4);
+            Assert.Equal(FittedProbe.Probe2, first.Probe);
+            Assert.Equal(FittedProbe.Probe1, second.Probe);
+            var corrector = new OrthogonalityCorrector();
+            using var history = new HistoryPlaybackViewModel(f.Storage, f.Bus, corrector, repository);
+            await history.LoadSessionByIdAsync(session.Id);
+            history.SelectedOrthogonalityProfile = first;
+            history.SelectedSecondProfile = second;
+            history.IsOrthogonalityCorrectionEnabled = true;
+            var shown = new List<MagnetometerReading>();
+            f.Bus.ProcessedReadingReceived += shown.Add;
+            history.SeekTo(0);
+            history.StopCommand.Execute(null);
+
+            Directory.CreateDirectory(f.RawDir);
+            var path = Path.Combine(f.RawDir, "independent.csv");
+            var dialogs = new FakeDialogService { ConfirmAnswer = true, SaveFilePath = path };
+            var engine = new AcquisitionEngine(f.Bus, f.Storage);
+            var sessions = new SessionListViewModel(f.Storage, new CsvExporter(f.Storage),
+                engine, corrector, repository, dialogs)
+            {
+                SelectedSession = session, SelectedCorrectionProfile = first, SelectedCorrectionProfileSecond = second
+            };
+            await sessions.ApplyBatchCorrectionCommand.ExecuteAsync(session);
+            var saved = await f.Storage.GetCorrectedReadingsAsync(session.Id);
+            var exported = (await File.ReadAllLinesAsync(path)).Skip(1).Select(line =>
+                line.Split(',').Skip(1).Take(6).Select(v => double.Parse(v, CultureInfo.InvariantCulture)).ToArray()).ToArray();
+            var originals = await f.Storage.GetReadingsAsync(session.Id);
+            var playback = Assert.Single(shown);
+            Assert.Equal(100, saved.Count);
+            Assert.Equal(100, exported.Length);
+            Assert.Equal(100, originals.Count);
+            static string Z(double[] values) => FormattableString.Invariant($"Z1={values[5]:F2}, Z2={values[4]:F2}");
+            Assert.True(Math.Abs(playback.ChannelValues[5] - 47520) < .001,
+                $"要求两轴 47520 nT，回放 {Z(playback.ChannelValues)}，落库 {Z(saved[0].CorrectedValues)}，CSV {Z(exported[0])}");
+            Assert.Equal(("0,2,4", "1,3,5"), (history.FirstChannelIndices, history.SecondChannelIndices));
+            Assert.Equal(ReversedPair(0), playback.OriginalChannelValues);
+            Assert.Equal(saved[0].CorrectedValues, playback.ChannelValues);
+            Assert.Contains("P' [0,2,4]", Assert.Single(dialogs.Confirmations).Message);
+            Assert.Contains("P_第二组' [1,3,5]", dialogs.Confirmations[0].Message);
+
+            // 重载后直接选择 P 和 P_第二组，真实 ASCII 解析器在连接返回前接收同一首帧。
+            var protocol = ProtocolConfig.CreateDefaultAsciiDualTriaxial();
+            for (int i = 0; i < 6; i++) protocol.FieldMappings[i].Name = session.ChannelNames[i];
+            var frame = string.Join(",", ReversedPair(0).Select(v => v.ToString("R", CultureInfo.InvariantCulture)));
+            var factory = new JointCorrectionWorkflowTests.FirstFrameFactory
+            { Frame = System.Text.Encoding.ASCII.GetBytes(frame + "\r\n") };
+            var live = new ConnectionViewModel(factory, engine, repository)
+            {
+                ProtocolConfig = protocol, ActiveOrthogonalityProfile = first, SecondOrthogonalityProfile = second,
+                IsOrthogonalityCorrectionEnabled = true
+            };
+            shown.Clear();
+            await live.ConnectCommand.ExecuteAsync(null);
+            Assert.True(engine.IsConnected, live.LastError);
+            string liveId = engine.SaveState.SessionId!;
+            await live.StopAcquisitionAsync();
+            Assert.Equal(playback.ChannelValues, Assert.Single(shown).ChannelValues);
+            Assert.Equal(ReversedPair(0), Assert.Single(await f.Storage.GetReadingsAsync(liveId)).ChannelValues);
+            for (int i = 0; i < 100; i++)
+            {
+                var z = 48000 * (1 - 2.0 * (i + .5) / 100);
+                double phi = i * Math.PI * (3 - Math.Sqrt(5)), radius = Math.Sqrt(48000d * 48000 - z * z);
+                double x = radius * Math.Cos(phi), y = radius * Math.Sin(phi);
+                double[] expected = [x, y, y, -x, z, z];
+                for (int axis = 0; axis < 6; axis++)
+                {
+                    Assert.Equal(expected[axis], saved[i].CorrectedValues[axis], 4);
+                    Assert.Equal(expected[axis], exported[i][axis], 4);
+                }
+                Assert.Equal(ReversedPair(i), originals[i].ChannelValues);
+                Assert.False(originals[i].IsOrthogonalityCorrected);
+            }
+        });
+
+    private sealed class DelayedWrites(DatabaseInitializer db, int failAt = 0)
+        : SqliteCalibrationRepository(db), ICalibrationRepository
+    {
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls { get; private set; }
+
+        async Task ICalibrationRepository.SaveOrthogonalityProfileAsync(OrthogonalityParams profile)
+        {
+            int call = ++Calls;
+            if (call == 1) await Release.Task;
+            if (call == failAt) throw new IOException("模拟写入失败");
+            await SaveOrthogonalityProfileAsync(profile);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public Task DelayedIndependentSave_NeverBorrowsRejectedJointParametersOrOverwritesNewState(int failAt) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            var dialogs = new FakeDialogService();
+            using var f = await Fixture.CreateAsync(dialogs, db => new DelayedWrites(db, failAt));
+            var writes = Assert.IsType<DelayedWrites>(f.Repository);
+            var vm = f.Ortho;
+            vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+            vm.SensorSerial = "old-device";
+            vm.ProfileName = "old";
+            vm.ProfileNotes = "old-note";
+            var first = Enumerable.Range(0, 103).Select(i => DistortedSample(i, 103)).ToList();
+            var second = first.Select(p => new[] { p[1] + 3, -p[0], p[2] }).ToList();
+            second[3] = second[3].Select(v => v * 1.5).ToArray();
+            vm.ReplaceSamples(first, second, "nT", 6);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            var original = Assert.IsType<OrthogonalityResult>(vm.SecondCalculationResult).Parameters;
+            var oldOffset = original.Offset.ToArray();
+            var pending = vm.SaveProfileCommand.ExecuteAsync(null);
+            Assert.Equal(1, writes.Calls);
+            try
+            {
+                original.Offset[0] += 55;
+                vm.JointMode = true;
+                vm.SensorSerial = "new-device";
+                vm.ProfileName = "new";
+                vm.ProfileNotes = "new-note";
+                await vm.RunCalculationCommand.ExecuteAsync(null);
+                Assert.True(vm.JointResult!.ValidPassed, vm.CalculationStatus);
+                Assert.False(vm.JointResult.BatchPassed);
+            }
+            finally { writes.Release.TrySetResult(); await pending; }
+
+            var saved = await writes.GetOrthogonalityProfilesAsync();
+            if (failAt == 0)
+            {
+                Assert.Equal(2, saved.Count);
+                var other = Assert.Single(saved, p => p.Id == original.Id);
+                Assert.Equal("old_第二组", other.Name);
+                Assert.Equal(oldOffset, other.Offset);
+                Assert.All(saved, p => Assert.Equal("old-device", p.SensorSerial));
+                var record = Assert.Single(await writes.GetOrthogonalityHistoryAsync("old-device"));
+                Assert.Equal("old-note", record.Notes);
+            }
+            else
+            {
+                Assert.Empty(saved);
+                Assert.Contains("模拟写入失败", Assert.Single(dialogs.Notifications).Message);
+            }
+            Assert.Null(vm.SavedProfile);
+            Assert.Null(vm.SavedSecondProfile);
+            Assert.Empty(vm.SaveStatus);
+            Assert.False(vm.JointResult!.BatchPassed);
+        });
+
+    [Fact]
+    public Task DelayedJointSave_FreezesNestedArraysAndHistoryBeforeRecalculation() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync(repository: db => new DelayedWrites(db));
+        var writes = Assert.IsType<DelayedWrites>(f.Repository);
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        vm.JointMode = true;
+        vm.SensorSerial = "pair";
+        vm.ProfileNotes = "first solution";
+        var data = Enumerable.Range(0, 101).Select(i => DistortedSample(i, 101)).ToList();
+        vm.ReplaceSamples(data, data, "nT", 6);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.True(vm.JointResult?.BatchPassed, vm.CalculationStatus);
+        var alignment = vm.JointResult!.Alignment!;
+        var expected = (alignment.Second.Offset[0], alignment.Rotation[0], alignment.Translation[0]);
+        var pending = vm.SaveProfileCommand.ExecuteAsync(null);
+        try
+        {
+            alignment.Second.Offset[0] += 2;
+            alignment.Rotation[0] = -2;
+            alignment.Translation[0] += 10;
+            vm.ProfileNotes = "second solution";
+            vm.ReferenceInput = "51000";
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+        }
+        finally { writes.Release.TrySetResult(); await pending; }
+
+        var saved = Assert.Single(await writes.GetOrthogonalityProfilesAsync());
+        Assert.Equal(expected, (saved.Joint!.Second.Offset[0], saved.Joint.Rotation[0], saved.Joint.Translation[0]));
+        Assert.Equal("first solution", Assert.Single(await writes.GetOrthogonalityHistoryAsync("pair")).Notes);
+        Assert.Null(vm.SavedProfile);
+        Assert.Null(vm.SavedSecondProfile);
+        Assert.Empty(vm.SaveStatus);
+        Assert.Equal(51000, vm.JointResult!.ReferenceField);
+    });
+
+    [Fact]
+    public Task SaveProfile_RejectsReentryAndReportsSecondWriteFailure() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync(repository: db => new DelayedWrites(db, 2));
+        var writes = Assert.IsType<DelayedWrites>(f.Repository);
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        var data = Enumerable.Range(0, 108).Select(i => DistortedSample(i, 108)).ToList();
+        vm.ReplaceSamples(data, data, "nT", 6);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        var pending = vm.SaveProfileCommand.ExecuteAsync(null);
+        try
+        {
+            await vm.SaveProfileCommand.ExecuteAsync(null);
+            Assert.Equal(1, writes.Calls);
+            Assert.False(vm.SaveProfileCommand.CanExecute(null));
+        }
+        finally { writes.Release.TrySetResult(); await pending; }
+        Assert.Equal(2, writes.Calls);
+        Assert.Equal(Assert.Single(await writes.GetOrthogonalityProfilesAsync()).Id, vm.SavedProfile?.Id);
+        Assert.Null(vm.SavedSecondProfile);
+        Assert.Contains("第一组已保存", vm.SaveStatus);
+        Assert.Contains("模拟写入失败", vm.SaveStatus);
+        Assert.True(vm.SaveProfileCommand.CanExecute(null));
+        await vm.SaveProfileCommand.ExecuteAsync(null);
+        Assert.Equal(2, (await writes.GetOrthogonalityProfilesAsync()).Count);
+    });
+
+    [Fact]
+    public Task SaveProfile_ValidatesBothGroupsBeforeFirstWrite() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        var data = Enumerable.Range(0, 108).Select(i => DistortedSample(i, 108)).ToList();
+        vm.ReplaceSamples(data, data, "nT", 6);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        vm.SecondCalculationResult!.Parameters.Offset[0] = double.NaN;
+        await vm.SaveProfileCommand.ExecuteAsync(null);
+        Assert.Empty(await f.Repository.GetOrthogonalityProfilesAsync());
+        Assert.Contains("失败", vm.SaveStatus);
+    });
+
+    [Theory]
+    [InlineData("record")]
+    [InlineData("cancel")]
+    [InlineData("layout")]
+    public Task JointManual_AfterIndependentCollectionPreservesConfirmedMap(string action) =>
+        WpfTestHost.RunAsync(async () =>
+        {
+            using var f = await Fixture.CreateAsync();
+            var vm = f.Ortho;
+            vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+            vm.SelectedMode = CalibrationCollectionMode.Manual48;
+            vm.NextStepCommand.Execute(null);
+            await f.PrepareLiveAsync(6); // B0…B5 不含探头编号，手选交错的六轴。
+            void Confirm()
+            {
+                (vm.Fitting.FitX1, vm.Fitting.FitY1, vm.Fitting.FitZ1) = (0, 2, 4);
+                (vm.Fitting.FitX2, vm.Fitting.FitY2, vm.Fitting.FitZ2) = (1, 3, 5);
+            }
+            void Send(int point, bool anomaly = false)
+            {
+                var a = DistortedSample(point, 48);
+                for (int i = 0; i < 10; i++)
+                    f.Bus.PublishReading(Reading([a[0], a[1] + 80, a[1], -a[0] + 120,
+                        a[2], a[2] + 90 + (anomaly ? 26000 : 0)]));
+            }
+            Confirm();
+            vm.StartCollectingCommand.Execute(null);
+            for (int i = 0; i < 48; i++)
+            {
+                Send(i, i == 3);
+                await vm.RecordCurrentPointCommand.ExecuteAsync(null);
+            }
+            vm.StopCollectingCommand.Execute(null);
+            vm.PreviousStepCommand.Execute(null);
+            vm.JointMode = true;
+            vm.NextStepCommand.Execute(null);
+            Assert.False(vm.CanGoNext);
+            Confirm();
+            vm.NextStepCommand.Execute(null);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            Assert.Equal(4, vm.SelectedJointPoint?.Number);
+            var partial = Assert.IsType<DualProbeResult>(vm.JointResult);
+            Assert.False(partial.BatchPassed);
+            var old = vm.SnapshotSecondGroupSamples()[3];
+            vm.RetakePointCommand.Execute(null);
+            Assert.True(vm.IsCollecting);
+            if (action == "layout")
+            {
+                f.Bus.PublishConnectionChanged(null);
+                await f.PrepareLiveAsync(7);
+                vm.StopCollectingCommand.Execute(null);
+                Assert.True(vm.FittingMapMismatch);
+                Assert.Equal(7, vm.Fitting.Options.Count);
+                vm.RetakePointCommand.Execute(null);
+                Assert.False(vm.IsCollecting);
+                Assert.Same(old, vm.SnapshotSecondGroupSamples()[3]);
+                await vm.RunCalculationCommand.ExecuteAsync(null);
+                Assert.Null(vm.JointResult);
+                Assert.False(vm.CanGoNext);
+                return;
+            }
+            if (action == "cancel")
+            {
+                vm.StopCollectingCommand.Execute(null);
+                Assert.Same(partial, vm.JointResult);
+                Assert.Same(old, vm.SnapshotSecondGroupSamples()[3]);
+                Assert.Equal([0, 2, 4, 1, 3, 5], vm.Fitting.SelectedMap());
+                vm.RetakePointCommand.Execute(null);
+                Assert.True(vm.IsCollecting);
+            }
+            Send(3);
+            await vm.RecordCurrentPointCommand.ExecuteAsync(null);
+            Assert.True(vm.JointResult?.BatchPassed, vm.CalculationStatus);
+            Assert.NotSame(old, vm.SnapshotSecondGroupSamples()[3]);
+            Assert.Equal([0, 2, 4, 1, 3, 5], vm.Fitting.SelectedMap());
+            Assert.True(vm.CanGoNext);
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            Assert.True(vm.JointResult?.BatchPassed, vm.CalculationStatus);
+        });
+
+    [Fact]
+    public Task JointManual_RetakesOneSynchronousPairAndOnlySavesAnAcceptedBatch() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        vm.JointMode = true;
+        double[] Pair(int i)
+        {
+            var a = DistortedSample(i, 48);
+            return [.. a, a[1] + 80, -a[0] + 120, a[2] + 90];
+        }
+        var input = Enumerable.Range(0, 48).Select(Pair).ToArray();
+        input[3][5] += 26000;
+        await CollectManualAsync(f, input);
+        vm.StopCollectingCommand.Execute(null);
+        var originalPath = vm.RawFilePath!;
+        var originalCsv = File.ReadAllText(originalPath);
+        var first = vm.CollectedData.ToArray();
+        var second = vm.SnapshotSecondGroupSamples();
+        vm.NextStepCommand.Execute(null);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        var partial = Assert.IsType<DualProbeResult>(vm.JointResult);
+        Assert.True(partial.ValidPassed, vm.CalculationStatus);
+        Assert.False(partial.BatchPassed);
+        Assert.Equal(47, partial.ValidCount);
+        Assert.Equal(4, vm.SelectedJointPoint?.Number);
+        Assert.Contains("估算", vm.JointReference);
+        Assert.False(vm.CanGoNext);
+        vm.NextStepCommand.Execute(null);
+        Assert.Equal(3, vm.CurrentStep);
+        await vm.SaveProfileCommand.ExecuteAsync(null);
+        Assert.Empty(await f.Repository.GetOrthogonalityProfilesAsync());
+
+        // 旧缓冲、选择其他姿态或不足十条新样本都不能改动原批次。
+        Assert.True(vm.RetakePointCommand.CanExecute(null));
+        vm.RetakePointCommand.Execute(null);
+        Assert.Equal(2, vm.CurrentStep);
+        Assert.Equal(3, vm.Collector.CurrentPoint);
+        Assert.Equal(0, vm.Collector.BufferedCount);
+        Assert.False(vm.Collector.SelectPoint(18));
+        Assert.False(vm.Collector.SkipPoint());
+        Assert.Null(vm.Collector.ClearPoints());
+        Assert.Null(vm.Collector.UndoLastPoint());
+        for (int i = 0; i < 9; i++) f.Bus.PublishReading(Reading(Pair(3)));
+        await vm.RecordCurrentPointCommand.ExecuteAsync(null);
+        Assert.Same(partial, vm.JointResult);
+        Assert.Same(second[3], vm.SnapshotSecondGroupSamples()[3]);
+        vm.StopCollectingCommand.Execute(null);
+        Assert.Equal(3, vm.CurrentStep);
+        Assert.Same(partial, vm.JointResult);
+        vm.RetakePointCommand.Execute(null);
+        Assert.Equal(0, vm.Collector.BufferedCount);
+        for (int i = 0; i < 10; i++) f.Bus.PublishReading(Reading(Pair(3)));
+        await vm.RecordCurrentPointCommand.ExecuteAsync(null);
+        Assert.False(vm.IsCollecting);
+        Assert.Equal(3, vm.CurrentStep);
+        Assert.NotSame(partial, vm.JointResult);
+        Assert.True(vm.JointResult!.BatchPassed, vm.CalculationStatus);
+        Assert.True(vm.CanGoNext);
+        Assert.Equal(Enumerable.Range(0, 48), vm.ManualPointRecords().Select(p => p.Point));
+        var renewed = vm.SnapshotSecondGroupSamples();
+        for (int i = 0; i < 48; i++)
+        {
+            if (i == 3) continue;
+            Assert.Same(first[i], vm.CollectedData[i]);
+            Assert.Same(second[i], renewed[i]);
+        }
+        Assert.NotSame(first[3], vm.CollectedData[3]);
+        Assert.NotSame(second[3], renewed[3]);
+        Assert.Equal(Pair(3)[5], renewed[3][2], 6);
+        Assert.Equal(originalCsv, File.ReadAllText(originalPath));
+        Assert.Contains("重采第 4 点", File.ReadAllText(vm.RawFilePath!));
+
+        vm.NextStepCommand.Execute(null);
+        await vm.SaveProfileCommand.ExecuteAsync(null);
+        var profile = Assert.Single(await f.Repository.GetOrthogonalityProfilesAsync());
+        Assert.NotNull(profile.Joint);
+        Assert.Null(vm.SavedSecondProfile);
+        Assert.Equal(48, profile.Joint.ValidCount);
+        var corrected = new OrthogonalityCorrector().ApplyToReading(profile, null, Reading(Pair(3)), [0, 1, 2], [3, 4, 5]);
+        for (int axis = 0; axis < 3; axis++)
+            Assert.Equal(corrected.ChannelValues[axis], corrected.ChannelValues[axis + 3], 5);
+        vm.ReferenceInput = "invalid";
+        Assert.False(vm.ReferenceInputValid);
+        Assert.Null(vm.JointResult);
+        Assert.Null(vm.SavedProfile);
+        vm.ReferenceInput = "49500";
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.Equal(49500d, vm.JointResult!.ReferenceField);
+        Assert.Contains("手填", vm.JointReference);
+        vm.JointMode = false;
+        Assert.Null(vm.CalculationResult);
+        Assert.Null(vm.JointResult);
+    });
+
+    [Fact]
+    public Task JointCsv_MissingSecondProbeRetainsNumberAndCannotReuseCompressedRows() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        vm.DataSource = CalibrationDataSource.File;
+        vm.FittingUnit = "nT";
+        Directory.CreateDirectory(f.RawDir);
+        var path = Path.Combine(f.RawDir, "pairs.csv");
+        var rows = Enumerable.Range(0, 105).Select(i =>
+        {
+            var v = DistortedSample(i, 105);
+            return FormattableString.Invariant($"{(i == 0 ? int.MaxValue : 500 - i)},{v[0]:R},{v[1]:R},{v[2]:R},{v[0]:R},{v[1]:R},")
+                + (i == 7 ? "" : v[2].ToString("R", CultureInfo.InvariantCulture));
+        });
+        File.WriteAllLines(path, rows.Prepend("point,X1,Y1,Z1,X2,Y2,Z2"));
+        vm.ImportCsvFile(path);
+        Assert.Equal(104, vm.SnapshotSecondGroupSamples().Count);
+        vm.JointMode = true;
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.Null(vm.JointResult);
+        vm.ImportCsvFile(path);
+        Assert.Equal(105, vm.SnapshotSecondGroupSamples().Count);
+        Assert.Contains("断档", vm.CollectionStatus);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.True(vm.JointResult?.ValidPassed, vm.CalculationStatus);
+        Assert.False(vm.JointResult!.BatchPassed);
+        Assert.Equal(493, Assert.Single(vm.JointResult.Points, p => p.IsAbnormal).Number);
+        Assert.Contains("断档", vm.JointResult.PointNumberNotice);
+        Assert.Equal(int.MaxValue, vm.JointResult.Points[^1].Number);
+        Assert.False(vm.RetakePointCommand.CanExecute(null));
+
+        // 删去缺测行后只能确认实际提供的记录通过。断号不可静默改成连续编号。
+        File.WriteAllLines(path, rows.Where((_, i) => i != 7).Prepend("point,X1,Y1,Z1,X2,Y2,Z2"));
+        vm.ImportCsvFile(path);
+        await vm.RunCalculationCommand.ExecuteAsync(null);
+        Assert.True(vm.JointResult!.BatchPassed);
+        Assert.Equal(104, vm.JointResult.TotalCount);
+        Assert.Contains("文件内记录通过", vm.JointVerdict);
+        Assert.Contains("断档", vm.CalculationStatus);
+    });
+
+    [Fact]
+    public Task JointView_ShowsOriginalNumbersAndSwitchesBetweenFieldAndDifferenceCurves() => WpfTestHost.RunAsync(async () =>
+    {
+        using var f = await Fixture.CreateAsync();
+        var vm = f.Ortho;
+        vm.SelectedSensorType = SensorType.DualTriaxialFluxgate;
+        vm.JointMode = true;
+        var points = Enumerable.Range(0, 102).Select(i => DistortedSample(i, 102)).ToList();
+        var second = points.Select(p => p.ToArray()).ToList();
+        second[7][2] = double.NaN;
+        vm.ReplaceSamples(points, second, "nT", 6);
+        vm.CurrentStep = 3;
+        var view = new OrthogonalityCalibrationView { DataContext = vm };
+        var window = new Window { Content = view, Width = 1180, Height = 790, Left = -10000, Top = -10000,
+            ShowActivated = false, ShowInTaskbar = false };
+        using var errors = new StringWriter();
+        using var listener = new TextWriterTraceListener(errors);
+        PresentationTraceSources.DataBindingSource.Listeners.Add(listener);
+        try
+        {
+            window.Show();
+            await vm.RunCalculationCommand.ExecuteAsync(null);
+            await WpfTestHost.PumpAsync();
+            Assert.True(view.JointPanel.IsVisible);
+            Assert.Equal(102, view.JointPanel.PointTable.Items.Count);
+            Assert.Equal(8, Assert.IsType<DualProbePoint>(view.JointPanel.PointTable.SelectedItem).Number);
+            Assert.True(view.JointPanel.NextIssue.IsEnabled);
+            for (int mode = 0; mode < 4; mode++)
+            {
+                view.JointPanel.PlotKind.SelectedIndex = mode;
+                await WpfTestHost.PumpAsync();
+                Assert.NotEmpty(view.JointPanel.BeforeChart.Plot.GetPlottables());
+                Assert.NotEmpty(view.JointPanel.AfterChart.Plot.GetPlottables());
+            }
+            view.JointReferenceInput.SetCurrentValue(System.Windows.Controls.TextBox.TextProperty, "50000");
+            await WpfTestHost.PumpAsync();
+            Assert.Equal(50000d, vm.ReferenceFieldStrength);
+            Assert.False(view.JointPanel.IsVisible);
+            Assert.DoesNotContain("System.Windows.Data Error", errors.ToString());
+        }
+        finally
+        {
+            window.Close();
+            PresentationTraceSources.DataBindingSource.Listeners.Remove(listener);
+        }
+    });
 
     private static double[] UpperHemisphere(int i, int count)
     {

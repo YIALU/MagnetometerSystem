@@ -43,10 +43,15 @@ public class MagnetometerReading
     /// <summary>是否已做正交度校正</summary>
     public bool IsOrthogonalityCorrected { get; set; }
 
+    /// <summary>实时帧首字节在同一总线的接收位置，从 0 起算。仅用于内存中的采集边界判断。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long ReceiveOffset { get; internal set; }
+
     /// <summary>创建不共享通道数组的副本，供存储和可选处理消费者独立使用。</summary>
     public MagnetometerReading DeepClone() => new()
     {
         Id = Id,
+        ReceiveOffset = ReceiveOffset,
         Timestamp = Timestamp,
         _timestampUtc = _timestampUtc,
         SessionId = SessionId,
